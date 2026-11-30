@@ -1,6 +1,6 @@
 {
   "name": "hcom-gui",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "프로젝트별 격리 AI 세션 워크스페이스 (Codex + hcom + Antigravity)",
   "author": "hcom_gui",
   "private": true,
