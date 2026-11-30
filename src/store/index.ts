@@ -3,10 +3,37 @@ import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+export type AiEngine = 'codex' | 'agy';
 export type CodexSessionStatus = 'stopped' | 'starting' | 'ready' | 'running' | 'needs_attention' | 'disconnected' | 'error';
 export type WorkerSessionStatus = 'stopped' | 'starting' | 'ready' | 'working' | 'needs_attention' | 'disconnected' | 'error';
 export type WorkerPermissionMode = 'always-proceed' | 'ask' | 'read-only';
 export type StoredCodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+
+export interface OrchestratorEngineState {
+  readonly sessionId: string | null;
+  readonly hcomName: string | null;
+  readonly model: string | null;
+  readonly reasoningEffort: string | null;
+  readonly serviceTier: string | null;
+  readonly lastSeenRequestId?: string | null;
+  readonly needsContextHandoff?: boolean;
+}
+
+export interface WorkerEngineState {
+  readonly conversationId: string | null;
+  readonly hcomName: string | null;
+  readonly model: string | null;
+  readonly reasoningEffort: string | null;
+}
+
+export interface ProjectSectionRecord {
+  readonly sectionId: string;
+  readonly name: string;
+  readonly collapsed: boolean;
+  readonly sortOrder: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
 export type RequestMode = 'codex' | 'direct_worker';
 export type RequestStatus =
   | 'accepted'
@@ -56,6 +83,7 @@ export interface ProjectRecord {
   readonly gitCommonDir: string;
   readonly gitCommonDirKey: string;
   readonly hcomDir: string;
+  readonly sectionId: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -63,6 +91,7 @@ export interface ProjectRecord {
 export interface CodexSessionRecord {
   readonly projectId: string;
   readonly cwd: string;
+  readonly aiEngine: AiEngine;
   readonly threadId: string | null;
   readonly hcomName: string | null;
   readonly model: string | null;
@@ -70,6 +99,7 @@ export interface CodexSessionRecord {
   readonly serviceTier: string | null;
   readonly sandboxMode: StoredCodexSandboxMode;
   readonly customInstructions: string;
+  readonly engineSessions: Partial<Record<AiEngine, OrchestratorEngineState>>;
   readonly status: CodexSessionStatus;
   readonly lastError: string | null;
   readonly updatedAt: string;
@@ -82,15 +112,24 @@ export interface WorkerRecord {
   readonly name: string;
   readonly isDefault: boolean;
   readonly cwd: string;
+  readonly aiEngine: AiEngine;
   readonly hcomName: string | null;
   readonly conversationId: string | null;
   readonly model: string | null;
   readonly reasoningEffort: string | null;
   readonly permissionMode: WorkerPermissionMode;
+  readonly engineSessions: Partial<Record<AiEngine, WorkerEngineState>>;
   readonly status: WorkerSessionStatus;
   readonly lastError: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface RequestFileChange {
+  readonly path: string;
+  readonly status: 'added' | 'modified' | 'deleted';
+  readonly additions: number;
+  readonly deletions: number;
 }
 
 export interface RequestRecord {
@@ -108,6 +147,7 @@ export interface RequestRecord {
   readonly pendingApproval: PendingApprovalRecord | null;
   readonly userReplies: UserReplyEntry[];
   readonly progressSummary: ProgressLogEntry[];
+  readonly fileChanges: RequestFileChange[];
   readonly finalText: string | null;
   readonly error: string | null;
   readonly createdAt: string;
@@ -180,6 +220,70 @@ const asNullableString = (value: unknown): string | null => typeof value === 'st
 const asNumber = (value: unknown): number => typeof value === 'number' ? value : Number(value);
 const asNullableNumber = (value: unknown): number | null => value === null || value === undefined ? null : asNumber(value);
 
+function parseAiEngine(raw: unknown, fallback: AiEngine): AiEngine {
+  return raw === 'codex' || raw === 'agy' ? raw : fallback;
+}
+
+function parseOrchestratorEngineSessions(raw: unknown): Partial<Record<AiEngine, OrchestratorEngineState>> {
+  try {
+    const parsed: unknown = JSON.parse(asString(raw) || '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Partial<Record<AiEngine, OrchestratorEngineState>> = {};
+    for (const key of ['codex', 'agy'] as const) {
+      const entry = (parsed as Record<string, unknown>)[key];
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const obj = entry as Record<string, unknown>;
+        out[key] = {
+          sessionId: asNullableString(obj.sessionId),
+          hcomName: asNullableString(obj.hcomName),
+          model: asNullableString(obj.model),
+          reasoningEffort: asNullableString(obj.reasoningEffort),
+          serviceTier: asNullableString(obj.serviceTier),
+          ...(obj.lastSeenRequestId !== undefined ? { lastSeenRequestId: asNullableString(obj.lastSeenRequestId) } : {}),
+          ...(obj.needsContextHandoff === true ? { needsContextHandoff: true } : {}),
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function parseWorkerEngineSessions(raw: unknown): Partial<Record<AiEngine, WorkerEngineState>> {
+  try {
+    const parsed: unknown = JSON.parse(asString(raw) || '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Partial<Record<AiEngine, WorkerEngineState>> = {};
+    for (const key of ['codex', 'agy'] as const) {
+      const entry = (parsed as Record<string, unknown>)[key];
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const obj = entry as Record<string, unknown>;
+        out[key] = {
+          conversationId: asNullableString(obj.conversationId),
+          hcomName: asNullableString(obj.hcomName),
+          model: asNullableString(obj.model),
+          reasoningEffort: asNullableString(obj.reasoningEffort),
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function mapSection(row: Row): ProjectSectionRecord {
+  return {
+    sectionId: asString(row.section_id),
+    name: asString(row.name),
+    collapsed: asNumber(row.collapsed) === 1,
+    sortOrder: row.sort_order === undefined || row.sort_order === null ? 0 : asNumber(row.sort_order),
+    createdAt: asString(row.created_at),
+    updatedAt: asString(row.updated_at),
+  };
+}
+
 function mapProject(row: Row): ProjectRecord {
   return {
     projectId: asString(row.project_id),
@@ -188,6 +292,7 @@ function mapProject(row: Row): ProjectRecord {
     gitCommonDir: asString(row.git_common_dir_raw),
     gitCommonDirKey: asString(row.git_common_dir),
     hcomDir: asString(row.hcom_dir),
+    sectionId: asNullableString(row.section_id),
     createdAt: asString(row.created_at),
     updatedAt: asString(row.updated_at),
   };
@@ -198,16 +303,28 @@ function mapCodex(row: Row): CodexSessionRecord {
   const sandboxMode: StoredCodexSandboxMode = rawSandbox === 'read-only' || rawSandbox === 'workspace-write' || rawSandbox === 'danger-full-access'
     ? rawSandbox
     : 'danger-full-access';
+  const aiEngine = parseAiEngine(row.ai_engine, 'codex');
+  const threadId = asNullableString(row.thread_id);
+  const hcomName = asNullableString(row.hcom_name);
+  const model = asNullableString(row.model);
+  const reasoningEffort = asNullableString(row.reasoning_effort);
+  const serviceTier = asNullableString(row.service_tier);
+  const engineSessions = parseOrchestratorEngineSessions(row.engine_sessions_json);
+  if (!engineSessions[aiEngine]) {
+    engineSessions[aiEngine] = { sessionId: threadId, hcomName, model, reasoningEffort, serviceTier };
+  }
   return {
     projectId: asString(row.project_id),
     cwd: asString(row.cwd),
-    threadId: asNullableString(row.thread_id),
-    hcomName: asNullableString(row.hcom_name),
-    model: asNullableString(row.model),
-    reasoningEffort: asNullableString(row.reasoning_effort),
-    serviceTier: asNullableString(row.service_tier),
+    aiEngine,
+    threadId,
+    hcomName,
+    model,
+    reasoningEffort,
+    serviceTier,
     sandboxMode,
     customInstructions: asString(row.custom_instructions),
+    engineSessions,
     status: asString(row.status) as CodexSessionStatus,
     lastError: asNullableString(row.last_error),
     updatedAt: asString(row.updated_at),
@@ -219,6 +336,15 @@ function mapWorker(row: Row): WorkerRecord {
   const permissionMode: WorkerPermissionMode = rawPerm === 'ask' || rawPerm === 'read-only' || rawPerm === 'always-proceed'
     ? rawPerm
     : 'always-proceed';
+  const aiEngine = parseAiEngine(row.ai_engine, 'agy');
+  const hcomName = asNullableString(row.hcom_name);
+  const conversationId = asNullableString(row.conversation_id);
+  const model = asNullableString(row.model);
+  const reasoningEffort = asNullableString(row.reasoning_effort);
+  const engineSessions = parseWorkerEngineSessions(row.engine_sessions_json);
+  if (!engineSessions[aiEngine]) {
+    engineSessions[aiEngine] = { conversationId, hcomName, model, reasoningEffort };
+  }
   return {
     workerId: asString(row.worker_id),
     projectId: asString(row.project_id),
@@ -226,11 +352,13 @@ function mapWorker(row: Row): WorkerRecord {
     name: asString(row.name),
     isDefault: asNumber(row.is_default) === 1,
     cwd: asString(row.cwd),
-    hcomName: asNullableString(row.hcom_name),
-    conversationId: asNullableString(row.conversation_id),
-    model: asNullableString(row.model),
-    reasoningEffort: asNullableString(row.reasoning_effort),
+    aiEngine,
+    hcomName,
+    conversationId,
+    model,
+    reasoningEffort,
     permissionMode,
+    engineSessions,
     status: asString(row.status) as WorkerSessionStatus,
     lastError: asNullableString(row.last_error),
     createdAt: asString(row.created_at),
@@ -304,6 +432,30 @@ function parseProgressSummary(raw: unknown): ProgressLogEntry[] {
   }
 }
 
+function parseFileChanges(raw: unknown): RequestFileChange[] {
+  try {
+    const parsed: unknown = JSON.parse(asString(raw) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    const out: RequestFileChange[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const path = asString(obj.path).trim();
+      if (!path) continue;
+      const st = obj.status === 'added' || obj.status === 'deleted' ? obj.status : 'modified';
+      out.push({
+        path,
+        status: st,
+        additions: Number.isFinite(Number(obj.additions)) ? Math.max(0, Math.floor(Number(obj.additions))) : 0,
+        deletions: Number.isFinite(Number(obj.deletions)) ? Math.max(0, Math.floor(Number(obj.deletions))) : 0,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function mapRequest(row: Row): RequestRecord {
   const rawMode = asString(row.mode);
   return {
@@ -321,6 +473,7 @@ function mapRequest(row: Row): RequestRecord {
     pendingApproval: parsePendingApproval(row.pending_approval_json),
     userReplies: parseUserReplies(row.user_replies_json),
     progressSummary: parseProgressSummary(row.progress_summary_json),
+    fileChanges: parseFileChanges(row.file_changes_json),
     finalText: asNullableString(row.final_text),
     error: asNullableString(row.error),
     createdAt: asString(row.created_at),
@@ -522,17 +675,32 @@ export class ProjectStore {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS project_sections (
+        section_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        collapsed INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_project_events_project_seq
         ON project_events(project_id, seq);
     `);
 
     // 기존 DB 업그레이드 호환을 위한 컬럼 마이그레이션
+    this.ensureColumn('projects', 'section_id', 'TEXT REFERENCES project_sections(section_id) ON DELETE SET NULL');
+
+    this.ensureColumn('codex_sessions', 'ai_engine', "TEXT NOT NULL DEFAULT 'codex'");
+    this.ensureColumn('codex_sessions', 'engine_sessions_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('codex_sessions', 'model', 'TEXT');
     this.ensureColumn('codex_sessions', 'reasoning_effort', 'TEXT');
     this.ensureColumn('codex_sessions', 'service_tier', 'TEXT');
     this.ensureColumn('codex_sessions', 'sandbox_mode', "TEXT NOT NULL DEFAULT 'danger-full-access'");
     this.ensureColumn('codex_sessions', 'custom_instructions', "TEXT NOT NULL DEFAULT ''");
 
+    this.ensureColumn('workers', 'ai_engine', "TEXT NOT NULL DEFAULT 'agy'");
+    this.ensureColumn('workers', 'engine_sessions_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('workers', 'model', 'TEXT');
     this.ensureColumn('workers', 'reasoning_effort', 'TEXT');
     this.ensureColumn('workers', 'permission_mode', "TEXT NOT NULL DEFAULT 'always-proceed'");
@@ -545,6 +713,7 @@ export class ProjectStore {
     this.ensureColumn('requests', 'pending_approval_json', 'TEXT');
     this.ensureColumn('requests', 'user_replies_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('requests', 'progress_summary_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('requests', 'file_changes_json', "TEXT NOT NULL DEFAULT '[]'");
 
     this.ensureColumn('delegations', 'round', 'INTEGER NOT NULL DEFAULT 1');
     this.ensureColumn('delegations', 'summary_text', 'TEXT');
@@ -553,6 +722,19 @@ export class ProjectStore {
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_delegations_project_reply_event
         ON delegations(project_id, reply_event_id) WHERE reply_event_id IS NOT NULL;
+    `);
+
+    // 이전 실행에서 비정상 종료되거나 종료된 요청에 매달린 잔류 위임 상태를 정리한다.
+    this.db.exec(`
+      UPDATE delegations
+      SET status = 'cancelled'
+      WHERE status IN ('sent', 'replied')
+        AND NOT EXISTS (
+          SELECT 1 FROM requests r
+          WHERE r.project_id = delegations.project_id
+            AND r.request_id = delegations.request_id
+            AND r.status IN ('accepted', 'codex_running', 'worker_working', 'codex_reviewing', 'waiting_approval')
+        );
     `);
   }
 
@@ -618,6 +800,75 @@ export class ProjectStore {
     });
   }
 
+  listSections(): ProjectSectionRecord[] {
+    const rows = this.db.prepare('SELECT * FROM project_sections ORDER BY sort_order ASC, created_at ASC, section_id ASC').all() as Row[];
+    return rows.map(mapSection);
+  }
+
+  getSection(sectionId: string): ProjectSectionRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM project_sections WHERE section_id = ?').get(sectionId) as Row | undefined;
+    return row ? mapSection(row) : undefined;
+  }
+
+  createSection(name: string): ProjectSectionRecord {
+    const trimmed = name.trim();
+    if (!trimmed) throw new Error('섹션 이름이 필요합니다.');
+    return this.transaction(() => {
+      const sectionId = randomUUID();
+      const now = nowIso();
+      const maxRow = this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM project_sections').get() as Row | undefined;
+      const sortOrder = (maxRow ? asNumber(maxRow.max_order) : -1) + 1;
+      this.db.prepare(`
+        INSERT INTO project_sections (section_id, name, collapsed, sort_order, created_at, updated_at)
+        VALUES (?, ?, 0, ?, ?, ?)
+      `).run(sectionId, trimmed, sortOrder, now, now);
+      return this.getSection(sectionId)!;
+    });
+  }
+
+  updateSection(
+    sectionId: string,
+    patch: Partial<{ name: string; collapsed: boolean; sortOrder: number }>,
+  ): ProjectSectionRecord {
+    return this.transaction(() => {
+      const current = this.getSection(sectionId);
+      if (!current) throw new Error(`섹션을 찾을 수 없습니다: ${sectionId}`);
+      const nextName = patch.name !== undefined ? patch.name.trim() : current.name;
+      if (!nextName) throw new Error('섹션 이름이 비어 있습니다.');
+      const nextCollapsed = patch.collapsed !== undefined ? patch.collapsed : current.collapsed;
+      const nextSortOrder = patch.sortOrder !== undefined ? patch.sortOrder : current.sortOrder;
+      const now = nowIso();
+      this.db.prepare(`
+        UPDATE project_sections
+        SET name = ?, collapsed = ?, sort_order = ?, updated_at = ?
+        WHERE section_id = ?
+      `).run(nextName, nextCollapsed ? 1 : 0, nextSortOrder, now, sectionId);
+      return this.getSection(sectionId)!;
+    });
+  }
+
+  deleteSection(sectionId: string): void {
+    this.transaction(() => {
+      const current = this.getSection(sectionId);
+      if (!current) throw new Error(`섹션을 찾을 수 없습니다: ${sectionId}`);
+      // 섹션 삭제 시 소속 프로젝트는 일반 목록으로 복귀하며 세션·기록은 보존한다.
+      this.db.prepare('UPDATE projects SET section_id = NULL, updated_at = ? WHERE section_id = ?').run(nowIso(), sectionId);
+      this.db.prepare('DELETE FROM project_sections WHERE section_id = ?').run(sectionId);
+    });
+  }
+
+  setProjectSection(projectId: string, sectionId: string | null): ProjectRecord {
+    return this.transaction(() => {
+      const project = this.getProject(projectId);
+      if (!project) throw new Error(`등록되지 않은 프로젝트입니다: ${projectId}`);
+      if (sectionId !== null && !this.getSection(sectionId)) {
+        throw new Error(`섹션을 찾을 수 없습니다: ${sectionId}`);
+      }
+      this.db.prepare('UPDATE projects SET section_id = ?, updated_at = ? WHERE project_id = ?').run(sectionId, nowIso(), projectId);
+      return this.getProject(projectId)!;
+    });
+  }
+
   listProjects(): ProjectRecord[] {
     const rows = this.db.prepare('SELECT * FROM projects ORDER BY created_at ASC, project_id ASC').all() as Row[];
     return rows.map(mapProject);
@@ -667,6 +918,7 @@ export class ProjectStore {
     projectId: string,
     patch: Partial<{
       cwd: string;
+      aiEngine: AiEngine;
       threadId: string | null;
       hcomName: string | null;
       model: string | null;
@@ -674,6 +926,9 @@ export class ProjectStore {
       serviceTier: string | null;
       sandboxMode: StoredCodexSandboxMode;
       customInstructions: string;
+      lastSeenRequestId: string | null;
+      needsContextHandoff: boolean;
+      outgoingLastSeenRequestId: string | null;
       status: CodexSessionStatus;
       lastError: string | null;
     }>,
@@ -681,32 +936,105 @@ export class ProjectStore {
     return this.transaction(() => {
       const current = this.getCodexSession(projectId);
       if (!current) throw new Error(`프로젝트 Codex 세션이 없습니다: ${projectId}`);
-      const nextThreadId = patch.threadId !== undefined ? patch.threadId : current.threadId;
+
+      const engineSessions: Partial<Record<AiEngine, OrchestratorEngineState>> = { ...current.engineSessions };
+      const prevCurrentMeta = engineSessions[current.aiEngine];
+      const outgoingLastSeen = patch.outgoingLastSeenRequestId !== undefined
+        ? patch.outgoingLastSeenRequestId
+        : (prevCurrentMeta?.lastSeenRequestId ?? null);
+      // 현재 활성 엔진의 최신 상태를 맵에 보관한다.
+      engineSessions[current.aiEngine] = {
+        sessionId: current.threadId,
+        hcomName: current.hcomName,
+        model: current.model,
+        reasoningEffort: current.reasoningEffort,
+        serviceTier: current.serviceTier,
+        ...(outgoingLastSeen ? { lastSeenRequestId: outgoingLastSeen } : {}),
+        ...(prevCurrentMeta?.needsContextHandoff ? { needsContextHandoff: true } : {}),
+      };
+
+      const targetEngine = patch.aiEngine ?? current.aiEngine;
+      const engineChanged = targetEngine !== current.aiEngine;
+      const restored = engineChanged
+        ? (engineSessions[targetEngine] ?? { sessionId: null, hcomName: null, model: null, reasoningEffort: null, serviceTier: null })
+        : undefined;
+
+      const nextThreadId = patch.threadId !== undefined
+        ? patch.threadId
+        : (engineChanged ? restored!.sessionId : current.threadId);
       if (nextThreadId) {
         const owner = this.findCodexByThreadId(nextThreadId);
         if (owner && owner.projectId !== projectId) {
-          throw new Error(`다른 프로젝트(${owner.projectId})에 귀속된 Codex 스레드 ID는 재사용할 수 없습니다.`);
+          throw new Error(`다른 프로젝트(${owner.projectId})에 귀속된 오케스트레이터 세션 ID는 재사용할 수 없습니다.`);
         }
       }
+
+      const nextHcomName = patch.hcomName !== undefined
+        ? patch.hcomName
+        : (engineChanged ? restored!.hcomName : current.hcomName);
+      const nextModel = patch.model !== undefined
+        ? patch.model
+        : (engineChanged ? restored!.model : current.model);
+      const nextEffort = patch.reasoningEffort !== undefined
+        ? patch.reasoningEffort
+        : (engineChanged ? restored!.reasoningEffort : current.reasoningEffort);
+      const nextServiceTier = patch.serviceTier !== undefined
+        ? patch.serviceTier
+        : (engineChanged ? (targetEngine === 'codex' ? restored!.serviceTier : null) : current.serviceTier);
+      const baseTargetMeta = engineChanged ? restored : engineSessions[targetEngine];
+      const nextLastSeen = patch.lastSeenRequestId !== undefined
+        ? patch.lastSeenRequestId
+        : (baseTargetMeta?.lastSeenRequestId ?? null);
+      const nextNeedsHandoff = patch.needsContextHandoff !== undefined
+        ? patch.needsContextHandoff
+        : Boolean(baseTargetMeta?.needsContextHandoff);
+
+      engineSessions[targetEngine] = {
+        sessionId: nextThreadId,
+        hcomName: nextHcomName,
+        model: nextModel,
+        reasoningEffort: nextEffort,
+        serviceTier: nextServiceTier,
+        ...(nextLastSeen ? { lastSeenRequestId: nextLastSeen } : {}),
+        ...(nextNeedsHandoff ? { needsContextHandoff: true } : {}),
+      };
+
       const next: CodexSessionRecord = {
         projectId,
         cwd: patch.cwd !== undefined ? patch.cwd : current.cwd,
+        aiEngine: targetEngine,
         threadId: nextThreadId,
-        hcomName: patch.hcomName !== undefined ? patch.hcomName : current.hcomName,
-        model: patch.model !== undefined ? patch.model : current.model,
-        reasoningEffort: patch.reasoningEffort !== undefined ? patch.reasoningEffort : current.reasoningEffort,
-        serviceTier: patch.serviceTier !== undefined ? patch.serviceTier : current.serviceTier,
+        hcomName: nextHcomName,
+        model: nextModel,
+        reasoningEffort: nextEffort,
+        serviceTier: nextServiceTier,
         sandboxMode: patch.sandboxMode !== undefined ? patch.sandboxMode : current.sandboxMode,
         customInstructions: patch.customInstructions !== undefined ? patch.customInstructions : current.customInstructions,
-        status: patch.status !== undefined ? patch.status : current.status,
-        lastError: patch.lastError !== undefined ? patch.lastError : current.lastError,
+        engineSessions,
+        status: patch.status !== undefined ? patch.status : (engineChanged ? 'stopped' : current.status),
+        lastError: patch.lastError !== undefined ? patch.lastError : (engineChanged ? null : current.lastError),
         updatedAt: nowIso(),
       };
       this.db.prepare(`
         UPDATE codex_sessions
-        SET cwd = ?, thread_id = ?, hcom_name = ?, model = ?, reasoning_effort = ?, service_tier = ?, sandbox_mode = ?, custom_instructions = ?, status = ?, last_error = ?, updated_at = ?
+        SET cwd = ?, ai_engine = ?, thread_id = ?, hcom_name = ?, model = ?, reasoning_effort = ?, service_tier = ?, sandbox_mode = ?, custom_instructions = ?, engine_sessions_json = ?, status = ?, last_error = ?, updated_at = ?
         WHERE project_id = ?
-      `).run(next.cwd, next.threadId, next.hcomName, next.model, next.reasoningEffort, next.serviceTier, next.sandboxMode, next.customInstructions, next.status, next.lastError, next.updatedAt, projectId);
+      `).run(
+        next.cwd,
+        next.aiEngine,
+        next.threadId,
+        next.hcomName,
+        next.model,
+        next.reasoningEffort,
+        next.serviceTier,
+        next.sandboxMode,
+        next.customInstructions,
+        JSON.stringify(next.engineSessions),
+        next.status,
+        next.lastError,
+        next.updatedAt,
+        projectId,
+      );
       return next;
     });
   }
@@ -746,6 +1074,7 @@ export class ProjectStore {
     name: string;
     requestKey: string;
     cwd: string;
+    aiEngine?: AiEngine;
     model?: string | null;
     reasoningEffort?: string | null;
     permissionMode?: WorkerPermissionMode;
@@ -758,18 +1087,29 @@ export class ProjectStore {
       if (existing) return { worker: mapWorker(existing), created: false };
       const workerId = randomUUID();
       const now = nowIso();
+      const aiEngine: AiEngine = input.aiEngine === 'codex' ? 'codex' : 'agy';
+      const initialEngineSessions = JSON.stringify({
+        [aiEngine]: {
+          conversationId: null,
+          hcomName: null,
+          model: input.model ?? null,
+          reasoningEffort: input.reasoningEffort ?? null,
+        },
+      });
       this.db.prepare(`
-        INSERT INTO workers (worker_id, project_id, request_key, name, is_default, cwd, hcom_name, conversation_id, model, reasoning_effort, permission_mode, status, last_error, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?, 'stopped', NULL, ?, ?)
+        INSERT INTO workers (worker_id, project_id, request_key, name, is_default, cwd, ai_engine, hcom_name, conversation_id, model, reasoning_effort, permission_mode, engine_sessions_json, status, last_error, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, ?, ?, 'stopped', NULL, ?, ?)
       `).run(
         workerId,
         input.projectId,
         input.requestKey,
         input.name.trim(),
         input.cwd,
+        aiEngine,
         input.model ?? null,
         input.reasoningEffort ?? null,
         input.permissionMode ?? 'always-proceed',
+        initialEngineSessions,
         now,
         now,
       );
@@ -783,6 +1123,7 @@ export class ProjectStore {
     patch: Partial<{
       name: string;
       cwd: string;
+      aiEngine: AiEngine;
       hcomName: string | null;
       conversationId: string | null;
       model: string | null;
@@ -799,38 +1140,77 @@ export class ProjectStore {
         if (foreign) throw new Error(`다른 프로젝트(${foreign.projectId}) 소속 워커입니다.`);
         throw new Error(`워커를 찾을 수 없습니다: ${workerId}`);
       }
-      const nextConvId = patch.conversationId !== undefined ? patch.conversationId : current.conversationId;
+
+      const engineSessions: Partial<Record<AiEngine, WorkerEngineState>> = { ...current.engineSessions };
+      engineSessions[current.aiEngine] = {
+        conversationId: current.conversationId,
+        hcomName: current.hcomName,
+        model: current.model,
+        reasoningEffort: current.reasoningEffort,
+      };
+
+      const targetEngine = patch.aiEngine ?? current.aiEngine;
+      const engineChanged = targetEngine !== current.aiEngine;
+      const restored = engineChanged
+        ? (engineSessions[targetEngine] ?? { conversationId: null, hcomName: null, model: null, reasoningEffort: null })
+        : undefined;
+
+      const nextConvId = patch.conversationId !== undefined
+        ? patch.conversationId
+        : (engineChanged ? restored!.conversationId : current.conversationId);
       if (nextConvId) {
         const owner = this.findWorkerByConversationId(nextConvId);
         if (owner && (owner.projectId !== projectId || owner.workerId !== workerId)) {
           throw new Error(`다른 워커(${owner.projectId}/${owner.workerId})에 귀속된 대화 ID는 재사용할 수 없습니다.`);
         }
       }
+
+      const nextHcomName = patch.hcomName !== undefined
+        ? patch.hcomName
+        : (engineChanged ? restored!.hcomName : current.hcomName);
+      const nextModel = patch.model !== undefined
+        ? patch.model
+        : (engineChanged ? restored!.model : current.model);
+      const nextEffort = patch.reasoningEffort !== undefined
+        ? patch.reasoningEffort
+        : (engineChanged ? restored!.reasoningEffort : current.reasoningEffort);
+
+      engineSessions[targetEngine] = {
+        conversationId: nextConvId,
+        hcomName: nextHcomName,
+        model: nextModel,
+        reasoningEffort: nextEffort,
+      };
+
       const next: WorkerRecord = {
         ...current,
         name: patch.name !== undefined ? patch.name : current.name,
         cwd: patch.cwd !== undefined ? patch.cwd : current.cwd,
-        hcomName: patch.hcomName !== undefined ? patch.hcomName : current.hcomName,
+        aiEngine: targetEngine,
+        hcomName: nextHcomName,
         conversationId: nextConvId,
-        model: patch.model !== undefined ? patch.model : current.model,
-        reasoningEffort: patch.reasoningEffort !== undefined ? patch.reasoningEffort : current.reasoningEffort,
+        model: nextModel,
+        reasoningEffort: nextEffort,
         permissionMode: patch.permissionMode !== undefined ? patch.permissionMode : current.permissionMode,
-        status: patch.status !== undefined ? patch.status : current.status,
-        lastError: patch.lastError !== undefined ? patch.lastError : current.lastError,
+        engineSessions,
+        status: patch.status !== undefined ? patch.status : (engineChanged ? 'stopped' : current.status),
+        lastError: patch.lastError !== undefined ? patch.lastError : (engineChanged ? null : current.lastError),
         updatedAt: nowIso(),
       };
       this.db.prepare(`
         UPDATE workers
-        SET name = ?, cwd = ?, hcom_name = ?, conversation_id = ?, model = ?, reasoning_effort = ?, permission_mode = ?, status = ?, last_error = ?, updated_at = ?
+        SET name = ?, cwd = ?, ai_engine = ?, hcom_name = ?, conversation_id = ?, model = ?, reasoning_effort = ?, permission_mode = ?, engine_sessions_json = ?, status = ?, last_error = ?, updated_at = ?
         WHERE project_id = ? AND worker_id = ?
       `).run(
         next.name,
         next.cwd,
+        next.aiEngine,
         next.hcomName,
         next.conversationId,
         next.model,
         next.reasoningEffort,
         next.permissionMode,
+        JSON.stringify(next.engineSessions),
         next.status,
         next.lastError,
         next.updatedAt,
@@ -944,6 +1324,7 @@ export class ProjectStore {
       pendingApproval: PendingApprovalRecord | null;
       userReplies: UserReplyEntry[];
       progressSummary: ProgressLogEntry[];
+      fileChanges: RequestFileChange[];
       finalText: string | null;
       error: string | null;
     }>,
@@ -962,6 +1343,7 @@ export class ProjectStore {
         pendingApproval: patch.pendingApproval !== undefined ? patch.pendingApproval : current.pendingApproval,
         userReplies: patch.userReplies !== undefined ? patch.userReplies : current.userReplies,
         progressSummary: patch.progressSummary !== undefined ? patch.progressSummary : current.progressSummary,
+        fileChanges: patch.fileChanges !== undefined ? patch.fileChanges : current.fileChanges,
         finalText: patch.finalText !== undefined ? patch.finalText : current.finalText,
         error: patch.error !== undefined ? patch.error : current.error,
         updatedAt: nowIso(),
@@ -970,7 +1352,7 @@ export class ProjectStore {
         UPDATE requests
         SET status = ?, round = ?, codex_turn_id = ?, review_turn_id = ?,
             pending_question = ?, pending_question_options_json = ?, pending_approval_json = ?,
-            user_replies_json = ?, progress_summary_json = ?,
+            user_replies_json = ?, progress_summary_json = ?, file_changes_json = ?,
             final_text = ?, error = ?, updated_at = ?
         WHERE project_id = ? AND request_id = ?
       `).run(
@@ -983,6 +1365,7 @@ export class ProjectStore {
         next.pendingApproval ? JSON.stringify(next.pendingApproval) : null,
         JSON.stringify(next.userReplies),
         JSON.stringify(next.progressSummary),
+        JSON.stringify(next.fileChanges),
         next.finalText,
         next.error,
         next.updatedAt,
@@ -1100,9 +1483,53 @@ export class ProjectStore {
 
   hasActiveDelegation(projectId: string, workerId?: string): boolean {
     const row = (workerId
-      ? this.db.prepare("SELECT 1 AS active FROM delegations WHERE project_id = ? AND worker_id = ? AND status IN ('sent', 'replied') LIMIT 1").get(projectId, workerId)
-      : this.db.prepare("SELECT 1 AS active FROM delegations WHERE project_id = ? AND status IN ('sent', 'replied') LIMIT 1").get(projectId)) as Row | undefined;
+      ? this.db.prepare(`
+          SELECT 1 AS active
+          FROM delegations d
+          JOIN requests r ON r.project_id = d.project_id AND r.request_id = d.request_id
+          WHERE d.project_id = ? AND d.worker_id = ?
+            AND d.status IN ('sent', 'replied')
+            AND r.status IN ('accepted', 'codex_running', 'worker_working', 'codex_reviewing', 'waiting_approval')
+          LIMIT 1
+        `).get(projectId, workerId)
+      : this.db.prepare(`
+          SELECT 1 AS active
+          FROM delegations d
+          JOIN requests r ON r.project_id = d.project_id AND r.request_id = d.request_id
+          WHERE d.project_id = ?
+            AND d.status IN ('sent', 'replied')
+            AND r.status IN ('accepted', 'codex_running', 'worker_working', 'codex_reviewing', 'waiting_approval')
+          LIMIT 1
+        `).get(projectId)) as Row | undefined;
     return Boolean(row);
+  }
+
+  cancelActiveWorkerWork(projectId: string, workerId: string): { cancelledRequestIds: string[] } {
+    return this.transaction(() => {
+      const now = nowIso();
+      this.db.prepare(`
+        UPDATE delegations
+        SET status = 'cancelled', updated_at = ?
+        WHERE project_id = ? AND worker_id = ? AND status IN ('sent', 'replied')
+      `).run(now, projectId, workerId);
+
+      const reqRows = this.db.prepare(`
+        SELECT request_id FROM requests
+        WHERE project_id = ? AND mode = 'direct_worker' AND target_worker_id = ?
+          AND status IN ('accepted', 'worker_working', 'waiting_approval')
+      `).all(projectId, workerId) as Row[];
+
+      const cancelledRequestIds = reqRows.map(r => asString(r.request_id)).filter(Boolean);
+      if (cancelledRequestIds.length > 0) {
+        this.db.prepare(`
+          UPDATE requests
+          SET status = 'cancelled', pending_approval_json = NULL, error = '워커 정지로 작업이 중단되었습니다.', updated_at = ?
+          WHERE project_id = ? AND mode = 'direct_worker' AND target_worker_id = ?
+            AND status IN ('accepted', 'worker_working', 'waiting_approval')
+        `).run(now, projectId, workerId);
+      }
+      return { cancelledRequestIds };
+    });
   }
 
   getCursor(projectId: string): HcomCursorRecord | undefined {

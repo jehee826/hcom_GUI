@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { AgyOrchestratorSession, isPendingAgyThreadId, type AgyOrchestratorOptions } from '../agy/index.ts';
 import { CodexSession, type CodexSandboxMode, type DynamicTool, type Progress, type SessionOptions, type ToolOutput, type ToolResult, type TurnResult } from '../codex/index.ts';
+import { defaultAgyCandidates, resolveExecutable } from '../server/diagnostics.ts';
+import type { SessionTokenUsage } from '../server/usage.ts';
 import {
   HcomAdapter,
   isJammedTerminal,
@@ -17,9 +20,19 @@ import {
   type WorkerLaunch,
   type WorkerLaunchOptions,
 } from '../hcom/index.ts';
-import { defaultGitInspector, normalizePathKey, validateRelativeDocPath, type GitInspector } from '../projects/git.ts';
+import {
+  captureWorkingTreeStats,
+  computeWorkingTreeDelta,
+  defaultGitInspector,
+  normalizePathKey,
+  readFileDiffPreview,
+  validateRelativeDocPath,
+  type GitInspector,
+  type WorkingFileStat,
+} from '../projects/git.ts';
 import {
   ProjectStore,
+  type AiEngine,
   type CodexSessionRecord,
   type DelegationRecord,
   type HandoffRecord,
@@ -27,6 +40,8 @@ import {
   type ProgressLogEntry,
   type ProjectEventRecord,
   type ProjectRecord,
+  type ProjectSectionRecord,
+  type RequestFileChange,
   type RequestRecord,
   type StoredCodexSandboxMode,
   type WorkerPermissionMode,
@@ -57,7 +72,7 @@ export interface HcomClient {
   stopLaunch(launch: WorkerLaunch, expectedSessionId?: string, expectedCwd?: string): Promise<void>;
   listParticipants(): Promise<ActiveParticipant[]>;
   getStoppedWorker(name: string): Promise<StoppedParticipant | undefined>;
-  settleWorker(name: string, timeoutMs?: number): Promise<boolean>;
+  settleWorker(name: string, timeoutMs?: number, engine?: AiEngine): Promise<boolean>;
   clearBannerOverlay(name: string, initialTerm?: TerminalState): Promise<boolean>;
   readTerminal(name: string): Promise<TerminalState>;
   injectInput?(name: string, text: string): Promise<void>;
@@ -70,17 +85,19 @@ export interface HcomClient {
 
 export interface LiveProgressEvent {
   readonly projectId: string;
-  readonly kind: 'request.progress' | 'worker.progress';
+  readonly kind: 'request.progress' | 'worker.progress' | 'usage.updated';
   readonly requestId?: string;
   readonly workerId?: string;
-  readonly entry: ProgressLogEntry;
-  readonly totalEntries: number;
+  readonly entry?: ProgressLogEntry;
+  readonly totalEntries?: number;
+  readonly tokenUsage?: SessionTokenUsage;
 }
 
 export interface ProjectManagerOptions {
   readonly dataDir: string;
   readonly store?: ProjectStore;
   readonly codexCommand: string;
+  readonly agyCommand?: string;
   readonly model?: string;
   readonly codexEffort?: string;
   readonly codexSandbox?: CodexSandboxMode;
@@ -92,6 +109,7 @@ export interface ProjectManagerOptions {
   readonly maxDelegationRounds?: number;
   readonly git?: GitInspector;
   readonly createCodex?: (options: SessionOptions) => Promise<CodexClient>;
+  readonly createAgyOrchestrator?: (options: AgyOrchestratorOptions) => Promise<CodexClient>;
   readonly createHcom?: (scope: ProjectScope) => HcomClient;
 }
 
@@ -107,6 +125,7 @@ export interface AddWorkerInput {
   readonly name: string;
   readonly requestKey: string;
   readonly cwd?: string;
+  readonly aiEngine?: AiEngine;
   readonly model?: string | null;
   readonly reasoningEffort?: string | null;
   readonly permissionMode?: WorkerPermissionMode;
@@ -114,6 +133,7 @@ export interface AddWorkerInput {
 }
 
 export interface UpdateCodexSettingsInput {
+  readonly aiEngine?: AiEngine;
   readonly model?: string | null;
   readonly reasoningEffort?: string | null;
   readonly serviceTier?: string | null;
@@ -134,6 +154,7 @@ export interface EnrichedProjectEvent extends ProjectEventRecord {
 }
 
 export interface UpdateWorkerSettingsInput {
+  readonly aiEngine?: AiEngine;
   readonly model?: string | null;
   readonly reasoningEffort?: string | null;
   readonly permissionMode?: WorkerPermissionMode;
@@ -211,11 +232,13 @@ interface ProjectRuntime {
   readonly settingsPath: string;
   codex?: CodexClient;
   codexCwd?: string;
+  codexEngine?: AiEngine;
   codexParticipant?: Participant;
   readonly launches: Map<string, WorkerLaunch>;
   readonly bindings: Map<string, WorkerBinding>;
   readonly events: HcomEvent[];
   readonly eventWaiters: Set<() => void>;
+  readonly warmUpPromises: Set<Promise<void>>;
   participantsCache?: { items: ActiveParticipant[]; cachedAt: number };
   eventError?: Error;
   stopFollow?: () => Promise<void>;
@@ -227,17 +250,17 @@ const delegateTools: DynamicTool[] = [
   {
     type: 'function',
     name: 'list_workers',
-    description: '현재 프로젝트의 hcom_gui 관리 워커(Antigravity/agy) 목록과 상태·모델·권한을 조회한다. 반환되는 모든 워커가 Antigravity(agy) 워커이며, 셸에서 agy나 hcom list를 직접 실행하지 말고 반드시 이 도구로 워커를 확인한다.',
+    description: '현재 프로젝트의 hcom_gui 관리 워커(Antigravity/Codex) 목록과 AI 종류·상태·모델·권한을 조회한다. 셸에서 agy/codex/hcom list를 직접 실행하지 말고 반드시 이 도구로 워커를 확인한다.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     type: 'function',
     name: 'delegate_work',
-    description: '현재 프로젝트의 hcom_gui 관리 워커(Antigravity/agy) 한 명에게 hcom으로 작업을 위임하거나 검수 후 보완 재지시를 보낸다. 한 턴에는 한 워커에게 하나씩만 전달하며, 셸에서 agy/hcom을 직접 호출하지 말고 반드시 이 도구를 사용한다.',
+    description: '현재 프로젝트의 hcom_gui 관리 워커 한 명에게 hcom으로 작업을 위임하거나 검수 후 보완 재지시를 보낸다. 한 턴에는 한 워커에게 하나씩만 전달하며, 셸에서 agy/codex/hcom을 직접 호출하지 말고 반드시 이 도구를 사용한다.',
     inputSchema: {
       type: 'object',
       properties: {
-        workerId: { type: 'string', description: '위임할 현재 프로젝트 소속 Antigravity(agy) 워커 ID' },
+        workerId: { type: 'string', description: '위임할 현재 프로젝트 소속 워커 ID' },
         task: { type: 'string', description: '워커에게 전달할 작업 또는 보완 재지시 내용' },
       },
       required: ['workerId', 'task'],
@@ -281,8 +304,10 @@ export class ProjectManager {
   private readonly ownsStore: boolean;
   private storeClosed = false;
   private readonly options: ProjectManagerOptions;
+  private readonly agyCommand: string;
   private readonly git: GitInspector;
   private readonly createCodex: (options: SessionOptions) => Promise<CodexClient>;
+  private readonly createAgyOrchestrator: (options: AgyOrchestratorOptions) => Promise<CodexClient>;
   private readonly createHcom: (scope: ProjectScope) => HcomClient;
   private readonly locks = new KeyedLock();
   private readonly runtimes = new Map<string, ProjectRuntime>();
@@ -290,6 +315,7 @@ export class ProjectManager {
   private readonly liveSubscribers = new Set<(event: LiveProgressEvent) => void>();
   private readonly requestProgress = new Map<string, ProgressLogEntry[]>();
   private readonly workerProgress = new Map<string, ProgressLogEntry[]>();
+  private readonly tokenUsageByProject = new Map<string, Partial<Record<AiEngine, SessionTokenUsage>>>();
   private readonly lastLiveEmitAt = new Map<string, number>();
 
   constructor(options: ProjectManagerOptions) {
@@ -297,8 +323,10 @@ export class ProjectManager {
     this.ownsStore = !options.store;
     this.store = options.store ?? new ProjectStore(join(options.dataDir, 'state.sqlite'));
     this.options = options;
+    this.agyCommand = options.agyCommand ?? resolveExecutable(undefined, 'agy', defaultAgyCandidates()) ?? 'agy';
     this.git = options.git ?? defaultGitInspector;
     this.createCodex = options.createCodex ?? (sessionOptions => CodexSession.connect(sessionOptions));
+    this.createAgyOrchestrator = options.createAgyOrchestrator ?? (agyOptions => AgyOrchestratorSession.connect(agyOptions));
     this.createHcom = options.createHcom ?? (scope => new HcomAdapter(scope));
   }
 
@@ -325,6 +353,27 @@ export class ProjectManager {
     if (!this.store.getSelectedProjectId()) this.store.selectProject(created.project.projectId);
     this.emitEvent(created.project.projectId, 'project.registered', { rootPath: info.rootPath });
     return this.getProjectSnapshot(created.project.projectId);
+  }
+
+  listSections(): ProjectSectionRecord[] {
+    return this.store.listSections();
+  }
+
+  createSection(name: string): ProjectSectionRecord {
+    return this.store.createSection(name);
+  }
+
+  updateSection(sectionId: string, patch: { name?: string; collapsed?: boolean; sortOrder?: number }): ProjectSectionRecord {
+    return this.store.updateSection(sectionId, patch);
+  }
+
+  deleteSection(sectionId: string): void {
+    this.store.deleteSection(sectionId);
+  }
+
+  setProjectSection(projectId: string, sectionId: string | null): ProjectSnapshot {
+    this.store.setProjectSection(projectId, sectionId);
+    return this.getProjectSnapshot(projectId);
   }
 
   listProjects(): ProjectSnapshot[] {
@@ -690,6 +739,46 @@ export class ProjectManager {
     }));
   }
 
+  async switchOrchestratorEngine(projectId: string, nextEngine: AiEngine): Promise<CodexSessionRecord> {
+    this.requireProject(projectId);
+    return this.locks.run(`codex:${projectId}`, async () => {
+      const current = this.store.getCodexSession(projectId)!;
+      if (current.aiEngine === nextEngine) return current;
+      const runtime = this.runtimes.get(projectId);
+      const liveBusy = Boolean(runtime?.activeRequest)
+        || current.status === 'running'
+        || current.status === 'starting';
+      if (liveBusy) {
+        throw new Error('진행 중인 작업이 끝난 뒤 오케스트레이터 AI를 변경할 수 있습니다.');
+      }
+      if (runtime?.codex) {
+        await runtime.codex.close().catch(() => {});
+        runtime.codex = undefined;
+        runtime.codexCwd = undefined;
+        runtime.codexEngine = undefined;
+      }
+      if (runtime?.codexParticipant) {
+        await runtime.hcom.stopCodex(runtime.codexParticipant).catch(() => {});
+        runtime.codexParticipant = undefined;
+      }
+      const outgoingLastSeen = this.latestCompletedOrchestratorRequestId(projectId);
+      const updated = this.store.updateCodexSession(projectId, {
+        aiEngine: nextEngine,
+        outgoingLastSeenRequestId: outgoingLastSeen,
+        needsContextHandoff: true,
+      });
+      this.emitEvent(projectId, 'codex.settings_updated', {
+        aiEngine: updated.aiEngine,
+        model: updated.model,
+        reasoningEffort: updated.reasoningEffort,
+        serviceTier: updated.serviceTier,
+        sandboxMode: updated.sandboxMode,
+        customInstructions: updated.customInstructions,
+      });
+      return updated;
+    });
+  }
+
   updateCodexSettings(projectId: string, input: UpdateCodexSettingsInput): CodexSessionRecord {
     this.requireProject(projectId);
     const updated = this.store.updateCodexSession(projectId, {
@@ -701,12 +790,13 @@ export class ProjectManager {
     });
     const runtime = this.runtimes.get(projectId);
     runtime?.codex?.setRuntimeConfig?.({
-      model: updated.model ?? this.options.model ?? null,
-      effort: updated.reasoningEffort ?? this.options.codexEffort ?? null,
-      serviceTier: updated.serviceTier ?? null,
+      model: updated.model ?? (updated.aiEngine === 'codex' ? this.options.model ?? null : null),
+      effort: updated.reasoningEffort ?? (updated.aiEngine === 'codex' ? this.options.codexEffort ?? null : null),
+      serviceTier: updated.aiEngine === 'codex' ? (updated.serviceTier ?? null) : null,
       sandbox: updated.sandboxMode,
     });
     this.emitEvent(projectId, 'codex.settings_updated', {
+      aiEngine: updated.aiEngine,
       model: updated.model,
       reasoningEffort: updated.reasoningEffort,
       serviceTier: updated.serviceTier,
@@ -718,19 +808,55 @@ export class ProjectManager {
 
   async updateWorkerSettings(projectId: string, workerId: string, input: UpdateWorkerSettingsInput): Promise<WorkerRecord> {
     this.requireProject(projectId);
-    this.assertWorkerBelongsToProject(projectId, workerId);
     const before = this.assertWorkerBelongsToProject(projectId, workerId);
+    const engineChanging = input.aiEngine !== undefined && input.aiEngine !== before.aiEngine;
+    if (engineChanging) {
+      const runtime = this.runtimes.get(projectId);
+      const activeReq = runtime?.activeRequest;
+      const activeTargetsThisWorker = Boolean(
+        activeReq && (
+          activeReq.delegation?.worker.workerId === workerId
+          || this.store.getRequest(projectId, activeReq.requestId)?.targetWorkerId === workerId
+        ),
+      );
+      if (before.status === 'working' || before.status === 'starting' || activeTargetsThisWorker) {
+        throw new Error('진행 중인 워커 작업이 끝난 뒤 워커 AI를 변경할 수 있습니다.');
+      }
+      const wasRunning = before.status === 'ready' || before.status === 'needs_attention';
+      if (wasRunning) {
+        await this.stopWorker(projectId, workerId);
+      }
+      const switched = this.store.updateWorker(projectId, workerId, {
+        aiEngine: input.aiEngine,
+        ...(input.model !== undefined ? { model: input.model?.trim() || null } : {}),
+        ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort?.trim() || null } : {}),
+        ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
+      });
+      this.emitEvent(projectId, 'worker.settings_updated', {
+        workerId,
+        aiEngine: switched.aiEngine,
+        model: switched.model,
+        reasoningEffort: switched.reasoningEffort,
+        permissionMode: switched.permissionMode,
+      });
+      if (wasRunning && input.applyNow !== false) {
+        return this.startWorker(projectId, workerId);
+      }
+      return switched;
+    }
+
     const updated = this.store.updateWorker(projectId, workerId, {
       ...(input.model !== undefined ? { model: input.model?.trim() || null } : {}),
       ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort?.trim() || null } : {}),
       ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
     });
     const runtime = this.runtimes.get(projectId);
-    if (runtime) {
+    if (runtime && updated.aiEngine === 'agy') {
       await this.writeWorkerSettingsFile(projectId, this.workerSettingsPathFor(projectId, updated), [updated.cwd], updated.permissionMode);
     }
     this.emitEvent(projectId, 'worker.settings_updated', {
       workerId,
+      aiEngine: updated.aiEngine,
       model: updated.model,
       reasoningEffort: updated.reasoningEffort,
       permissionMode: updated.permissionMode,
@@ -840,6 +966,10 @@ export class ProjectManager {
     return items;
   }
 
+  getProjectTokenUsage(projectId: string): Partial<Record<AiEngine, SessionTokenUsage>> {
+    return { ...(this.tokenUsageByProject.get(projectId) ?? {}) };
+  }
+
   getCachedHcomParticipants(projectId: string): ActiveParticipant[] {
     return this.runtimes.get(projectId)?.participantsCache?.items ?? [];
   }
@@ -869,6 +999,7 @@ export class ProjectManager {
         name: input.name,
         requestKey: input.requestKey,
         cwd: targetCwd,
+        aiEngine: input.aiEngine ?? 'agy',
         model: input.model ?? null,
         reasoningEffort: input.reasoningEffort ?? null,
         permissionMode: input.permissionMode ?? 'always-proceed',
@@ -928,17 +1059,22 @@ export class ProjectManager {
       }
 
       worker = this.store.updateWorker(projectId, workerId, { status: 'starting', lastError: null });
+      this.emitEvent(projectId, 'worker.status', { workerId, status: 'starting' });
       let launch: WorkerLaunch | undefined;
       try {
         const settingsPath = this.workerSettingsPathFor(projectId, worker);
-        await this.writeWorkerSettingsFile(projectId, settingsPath, [worker.cwd], worker.permissionMode);
-        if (!worker.isDefault) {
-          // 기본 agy-settings.json에도 추가 worktree 경로를 trustedWorkspaces로 동기화한다.
-          await this.writeWorkerSettingsFile(projectId, runtime.settingsPath, [worker.cwd]);
+        if (worker.aiEngine === 'agy') {
+          await this.writeWorkerSettingsFile(projectId, settingsPath, [worker.cwd], worker.permissionMode);
+          if (!worker.isDefault) {
+            // 기본 agy-settings.json에도 추가 worktree 경로를 trustedWorkspaces로 동기화한다.
+            await this.writeWorkerSettingsFile(projectId, runtime.settingsPath, [worker.cwd]);
+          }
         }
         const launchOpts: WorkerLaunchOptions = {
-          settingsPath,
+          ...(worker.aiEngine === 'agy' ? { settingsPath } : {}),
           cwd: worker.cwd,
+          engine: worker.aiEngine,
+          permissionMode: worker.permissionMode,
           ...(worker.model ? { model: worker.model } : {}),
           ...(worker.reasoningEffort ? { effort: worker.reasoningEffort } : {}),
         };
@@ -964,7 +1100,7 @@ export class ProjectManager {
           launch = await runtime.hcom.launchWorker(launchOpts);
         }
         runtime.launches.set(workerId, launch);
-        await this.prepareWorkerLaunch(runtime.hcom, launch);
+        await this.prepareWorkerLaunch(runtime.hcom, launch, worker.aiEngine);
       } catch (error) {
         if (launch) {
           await runtime.hcom.stopLaunch(launch, worker.conversationId ?? undefined, worker.cwd).catch(() => {});
@@ -973,6 +1109,7 @@ export class ProjectManager {
         const message = error instanceof Error ? error.message : String(error);
         const status: WorkerSessionStatus = /로컬 확인/.test(message) ? 'needs_attention' : 'error';
         this.store.updateWorker(projectId, workerId, { status, lastError: message });
+        this.emitEvent(projectId, 'worker.status', { workerId, status, lastError: message });
         throw error;
       }
 
@@ -1033,6 +1170,18 @@ export class ProjectManager {
 
       runtime.bindings.delete(workerId);
       runtime.launches.delete(workerId);
+      // 워커 정지 시 이 워커를 기다리던 진행 중 위임·직접 요청도 함께 정리한다.
+      const activeReq = runtime.activeRequest;
+      if (activeReq) {
+        const reqRecord = this.store.getRequest(projectId, activeReq.requestId);
+        if (activeReq.delegation?.worker.workerId === workerId || reqRecord?.targetWorkerId === workerId) {
+          activeReq.abortController.abort();
+        }
+      }
+      const { cancelledRequestIds } = this.store.cancelActiveWorkerWork(projectId, workerId);
+      for (const cancelledId of cancelledRequestIds) {
+        this.emitEvent(projectId, 'request.cancelled', { requestId: cancelledId, status: 'cancelled' });
+      }
       const updated = this.store.updateWorker(projectId, workerId, { status: 'stopped', lastError: null });
       this.emitEvent(projectId, 'worker.stopped', { workerId, hcomName: worker.hcomName, conversationId: worker.conversationId });
       return updated;
@@ -1077,6 +1226,7 @@ export class ProjectManager {
           }
           runtime.codex = nextCodex;
           runtime.codexCwd = nextCwd;
+          runtime.codexEngine = current.aiEngine;
           this.store.updateCodexSession(projectId, { cwd: nextCwd, status: 'ready', lastError: null });
           this.refreshHandoffGitState(projectId, nextCwd);
           this.emitEvent(projectId, 'codex.worktree_switched', { cwd: nextCwd, threadId: current.threadId });
@@ -1137,9 +1287,16 @@ export class ProjectManager {
 
       let launch: WorkerLaunch | undefined;
       try {
-        launch = await runtime.hcom.resumeWorker(binding, { settingsPath: runtime.settingsPath, cwd: nextCwd });
+        launch = await runtime.hcom.resumeWorker(binding, {
+          ...(worker.aiEngine === 'agy' ? { settingsPath: runtime.settingsPath } : {}),
+          cwd: nextCwd,
+          engine: worker.aiEngine,
+          permissionMode: worker.permissionMode,
+          ...(worker.model ? { model: worker.model } : {}),
+          ...(worker.reasoningEffort ? { effort: worker.reasoningEffort } : {}),
+        });
         runtime.launches.set(workerId, launch);
-        await this.prepareWorkerLaunch(runtime.hcom, launch);
+        await this.prepareWorkerLaunch(runtime.hcom, launch, worker.aiEngine);
         const verified = await runtime.hcom.verifyResumedWorker(binding, nextCwd);
         runtime.bindings.set(workerId, verified);
         this.store.updateWorker(projectId, workerId, { cwd: nextCwd, status: 'ready', lastError: null });
@@ -1168,7 +1325,7 @@ export class ProjectManager {
       projectId,
       name: readyWorker.hcomName,
       sessionId: readyWorker.conversationId ?? '',
-      tool: 'agy',
+      tool: readyWorker.aiEngine,
       status: readyWorker.status,
     };
     this.store.updateWorker(projectId, workerId, { status: 'working', lastError: null });
@@ -1195,9 +1352,12 @@ export class ProjectManager {
     this.emitEvent(projectId, 'request.accepted', { requestId, prompt, mode: 'codex' });
 
     const customInstructions = this.store.getCodexSession(projectId)?.customInstructions.trim() ?? '';
-    const turnText = customInstructions
-      ? `[사용자 지침]\n${customInstructions}\n\n${prompt}`
-      : prompt;
+    const handoffContext = this.buildCrossEngineHandoffPrompt(projectId, requestId);
+    const parts: string[] = [];
+    if (customInstructions) parts.push(`[사용자 지침]\n${customInstructions}`);
+    if (handoffContext) parts.push(handoffContext);
+    parts.push(handoffContext ? `[현재 사용자 요청]\n${prompt}` : prompt);
+    const turnText = parts.join('\n\n');
 
     return this.locks.run(`request:${projectId}`, async () => {
       return this.runCodexRequestLoop(projectId, requestId, { text: turnText });
@@ -1289,6 +1449,7 @@ export class ProjectManager {
       try {
         runtime = await this.ensureRuntime(projectId);
         const worker = this.assertWorkerBelongsToProject(projectId, workerId);
+        const beforeWorkStats = captureWorkingTreeStats(worker.cwd);
         const readyWorker = await this.ensureWorkerLiveForSend(projectId, runtime, worker);
         if (!readyWorker.hcomName) throw new Error('워커가 hcom에 등록되지 않았습니다.');
 
@@ -1297,7 +1458,7 @@ export class ProjectManager {
           projectId,
           name: readyWorker.hcomName,
           sessionId: readyWorker.conversationId ?? '',
-          tool: 'agy',
+          tool: readyWorker.aiEngine,
           status: readyWorker.status,
         };
         const abortController = new AbortController();
@@ -1342,10 +1503,13 @@ export class ProjectManager {
         await this.bindAfterReply(projectId, workerId, readyWorker, runtime);
         this.store.updateDelegation(projectId, delegation.delegationId, { status: 'reviewed', reviewedAt: new Date().toISOString() });
         this.store.updateWorker(projectId, workerId, { status: 'ready', lastError: null });
+        const progressSummary = this.snapshotRequestProgress(projectId, requestId);
+        const fileChanges = this.collectRequestFileChanges(readyWorker.cwd, beforeWorkStats, progressSummary);
         const finalRecord = this.store.updateRequest(projectId, requestId, {
           status: 'completed',
           pendingApproval: null,
-          progressSummary: this.snapshotRequestProgress(projectId, requestId),
+          progressSummary,
+          fileChanges,
           finalText: replyText,
           error: null,
         });
@@ -1405,7 +1569,7 @@ export class ProjectManager {
           projectId,
           name: worker.hcomName,
           sessionId: worker.conversationId ?? '',
-          tool: 'agy',
+          tool: worker.aiEngine,
           status: worker.status,
         };
         const pending: PendingDelegation = {
@@ -1518,6 +1682,8 @@ export class ProjectManager {
     const maxRounds = this.options.maxDelegationRounds ?? 8;
     const currentReq = this.store.getRequest(projectId, requestId)!;
     const abortController = new AbortController();
+    const projectRootCwd = this.store.getCodexSession(projectId)?.cwd ?? this.requireProject(projectId).rootPath;
+    const beforeWorkStats = captureWorkingTreeStats(projectRootCwd);
 
     let nextInput = initialInput;
     let pendingReviewDelegation = reviewingDelegation;
@@ -1533,6 +1699,7 @@ export class ProjectManager {
         delegation: resumedPending,
       };
       runtime.activeRequest = active;
+      this.warmUpStoppedWorkers(projectId, runtime);
       while (true) {
         if (abortController.signal.aborted || this.store.getRequest(projectId, requestId)?.status === 'cancelled') {
           throw new RequestCancelledError();
@@ -1557,6 +1724,22 @@ export class ProjectManager {
           active.delegation = undefined;
           active.pendingQuestion = undefined;
           const turn = await codex.runTurn(nextInput);
+
+          // Antigravity 오케스트레이터는 첫 턴의 init/result에서 실제 conversation_id가 확정된다.
+          // 또한 현재 턴이 AI에 정상 전달되었으므로 이 엔진의 마지막 확인 요청 ID와 맥락 인계 완료 상태를 갱신한다.
+          {
+            const savedCodex = this.store.getCodexSession(projectId);
+            const threadPatch = turn.threadId && !isPendingAgyThreadId(turn.threadId) && savedCodex && savedCodex.threadId !== turn.threadId
+              ? { threadId: turn.threadId }
+              : {};
+            if (savedCodex) {
+              this.store.updateCodexSession(projectId, {
+                ...threadPatch,
+                lastSeenRequestId: requestId,
+                needsContextHandoff: false,
+              });
+            }
+          }
 
           if (abortController.signal.aborted || this.store.getRequest(projectId, requestId)?.status === 'cancelled') {
             throw new RequestCancelledError();
@@ -1604,6 +1787,11 @@ export class ProjectManager {
               : turn.status === 'needs_final_answer'
                 ? 'needs_verification'
                 : turn.status;
+            const progressSummary = this.snapshotRequestProgress(projectId, requestId);
+            const sessionCwd = this.store.getCodexSession(projectId)!.cwd;
+            const fileChanges = finalStatus === 'completed'
+              ? this.collectRequestFileChanges(sessionCwd, beforeWorkStats, progressSummary)
+              : [];
             const finalRecord = this.store.updateRequest(projectId, requestId, {
               status: finalStatus,
               round: active.round,
@@ -1612,7 +1800,8 @@ export class ProjectManager {
               pendingQuestion: null,
               pendingQuestionOptions: [],
               pendingApproval: null,
-              progressSummary: this.snapshotRequestProgress(projectId, requestId),
+              progressSummary,
+              fileChanges,
               finalText: turn.finalText ?? null,
               error: turn.reason ?? null,
             });
@@ -1731,6 +1920,7 @@ export class ProjectManager {
     await Promise.allSettled([
       stopFollow ? stopFollow() : Promise.resolve(),
       runtime.codex ? runtime.codex.close() : Promise.resolve(),
+      ...runtime.warmUpPromises,
     ]);
   }
 
@@ -1751,6 +1941,7 @@ export class ProjectManager {
     for (const settled of await Promise.allSettled([
       stopFollow ? stopFollow() : Promise.resolve(),
       runtime.codex ? runtime.codex.close() : Promise.resolve(),
+      ...runtime.warmUpPromises,
     ])) {
       if (settled.status === 'rejected') errors.push(settled.reason);
     }
@@ -1869,6 +2060,7 @@ export class ProjectManager {
         bindings: new Map(),
         events: [],
         eventWaiters: new Set(),
+        warmUpPromises: new Set(),
         reconciled: false,
       };
       this.runtimes.set(projectId, runtime);
@@ -2073,16 +2265,22 @@ export class ProjectManager {
       const project = this.requireProject(projectId);
       const runtime = await this.ensureRuntime(projectId);
       const codexRec = this.store.getCodexSession(projectId)!;
-      if (runtime.codex) {
+      if (runtime.codex && runtime.codexEngine === codexRec.aiEngine) {
         await this.ensureCodexParticipant(projectId, runtime);
         return runtime.codex;
+      }
+      if (runtime.codex && runtime.codexEngine !== codexRec.aiEngine) {
+        await runtime.codex.close().catch(() => {});
+        runtime.codex = undefined;
+        runtime.codexCwd = undefined;
+        runtime.codexEngine = undefined;
       }
 
       this.store.updateCodexSession(projectId, { status: 'starting', lastError: null });
       try {
         const client = await this.connectCodexForCwd(project, runtime, codexRec.cwd);
         let threadId: string;
-        if (codexRec.threadId) {
+        if (codexRec.threadId && !isPendingAgyThreadId(codexRec.threadId)) {
           threadId = await client.resumeThread(codexRec.threadId);
         } else {
           threadId = await client.startThread();
@@ -2090,6 +2288,7 @@ export class ProjectManager {
         const participant = await runtime.hcom.startCodex(threadId);
         runtime.codex = client;
         runtime.codexCwd = codexRec.cwd;
+        runtime.codexEngine = codexRec.aiEngine;
         runtime.codexParticipant = participant;
         this.store.updateCodexSession(projectId, {
           threadId,
@@ -2097,7 +2296,7 @@ export class ProjectManager {
           status: 'ready',
           lastError: null,
         });
-        this.emitEvent(projectId, 'codex.started', { threadId, hcomName: participant.name, cwd: codexRec.cwd });
+        this.emitEvent(projectId, 'codex.started', { aiEngine: codexRec.aiEngine, threadId, hcomName: participant.name, cwd: codexRec.cwd });
         return client;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2170,11 +2369,52 @@ export class ProjectManager {
   }
 
   private handleCodexProgress(projectId: string, runtime: ProjectRuntime, event: Progress): void {
-    const active = runtime.activeRequest;
-    if (!active) return;
     const method = event.method;
     const params = event.params;
     const now = new Date().toISOString();
+
+    if (method === 'thread/tokenUsage/updated') {
+      const tu = params.tokenUsage && typeof params.tokenUsage === 'object' && !Array.isArray(params.tokenUsage)
+        ? params.tokenUsage as Record<string, unknown>
+        : {};
+      const total = tu.total && typeof tu.total === 'object' && !Array.isArray(tu.total)
+        ? tu.total as Record<string, unknown>
+        : (tu.last && typeof tu.last === 'object' && !Array.isArray(tu.last) ? tu.last as Record<string, unknown> : {});
+      const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0;
+      const inputTokens = num(total.inputTokens);
+      const cachedInputTokens = num(total.cachedInputTokens);
+      const outputTokens = num(total.outputTokens);
+      const reasoningTokens = num(total.reasoningOutputTokens);
+      const totalTokens = num(total.totalTokens) || (inputTokens + outputTokens + reasoningTokens);
+      const ctxRaw = typeof tu.modelContextWindow === 'number' && Number.isFinite(tu.modelContextWindow)
+        ? Math.floor(tu.modelContextWindow)
+        : null;
+      const engine: AiEngine = params.engine === 'agy' || runtime.codexEngine === 'agy' ? 'agy' : 'codex';
+      if (totalTokens > 0) {
+        const snapshot: SessionTokenUsage = {
+          engine,
+          inputTokens,
+          cachedInputTokens,
+          outputTokens,
+          reasoningTokens,
+          totalTokens,
+          contextWindow: ctxRaw,
+          updatedAt: now,
+        };
+        const cur = this.tokenUsageByProject.get(projectId) ?? {};
+        cur[engine] = snapshot;
+        this.tokenUsageByProject.set(projectId, cur);
+        for (const listener of this.liveSubscribers) {
+          try {
+            listener({ projectId, kind: 'usage.updated', tokenUsage: snapshot });
+          } catch {}
+        }
+      }
+      return;
+    }
+
+    const active = runtime.activeRequest;
+    if (!active) return;
 
     if (method === 'turn/started') {
       this.pushRequestProgress(projectId, active.requestId, {
@@ -2289,6 +2529,27 @@ export class ProjectManager {
 
   private async connectCodexForCwd(project: ProjectRecord, runtime: ProjectRuntime, cwd: string): Promise<CodexClient> {
     const codexRec = this.store.getCodexSession(project.projectId);
+    const engine: AiEngine = codexRec?.aiEngine ?? 'codex';
+    if (engine === 'agy') {
+      const orchSettingsPath = join(project.hcomDir, 'agy-orchestrator-settings.json');
+      const permMode: WorkerPermissionMode = codexRec?.sandboxMode === 'read-only'
+        ? 'read-only'
+        : 'always-proceed';
+      await this.writeWorkerSettingsFile(project.projectId, orchSettingsPath, [cwd], permMode);
+      return this.createAgyOrchestrator({
+        command: this.agyCommand,
+        cwd,
+        settingsPath: orchSettingsPath,
+        model: codexRec?.model ?? undefined,
+        effort: codexRec?.reasoningEffort ?? undefined,
+        sandbox: codexRec?.sandboxMode ?? this.options.codexSandbox ?? 'danger-full-access',
+        env: this.options.env ?? process.env,
+        hcomDir: project.hcomDir,
+        dynamicTools: delegateTools,
+        onToolCall: params => this.handleCodexToolCall(project.projectId, runtime, params),
+        onProgress: event => this.handleCodexProgress(project.projectId, runtime, event),
+      });
+    }
     return this.createCodex({
       command: this.options.codexCommand,
       cwd,
@@ -2302,6 +2563,142 @@ export class ProjectManager {
       onToolCall: params => this.handleCodexToolCall(project.projectId, runtime, params),
       onProgress: event => this.handleCodexProgress(project.projectId, runtime, event),
     });
+  }
+
+  private latestCompletedOrchestratorRequestId(projectId: string): string | null {
+    const requests = this.store.listRequests(projectId);
+    for (let i = requests.length - 1; i >= 0; i -= 1) {
+      const req = requests[i]!;
+      if (req.mode !== 'codex') continue;
+      if (req.status === 'completed' || Boolean(req.finalText?.trim()) || req.userReplies.length > 0) {
+        return req.requestId;
+      }
+    }
+    return null;
+  }
+
+  private buildCrossEngineHandoffPrompt(projectId: string, currentRequestId: string): string | null {
+    const codex = this.store.getCodexSession(projectId);
+    if (!codex) return null;
+    const engineState = codex.engineSessions[codex.aiEngine];
+    if (!engineState?.needsContextHandoff) return null;
+
+    const history = this.store.listRequests(projectId).filter(
+      req => req.requestId !== currentRequestId
+        && req.mode === 'codex'
+        && (req.status === 'completed' || Boolean(req.finalText?.trim()) || req.userReplies.length > 0),
+    );
+    if (history.length === 0) return null;
+
+    let unseen = history;
+    const lastSeenId = engineState.lastSeenRequestId;
+    if (lastSeenId) {
+      const idx = history.findIndex(req => req.requestId === lastSeenId);
+      if (idx >= 0) {
+        unseen = history.slice(idx + 1);
+      }
+    }
+    if (unseen.length === 0) return null;
+
+    const recent = unseen.slice(-8);
+    const clip = (text: string, max: number): string => {
+      const normalized = text.replace(/\r\n/g, '\n').trim();
+      if (normalized.length <= max) return normalized;
+      return `${normalized.slice(0, max - 15).trimEnd()} ...(이하 생략)`;
+    };
+
+    const lines: string[] = [
+      '[이전 AI 세션 맥락 인계]',
+      '아래는 이 프로젝트에서 직전 AI 오케스트레이터와 나눈 최근 대화 기록입니다. 이 맥락을 그대로 이어서 사용자의 새 요청을 처리하세요.',
+      '',
+    ];
+
+    let budget = 5400;
+    recent.forEach((req, idx) => {
+      const blockLines: string[] = [`(${idx + 1}) 사용자: ${clip(req.prompt, 420)}`];
+      for (const reply of req.userReplies) {
+        blockLines.push(`    질문/답변: Q. ${clip(reply.question, 160)} / A. ${clip(reply.answer, 200)}`);
+      }
+      if (req.finalText?.trim()) {
+        blockLines.push(`    이전 AI 응답: ${clip(req.finalText, 900)}`);
+      }
+      const block = blockLines.join('\n');
+      if (budget - block.length >= 0 || idx === recent.length - 1) {
+        lines.push(block);
+        budget -= block.length;
+      }
+    });
+
+    const handoff = this.store.getHandoff(projectId);
+    const metaLines: string[] = [];
+    if (handoff?.branchStatus?.trim() && handoff.branchStatus.trim() !== 'Git 없음') {
+      metaLines.push(`- 브랜치/작업 상태: ${clip(handoff.branchStatus, 200)}`);
+    }
+    if (handoff?.goal?.trim() && handoff.goal.trim() !== '미설정') {
+      metaLines.push(`- 프로젝트 목표: ${clip(handoff.goal, 240)}`);
+    }
+    if (handoff?.lastWorkerReport?.trim()) metaLines.push(`- 최근 워커 보고: ${clip(handoff.lastWorkerReport, 480)}`);
+    if (metaLines.length > 0) {
+      lines.push('', '[현재 작업 요약]', ...metaLines);
+    }
+
+    return lines.join('\n');
+  }
+
+  readProjectFileDiff(projectId: string, relPath: string): { path: string; diff: string } {
+    const project = this.requireProject(projectId);
+    const cwd = this.store.getCodexSession(projectId)?.cwd ?? project.rootPath;
+    return readFileDiffPreview(cwd, relPath);
+  }
+
+  private collectRequestFileChanges(
+    cwd: string,
+    beforeStats: Map<string, WorkingFileStat> | null,
+    progressSummary: ProgressLogEntry[],
+  ): RequestFileChange[] {
+    const afterStats = captureWorkingTreeStats(cwd);
+    const gitDelta = computeWorkingTreeDelta(beforeStats, afterStats);
+    if (gitDelta.length > 0) return gitDelta;
+
+    // Git 저장소가 아니거나 Git diff가 없는 경우 도구 file_change 로그에서 변경 파일 목록을 보완 추출한다.
+    const fallback = new Map<string, RequestFileChange>();
+    for (const entry of progressSummary) {
+      if (entry.kind !== 'file_change' || !entry.detail) continue;
+      try {
+        const parsed = JSON.parse(entry.detail) as unknown;
+        if (!Array.isArray(parsed)) continue;
+        for (const ch of parsed) {
+          if (!ch || typeof ch !== 'object') continue;
+          const obj = ch as Record<string, unknown>;
+          const rawPath = typeof obj.path === 'string' ? obj.path.trim() : '';
+          if (!rawPath) continue;
+          const kindStr = typeof obj.kind === 'string' ? obj.kind.toLowerCase() : '';
+          const status: RequestFileChange['status'] = kindStr === 'add' || kindStr === 'create'
+            ? 'added'
+            : kindStr === 'delete'
+              ? 'deleted'
+              : 'modified';
+          fallback.set(rawPath, { path: rawPath, status, additions: 0, deletions: 0 });
+        }
+      } catch {}
+    }
+    return [...fallback.values()].slice(0, 40);
+  }
+
+  private warmUpStoppedWorkers(projectId: string, runtime: ProjectRuntime): void {
+    const candidates = this.store.listWorkers(projectId).filter(
+      worker => worker.status === 'stopped' || worker.status === 'disconnected' || worker.status === 'error',
+    );
+    if (candidates.length === 0) return;
+    for (const worker of candidates) {
+      const p = this.startWorker(projectId, worker.workerId)
+        .then(() => {})
+        .catch(() => {})
+        .finally(() => {
+          runtime.warmUpPromises.delete(p);
+        });
+      runtime.warmUpPromises.add(p);
+    }
   }
 
   private async ensureWorkerLiveForSend(
@@ -2332,7 +2729,7 @@ export class ProjectManager {
       const workers = this.store.listWorkers(projectId).map(worker => ({
         workerId: worker.workerId,
         name: worker.name,
-        tool: 'agy',
+        tool: worker.aiEngine,
         status: worker.status,
         ...(worker.isDefault ? { isDefault: true } : {}),
         ...(worker.hcomName ? { hcomName: worker.hcomName } : {}),
@@ -2405,7 +2802,7 @@ export class ProjectManager {
         projectId,
         name: readyWorker.hcomName,
         sessionId: readyWorker.conversationId ?? '',
-        tool: 'agy',
+        tool: readyWorker.aiEngine,
         status: readyWorker.status,
       };
       this.store.updateWorker(projectId, readyWorker.workerId, { status: 'working', lastError: null });
@@ -2430,11 +2827,11 @@ export class ProjectManager {
     return { success: false, contentItems: [{ type: 'inputText', text: `지원하지 않는 도구입니다: ${String(params.tool)}` }] };
   }
 
-  private async prepareWorkerLaunch(hcom: HcomClient, launch: WorkerLaunch): Promise<void> {
+  private async prepareWorkerLaunch(hcom: HcomClient, launch: WorkerLaunch, engine: AiEngine = 'agy'): Promise<void> {
     if (launch.readiness === 'needs_attention') {
       throw new Error(`워커 실행에 로컬 확인이 필요합니다 (${launch.name})`);
     }
-    if (await hcom.settleWorker(launch.name)) return;
+    if (await hcom.settleWorker(launch.name, undefined, engine)) return;
     if (launch.readiness === 'ready') return;
     const term = await hcom.readTerminal(launch.name).catch(() => undefined);
     if (term?.ready) return;
@@ -2598,7 +2995,9 @@ export class ProjectManager {
         }
         const term = await runtime.hcom.readTerminal(target.name).catch(() => undefined);
         if (term) {
-          const bannerCleared = await runtime.hcom.clearBannerOverlay(target.name, term).catch(() => false);
+          const bannerCleared = target.tool === 'codex'
+            ? false
+            : await runtime.hcom.clearBannerOverlay(target.name, term).catch(() => false);
           if (bannerCleared) {
             jammedSince = undefined;
           } else if (isJammedTerminal(term, requestEventId)) {
