@@ -10,13 +10,35 @@ export interface CliCheck {
   readonly ok: boolean;
   readonly path: string | null;
   readonly version: string | null;
+  readonly authenticated?: boolean;
+  readonly authReason?: string;
   readonly error?: string;
+}
+
+export interface RoleEngineStatus {
+  readonly engine: 'codex' | 'agy';
+  readonly label: string;
+  readonly available: boolean;
+  readonly verified: boolean;
+  readonly reason?: string;
+}
+
+export interface RoleCapabilities {
+  readonly orchestrator: {
+    readonly codex: RoleEngineStatus;
+    readonly agy: RoleEngineStatus;
+  };
+  readonly worker: {
+    readonly codex: RoleEngineStatus;
+    readonly agy: RoleEngineStatus;
+  };
 }
 
 export interface CliDiagnostics {
   readonly codex: CliCheck;
   readonly hcom: CliCheck;
   readonly agy: CliCheck;
+  readonly capabilities?: RoleCapabilities;
   readonly cachedAt?: string;
 }
 
@@ -93,18 +115,98 @@ async function probeBinaryAsync(path: string | null): Promise<CliCheck> {
   }
 }
 
+function checkCodexAuth(): { authenticated: boolean; reason?: string } {
+  if (process.env.OPENAI_API_KEY?.trim()) return { authenticated: true };
+  const authPath = join(homedir(), '.codex', 'auth.json');
+  if (existsSync(authPath)) return { authenticated: true };
+  return { authenticated: false, reason: 'Codex CLI 로그인이 필요합니다 (codex login).' };
+}
+
+function checkAgyAuth(): { authenticated: boolean; reason?: string } {
+  const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+  const candidates = [
+    join(homedir(), '.gemini', 'antigravity'),
+    join(homedir(), '.agy'),
+    join(localAppData, 'agy'),
+  ];
+  if (candidates.some(p => existsSync(p))) return { authenticated: true };
+  return { authenticated: false, reason: 'Antigravity CLI 로그인이 필요합니다 (agy).' };
+}
+
+export function deriveRoleCapabilities(diag: Pick<CliDiagnostics, 'codex' | 'hcom' | 'agy'>): RoleCapabilities {
+  const buildStatus = (
+    engine: 'codex' | 'agy',
+    label: string,
+    cli: CliCheck,
+    needsHcom: boolean,
+  ): RoleEngineStatus => {
+    if (!cli.ok) {
+      return {
+        engine,
+        label,
+        available: false,
+        verified: true,
+        reason: cli.error || `${label} CLI가 설치되어 있지 않습니다.`,
+      };
+    }
+    if (cli.authenticated === false) {
+      return {
+        engine,
+        label,
+        available: false,
+        verified: true,
+        reason: cli.authReason || `${label} 로그인이 필요합니다.`,
+      };
+    }
+    if (needsHcom && !diag.hcom.ok) {
+      return {
+        engine,
+        label,
+        available: false,
+        verified: true,
+        reason: diag.hcom.error || '워커 연결에 필요한 hcom CLI가 설치되어 있지 않습니다.',
+      };
+    }
+    return { engine, label, available: true, verified: true };
+  };
+
+  return {
+    orchestrator: {
+      codex: buildStatus('codex', 'Codex', diag.codex, false),
+      agy: buildStatus('agy', 'Antigravity', diag.agy, false),
+    },
+    worker: {
+      codex: buildStatus('codex', 'Codex', diag.codex, true),
+      agy: buildStatus('agy', 'Antigravity', diag.agy, true),
+    },
+  };
+}
+
 export async function runCliDiagnosticsAsync(codexCommand?: string): Promise<CliDiagnostics> {
   const [codexPath, hcomPath, agyPath] = await Promise.all([
     resolveExecutableAsync(codexCommand, 'codex', defaultCodexCandidates()),
     resolveExecutableAsync(undefined, 'hcom', defaultHcomCandidates()),
     resolveExecutableAsync(undefined, 'agy', defaultAgyCandidates()),
   ]);
-  const [codex, hcom, agy] = await Promise.all([
+  const [codexRaw, hcom, agyRaw] = await Promise.all([
     probeBinaryAsync(codexPath),
     probeBinaryAsync(hcomPath),
     probeBinaryAsync(agyPath),
   ]);
-  return { codex, hcom, agy, cachedAt: new Date().toISOString() };
+  const codexAuth = codexRaw.ok ? checkCodexAuth() : { authenticated: false, reason: codexRaw.error };
+  const agyAuth = agyRaw.ok ? checkAgyAuth() : { authenticated: false, reason: agyRaw.error };
+  const codex: CliCheck = {
+    ...codexRaw,
+    authenticated: codexAuth.authenticated,
+    ...(codexAuth.reason ? { authReason: codexAuth.reason } : {}),
+  };
+  const agy: CliCheck = {
+    ...agyRaw,
+    authenticated: agyAuth.authenticated,
+    ...(agyAuth.reason ? { authReason: agyAuth.reason } : {}),
+  };
+  const capabilities = deriveRoleCapabilities({ codex, hcom, agy });
+  return { codex, hcom, agy, capabilities, cachedAt: new Date().toISOString() };
 }
 
 export function createDiagnosticsLoader(codexCommand?: string, ttlMs = 60_000): (refresh?: boolean) => Promise<CliDiagnostics> {

@@ -7,8 +7,16 @@ export interface ProjectScope { projectId: string; cwd: string; hcomDir: string 
 export interface Participant { projectId: string; name: string; sessionId: string; tool: string; status: string }
 export interface ActiveParticipant extends Participant { baseName: string; directory: string; hooksBound: boolean; processBound: boolean }
 export interface StoppedParticipant { projectId: string; name: string; tool: string; sessionId: string; directory: string }
+export type HcomWorkerEngine = 'agy' | 'codex';
 export interface WorkerLaunch { readonly name: string; readonly batchId: string; readonly readiness: 'ready' | 'starting' | 'needs_attention' }
-export type WorkerLaunchOptions = string | { settingsPath?: string; cwd?: string; model?: string; effort?: string };
+export type WorkerLaunchOptions = string | {
+  settingsPath?: string;
+  cwd?: string;
+  model?: string;
+  effort?: string;
+  engine?: HcomWorkerEngine;
+  permissionMode?: 'always-proceed' | 'ask' | 'read-only';
+};
 export interface WorkerBinding extends Participant { evidence: 'hcom-managed-binding'; hooksBound: true; processBound: true; directory: string }
 export interface Receipt { eventId: number; deliveredTo: string[] }
 export interface HcomEvent { projectId: string; id: number; type: string; instance?: string; ts?: string; data: Record<string, unknown> }
@@ -24,8 +32,33 @@ function nonempty(value: string): string {
   if (!value.trim() || /[\r\n\0]/.test(value)) throw new Error('유효하지 않은 세션 ID');
   return value;
 }
-function workerPassThroughArgs(options: { settingsPath?: string; model?: string; effort?: string }): string[] {
+function isSupportedWorkerTool(tool: unknown): tool is string {
+  return tool === 'agy' || tool === 'antigravity' || tool === 'codex';
+}
+function workerPassThroughArgs(options: {
+  settingsPath?: string;
+  model?: string;
+  effort?: string;
+  engine?: HcomWorkerEngine;
+  permissionMode?: 'always-proceed' | 'ask' | 'read-only';
+}): string[] {
   const args: string[] = [];
+  if (options.engine === 'codex') {
+    if (options.model?.trim()) {
+      args.push('--model', options.model.trim());
+    }
+    if (options.effort?.trim()) {
+      args.push('-c', `model_reasoning_effort=${options.effort.trim()}`);
+    }
+    if (options.permissionMode === 'read-only') {
+      args.push('--sandbox', 'read-only', '-a', 'never');
+    } else if (options.permissionMode === 'ask') {
+      args.push('--sandbox', 'workspace-write', '-a', 'on-request');
+    } else {
+      args.push('--sandbox', 'danger-full-access', '-a', 'never');
+    }
+    return args.length > 0 ? ['--', ...args] : [];
+  }
   if (options.settingsPath) {
     if (!(isAbsolute(options.settingsPath) || win32.isAbsolute(options.settingsPath))) throw new Error('워커 설정은 절대 경로여야 합니다');
     args.push('--settings', options.settingsPath);
@@ -38,7 +71,14 @@ function workerPassThroughArgs(options: { settingsPath?: string; model?: string;
   }
   return args.length > 0 ? ['--', ...args] : [];
 }
-function normalizeWorkerOptions(options?: WorkerLaunchOptions): { settingsPath?: string; cwd?: string; model?: string; effort?: string } {
+function normalizeWorkerOptions(options?: WorkerLaunchOptions): {
+  settingsPath?: string;
+  cwd?: string;
+  model?: string;
+  effort?: string;
+  engine?: HcomWorkerEngine;
+  permissionMode?: 'always-proceed' | 'ask' | 'read-only';
+} {
   if (!options) return {};
   if (typeof options === 'string') return { settingsPath: options };
   if (options.cwd !== undefined && !(isAbsolute(options.cwd) || win32.isAbsolute(options.cwd))) {
@@ -149,8 +189,9 @@ export class HcomAdapter {
   async launchWorker(options?: WorkerLaunchOptions): Promise<WorkerLaunch> {
     this.requireReady();
     const norm = normalizeWorkerOptions(options);
+    const toolArg = norm.engine === 'codex' ? 'codex' : 'agy';
     const dirArgs = norm.cwd && !samePath(norm.cwd, this.scope.cwd) ? ['--dir', norm.cwd] : [];
-    return this.startWorker(['agy', '--headless', '--json', '--go', ...dirArgs, ...workerPassThroughArgs(norm)], undefined, norm.cwd);
+    return this.startWorker([toolArg, '--headless', '--json', '--go', ...dirArgs, ...workerPassThroughArgs(norm)], undefined, norm.cwd);
   }
   private async startWorker(args: string[], expectedName?: string, cwd?: string): Promise<WorkerLaunch> {
     const result = await this.runner(args, { ...this.env }, cwd ?? this.scope.cwd);
@@ -213,7 +254,7 @@ export class HcomAdapter {
     if (matches.length === 0) return undefined;
     if (matches.length !== 1) throw new Error('워커 참가자 확인 필요');
     const item = matches[0];
-    if (item.base_name !== name || (item.tool !== 'agy' && item.tool !== 'antigravity') || typeof item.directory !== 'string' || !samePath(item.directory, expectedCwd ?? this.scope.cwd)) throw new Error('워커의 프로젝트 소속 확인 필요');
+    if (item.base_name !== name || !isSupportedWorkerTool(item.tool) || typeof item.directory !== 'string' || !samePath(item.directory, expectedCwd ?? this.scope.cwd)) throw new Error('워커의 프로젝트 소속 확인 필요');
     return { ...item, tool: item.tool, directory: item.directory };
   }
   async probeWorker(name: string, expectedCwd?: string): Promise<WorkerBinding> {
@@ -246,7 +287,7 @@ export class HcomAdapter {
     }
     if (matches.length !== 1) throw new Error('워커 참가자 확인 필요');
     const current = matches[0];
-    if (current.base_name !== name || (current.tool !== 'agy' && current.tool !== 'antigravity')) {
+    if (current.base_name !== name || !isSupportedWorkerTool(current.tool)) {
       throw new Error('워커의 프로젝트 소속 확인 필요');
     }
     if (expectedCwd !== null && (typeof current.directory !== 'string' || !samePath(current.directory, expectedCwd ?? this.scope.cwd))) {
@@ -273,7 +314,9 @@ export class HcomAdapter {
   async resumeWorker(worker: WorkerBinding, options?: WorkerLaunchOptions): Promise<WorkerLaunch> {
     this.requireReady(); this.check(worker);
     await this.verifyStopped(worker);
-    const norm = normalizeWorkerOptions(options);
+    const rawNorm = normalizeWorkerOptions(options);
+    const engine: HcomWorkerEngine = rawNorm.engine ?? (worker.tool === 'codex' ? 'codex' : 'agy');
+    const norm = { ...rawNorm, engine };
     const dirArgs = norm.cwd && !samePath(norm.cwd, worker.directory) ? ['--dir', norm.cwd] : [];
     return this.startWorker(['r', worker.name, '--headless', '--json', '--go', ...dirArgs, ...workerPassThroughArgs(norm)], worker.name, norm.cwd ?? worker.directory);
   }
@@ -371,18 +414,27 @@ export class HcomAdapter {
     await this.command(['term', 'inject', name, inputMatches ? '\x15\x0c' : '\x0c']);
     return true;
   }
-  async settleWorker(name: string, timeoutMs = 45_000): Promise<boolean> {
+  async settleWorker(name: string, timeoutMs = 45_000, engine: HcomWorkerEngine = 'agy'): Promise<boolean> {
     const start = Date.now();
     const fallbackMs = Math.min(15_000, Math.floor(timeoutMs * 0.6));
     let stableClean = 0;
     let sawTier = false;
     let syncAttempts = 0;
+    let headlessChecks = 0;
     while (Date.now() - start < timeoutMs) {
       let term: TerminalState;
       try {
         term = await this.readTerminal(name);
       } catch (error) {
         if (error instanceof Error && /has no terminal screen/i.test(error.message)) {
+          if (engine === 'codex') {
+            // hcom r <codex> --headless 재개 시 PTY 화면 없이 headless 백그라운드로 즉시 listening 상태가 된다.
+            const active = (await this.listActive().catch(() => [])).find(item => item.name === name);
+            if (active && active.process_bound === true && (active.status === 'listening' || active.status === 'active')) {
+              headlessChecks++;
+              if (headlessChecks >= 2) return true;
+            }
+          }
           stableClean = 0;
           await new Promise(resolve => setTimeout(resolve, 500));
           continue;
@@ -391,6 +443,17 @@ export class HcomAdapter {
       }
       if (term.lines.some(line => /Do you trust the contents of this project\?/i.test(line))) {
         throw new Error(`로컬 확인 필요: 워커(${name})가 워크스페이스 신뢰 확인 화면에서 대기 중입니다.`);
+      }
+      if (engine === 'codex') {
+        // Codex TUI는 agy Ink 전용 배너/Ctrl+L/에코 보정을 수행하지 않고 프롬프트 준비만 확인한다.
+        if (term.ready && term.promptEmpty === true) {
+          stableClean++;
+          if (stableClean >= 2) return true;
+        } else {
+          stableClean = 0;
+        }
+        await new Promise(resolve => setTimeout(resolve, 500));
+        continue;
       }
       const hasBanner = term.lines.some(line => line.includes('esc to dismiss'));
       if (term.lines.some(line => /\(Google AI|\bPro\b|\bUltra\b/.test(line))) sawTier = true;

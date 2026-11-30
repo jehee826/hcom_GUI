@@ -36,16 +36,44 @@ interface ModelCatalog {
   cachedAt: string;
 }
 
+type AiEngine = 'codex' | 'agy';
+
+interface ProjectSectionRecord {
+  sectionId: string;
+  name: string;
+  collapsed: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface OrchestratorEngineState {
+  sessionId: string | null;
+  hcomName: string | null;
+  model: string | null;
+  reasoningEffort: string | null;
+  serviceTier: string | null;
+}
+
+interface WorkerEngineState {
+  conversationId: string | null;
+  hcomName: string | null;
+  model: string | null;
+  reasoningEffort: string | null;
+}
+
 interface ProjectRecord {
   projectId: string;
   name: string;
   rootPath: string;
   hcomDir: string;
+  sectionId?: string | null;
 }
 
 interface CodexRecord {
   projectId: string;
   cwd: string;
+  aiEngine?: AiEngine;
   threadId: string | null;
   hcomName: string | null;
   model: string | null;
@@ -53,6 +81,7 @@ interface CodexRecord {
   serviceTier?: string | null;
   sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access';
   customInstructions: string;
+  engineSessions?: Partial<Record<AiEngine, OrchestratorEngineState>>;
   status: string;
   lastError: string | null;
 }
@@ -63,11 +92,13 @@ interface WorkerRecord {
   name: string;
   isDefault: boolean;
   cwd: string;
+  aiEngine?: AiEngine;
   hcomName: string | null;
   conversationId: string | null;
   model: string | null;
   reasoningEffort: string | null;
   permissionMode: 'always-proceed' | 'ask' | 'read-only';
+  engineSessions?: Partial<Record<AiEngine, WorkerEngineState>>;
   status: string;
   lastError: string | null;
 }
@@ -111,6 +142,13 @@ interface ProgressLogEntry {
   eventId?: number;
 }
 
+interface RequestFileChange {
+  path: string;
+  status: 'added' | 'modified' | 'deleted';
+  additions: number;
+  deletions: number;
+}
+
 interface RequestRecord {
   projectId: string;
   requestId: string;
@@ -126,6 +164,7 @@ interface RequestRecord {
   pendingApproval: PendingApprovalRecord | null;
   userReplies: UserReplyEntry[];
   progressSummary: ProgressLogEntry[];
+  fileChanges?: RequestFileChange[];
   finalText: string | null;
   error: string | null;
   createdAt: string;
@@ -153,17 +192,6 @@ interface EventDelta {
   handoff?: HandoffRecord;
 }
 
-interface HcomMessageItem {
-  seq: number;
-  eventId: number;
-  from: string;
-  intent: string | null;
-  replyTo: string | null;
-  deliveredTo: string[];
-  text: string;
-  createdAt: string;
-}
-
 interface WorkerTerminalSnapshot {
   ready: boolean;
   blocked: boolean;
@@ -184,13 +212,89 @@ interface CliCheck {
   ok: boolean;
   path: string | null;
   version: string | null;
+  authenticated?: boolean;
+  authReason?: string;
   error?: string;
+}
+
+interface RoleEngineStatus {
+  engine: AiEngine;
+  label: string;
+  available: boolean;
+  verified: boolean;
+  reason?: string;
+}
+
+interface RoleCapabilities {
+  orchestrator: Record<AiEngine, RoleEngineStatus>;
+  worker: Record<AiEngine, RoleEngineStatus>;
 }
 
 interface CliDiagnostics {
   codex: CliCheck;
   hcom: CliCheck;
   agy: CliCheck;
+  capabilities?: RoleCapabilities;
+}
+
+interface UsageWindowSnapshot {
+  usedPercent: number;
+  remainingPercent: number;
+  windowDurationMins: number;
+  resetsAt: string | null;
+  resetsAtUnix: number | null;
+}
+
+interface CodexRateLimitsSnapshot {
+  available: boolean;
+  planType: string | null;
+  email: string | null;
+  primary: UsageWindowSnapshot | null;
+  secondary: UsageWindowSnapshot | null;
+  creditsBalance: string | null;
+  creditsUnlimited: boolean;
+  resetCreditsAvailable: number;
+  error?: string;
+}
+
+interface SessionTokenUsage {
+  engine: AiEngine;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  contextWindow: number | null;
+  updatedAt: string;
+}
+
+interface UsageGroupSnapshot {
+  name: string;
+  description?: string | null;
+  primary: UsageWindowSnapshot | null;
+  secondary: UsageWindowSnapshot | null;
+}
+
+interface ProviderUsageSnapshot {
+  id: 'codex' | 'agy' | 'claude' | 'gemini';
+  label: string;
+  connected: boolean;
+  planType: string | null;
+  primary: UsageWindowSnapshot | null;
+  secondary: UsageWindowSnapshot | null;
+  groups?: UsageGroupSnapshot[];
+  creditsBalance: string | null;
+  creditsUnlimited: boolean;
+  resetCreditsAvailable: number;
+  sessionTokens?: SessionTokenUsage | null;
+  note?: string | null;
+}
+
+interface UsageSnapshot {
+  codex: CodexRateLimitsSnapshot;
+  providers: ProviderUsageSnapshot[];
+  sessionTokens: Partial<Record<AiEngine, SessionTokenUsage>>;
+  fetchedAt: string;
 }
 
 interface OptionChoice {
@@ -268,9 +372,34 @@ const ACTIVE_REQUEST_STATUSES = new Set([
 
 const PAGE_LIMIT = 30;
 
+type ThemeMode = 'light' | 'dark' | 'system';
+
+const THEME_STORAGE_KEY = 'hcom_gui_theme';
+
+function loadSavedThemeMode(): ThemeMode {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === 'dark' || raw === 'light' || raw === 'system') return raw;
+  } catch {}
+  return 'light';
+}
+
+function applyThemeMode(mode: ThemeMode): void {
+  state.themeMode = mode;
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, mode);
+  } catch {}
+  const resolved = mode === 'system'
+    ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+    : mode;
+  document.documentElement.dataset.theme = resolved;
+}
+
 const state = {
   config: { baseUrl: window.location.origin, token: '', version: '1.0.0', dataDir: '' } as BridgeConfig,
+  themeMode: loadSavedThemeMode(),
   projects: [] as ProjectSnapshot[],
+  sections: [] as ProjectSectionRecord[],
   projectSearch: '',
   selectedProjectId: null as string | null,
   composerTarget: 'codex',
@@ -279,7 +408,6 @@ const state = {
     requests: RequestRecord[];
     delegations: DelegationRecord[];
     progressByRequest: Record<string, ProgressLogEntry[]>;
-    hcomMessages: HcomMessageItem[];
     latestSeq: number;
     hasMoreRequests: boolean;
     totalRequests: number;
@@ -287,13 +415,27 @@ const state = {
   models: FALLBACK_MODELS as ModelCatalog,
   modelsLoading: true,
   diagnostics: null as CliDiagnostics | null,
+  usage: null as UsageSnapshot | null,
+  usageLoading: false,
+  usageActiveTab: null as ProviderUsageSnapshot['id'] | null,
+  usageRefreshTimer: null as number | null,
+  usageHoverHideTimer: null as number | null,
   eventSource: null as EventSource | null,
+  globalEventSource: null as EventSource | null,
+  unreadCompletedProjects: new Set<string>(),
   addWorkerDraft: {
     projectId: null as string | null,
+    aiEngine: 'agy' as AiEngine,
     model: null as string | null,
     effort: null as string | null,
     permissionMode: 'always-proceed' as WorkerRecord['permissionMode'],
   },
+  sectionModal: {
+    mode: 'create' as 'create' | 'rename',
+    sectionId: null as string | null,
+    assignProjectId: null as string | null,
+  },
+  settingsSwitching: false,
   activePopoverAnchor: null as HTMLElement | null,
   activePopoverRerender: null as (() => void) | null,
   expandedWorkers: new Set<string>(),
@@ -311,10 +453,10 @@ const state = {
   dirtyWhileHidden: false,
   dirtyRequestThinking: new Set<string>(),
   dirtyRequestGroups: new Set<string>(),
+  dirtyWorkerCards: new Set<string>(),
   dirtyWorkerSlots: new Set<string>(),
   dirtyWorkersPanel: false,
   dirtyHeader: false,
-  dirtyHcom: false,
   partialRenderTimer: null as number | null,
   refreshTimer: null as number | null,
   refreshInFlight: false,
@@ -390,6 +532,17 @@ function shortTime(ts: string): string {
   } catch {
     return '';
   }
+}
+
+function formatWorkDuration(startIso: string, endIso: string): string | null {
+  const s = Date.parse(startIso);
+  const e = Date.parse(endIso);
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
+  const secs = Math.max(1, Math.round((e - s) / 1000));
+  if (secs < 60) return `${secs}초 작업함`;
+  const mins = Math.floor(secs / 60);
+  const remSecs = secs % 60;
+  return remSecs > 0 ? `${mins}분 ${remSecs}초 작업함` : `${mins}분 작업함`;
 }
 
 function koreanClockTime(ts: string): string {
@@ -1160,49 +1313,10 @@ function renderMarkdownSafe(text: string): HTMLElement {
  * ========================================================================== */
 
 function renderDiagnostics(): void {
-  const diag = state.diagnostics;
-  const dot = el<HTMLSpanElement>('diagDot');
-  const mini = el<HTMLDivElement>('cliMiniList');
-  const detail = el<HTMLDivElement>('diagnosticsDetail');
-  clearChildren(mini);
-  clearChildren(detail);
-  if (!diag) {
-    const wait = document.createElement('span');
-    wait.className = 'muted-text';
-    wait.style.fontSize = '11px';
-    wait.textContent = 'CLI 확인 중...';
-    mini.appendChild(wait);
-    return;
-  }
-
-  const entries: Array<[string, CliCheck]> = [
-    ['Codex', diag.codex],
-    ['hcom', diag.hcom],
-    ['agy', diag.agy],
-  ];
-  const allOk = entries.every(([, item]) => item.ok);
-  dot.className = `rail-dot ${allOk ? 'dot-ready' : 'dot-working'}`;
-
-  for (const [name, item] of entries) {
-    const chip = document.createElement('span');
-    chip.className = 'pill pill-subtle';
-    const d = document.createElement('span');
-    d.className = `status-dot ${item.ok ? 'dot-ready' : 'dot-error'}`;
-    const label = document.createElement('span');
-    label.textContent = name;
-    chip.append(d, label);
-    mini.appendChild(chip);
-
-    const box = document.createElement('div');
-    box.className = 'meta-box';
-    const title = document.createElement('span');
-    title.className = 'meta-label';
-    title.textContent = `${name} · ${item.ok ? '정상' : '확인 필요'}`;
-    const ver = document.createElement('span');
-    ver.className = 'meta-value mono-text';
-    ver.textContent = item.ok ? `${item.version ?? ''} (${item.path ?? ''})` : (item.error ?? '미설치');
-    box.append(title, ver);
-    detail.appendChild(box);
+  // CLI 진단 정보는 설정 모달 내 "CLI 환경 진단" 섹션에서 표시·갱신한다.
+  const modal = document.getElementById('settingsModal');
+  if (modal && !modal.classList.contains('hidden')) {
+    renderSettingsModal();
   }
 }
 
@@ -1222,6 +1336,310 @@ function createFolderSvg(): SVGSVGElement {
   return svg;
 }
 
+function getOrchestratorEngine(codex?: CodexRecord | null): AiEngine {
+  return codex?.aiEngine === 'agy' ? 'agy' : 'codex';
+}
+
+function getWorkerEngine(worker?: WorkerRecord | null): AiEngine {
+  return worker?.aiEngine === 'codex' ? 'codex' : 'agy';
+}
+
+function engineLabel(engine: AiEngine): string {
+  return engine === 'codex' ? 'Codex' : 'Antigravity';
+}
+
+function engineShortBadge(engine: AiEngine): string {
+  return engine === 'codex' ? 'Codex' : 'agy';
+}
+
+function catalogForEngine(engine: AiEngine): ModelOption[] {
+  return engine === 'codex' ? state.models.codex : getAgyCatalog();
+}
+
+function getRoleCapability(role: 'orchestrator' | 'worker', engine: AiEngine): RoleEngineStatus {
+  const fromDiag = state.diagnostics?.capabilities?.[role]?.[engine];
+  if (fromDiag) return fromDiag;
+  if (!state.diagnostics) {
+    return { engine, label: engineLabel(engine), available: true, verified: true };
+  }
+  const cli = engine === 'codex' ? state.diagnostics.codex : state.diagnostics.agy;
+  if (!cli.ok) {
+    return { engine, label: engineLabel(engine), available: false, verified: true, reason: cli.error || `${engineLabel(engine)} CLI가 설치되어 있지 않습니다.` };
+  }
+  if (cli.authenticated === false) {
+    return { engine, label: engineLabel(engine), available: false, verified: true, reason: cli.authReason || `${engineLabel(engine)} 로그인이 필요합니다.` };
+  }
+  if (role === 'worker' && !state.diagnostics.hcom.ok) {
+    return { engine, label: engineLabel(engine), available: false, verified: true, reason: state.diagnostics.hcom.error || 'hcom CLI가 필요합니다.' };
+  }
+  return { engine, label: engineLabel(engine), available: true, verified: true };
+}
+
+interface ContextMenuEntry {
+  kind: 'item' | 'label' | 'separator';
+  label?: string;
+  checked?: boolean;
+  danger?: boolean;
+  disabled?: boolean;
+  onClick?: () => void;
+}
+
+function closeContextMenu(): void {
+  const menu = document.getElementById('contextMenu');
+  if (!menu) return;
+  menu.classList.add('hidden');
+  clearChildren(menu);
+}
+
+function openContextMenu(clientX: number, clientY: number, entries: ContextMenuEntry[]): void {
+  closePopover();
+  const menu = el<HTMLDivElement>('contextMenu');
+  clearChildren(menu);
+  for (const entry of entries) {
+    if (entry.kind === 'separator') {
+      const sep = document.createElement('div');
+      sep.className = 'context-menu-sep';
+      menu.appendChild(sep);
+      continue;
+    }
+    if (entry.kind === 'label') {
+      const lbl = document.createElement('div');
+      lbl.className = 'context-menu-label';
+      lbl.textContent = entry.label ?? '';
+      menu.appendChild(lbl);
+      continue;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `context-menu-item${entry.danger ? ' is-danger' : ''}`;
+    btn.disabled = Boolean(entry.disabled);
+    const title = document.createElement('span');
+    title.className = 'truncate';
+    title.textContent = entry.label ?? '';
+    btn.appendChild(title);
+    if (entry.checked) {
+      const chk = document.createElement('span');
+      chk.className = 'pop-item-check';
+      chk.textContent = '✓';
+      btn.appendChild(chk);
+    }
+    btn.addEventListener('click', event => {
+      event.stopPropagation();
+      closeContextMenu();
+      entry.onClick?.();
+    });
+    menu.appendChild(btn);
+  }
+  menu.classList.remove('hidden');
+  const margin = 8;
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(margin, Math.min(window.innerWidth - rect.width - margin, clientX));
+  const top = Math.max(margin, Math.min(window.innerHeight - rect.height - margin, clientY));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+function openSectionNameModal(mode: 'create' | 'rename', options?: { sectionId?: string; initialName?: string; assignProjectId?: string }): void {
+  state.sectionModal = {
+    mode,
+    sectionId: options?.sectionId ?? null,
+    assignProjectId: options?.assignProjectId ?? null,
+  };
+  el<HTMLElement>('sectionNameModalTitle').textContent = mode === 'create' ? '섹션 만들기' : '섹션 이름 바꾸기';
+  el<HTMLButtonElement>('confirmSectionNameBtn').textContent = mode === 'create' ? '만들기' : '저장';
+  const input = el<HTMLInputElement>('sectionNameInput');
+  input.value = options?.initialName ?? '';
+  el<HTMLDivElement>('sectionNameError').classList.add('hidden');
+  openModal('sectionNameModal');
+  window.requestAnimationFrame(() => {
+    input.focus();
+    input.select();
+  });
+}
+
+async function handleSaveSectionName(): Promise<void> {
+  const input = el<HTMLInputElement>('sectionNameInput');
+  const errBox = el<HTMLDivElement>('sectionNameError');
+  const name = input.value.trim();
+  if (!name) {
+    errBox.textContent = '섹션 이름을 입력해 주세요.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  try {
+    if (state.sectionModal.mode === 'create') {
+      const res = await api<{ section: ProjectSectionRecord }>('/api/sections', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      state.sections.push(res.section);
+      if (state.sectionModal.assignProjectId) {
+        await handleMoveProjectToSection(state.sectionModal.assignProjectId, res.section.sectionId);
+      } else {
+        renderProjectList();
+      }
+    } else if (state.sectionModal.sectionId) {
+      const res = await api<{ section: ProjectSectionRecord }>(`/api/sections/${encodeURIComponent(state.sectionModal.sectionId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name }),
+      });
+      const idx = state.sections.findIndex(s => s.sectionId === res.section.sectionId);
+      if (idx >= 0) state.sections[idx] = res.section;
+      renderProjectList();
+    }
+    closeModal('sectionNameModal');
+  } catch (error) {
+    errBox.textContent = error instanceof Error ? error.message : String(error);
+    errBox.classList.remove('hidden');
+  }
+}
+
+async function handleToggleSectionCollapse(sectionId: string): Promise<void> {
+  const idx = state.sections.findIndex(s => s.sectionId === sectionId);
+  if (idx < 0) return;
+  const nextCollapsed = !state.sections[idx]!.collapsed;
+  state.sections[idx] = { ...state.sections[idx]!, collapsed: nextCollapsed };
+  renderProjectList();
+  try {
+    const res = await api<{ section: ProjectSectionRecord }>(`/api/sections/${encodeURIComponent(sectionId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ collapsed: nextCollapsed }),
+    });
+    const curIdx = state.sections.findIndex(s => s.sectionId === sectionId);
+    if (curIdx >= 0) state.sections[curIdx] = res.section;
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
+async function handleDeleteSection(sectionId: string): Promise<void> {
+  try {
+    await api(`/api/sections/${encodeURIComponent(sectionId)}`, { method: 'DELETE' });
+    state.sections = state.sections.filter(s => s.sectionId !== sectionId);
+    state.projects = state.projects.map(snap =>
+      snap.project.sectionId === sectionId
+        ? { ...snap, project: { ...snap.project, sectionId: null } }
+        : snap,
+    );
+    if (state.activeDetail?.snapshot.project.sectionId === sectionId) {
+      state.activeDetail.snapshot = {
+        ...state.activeDetail.snapshot,
+        project: { ...state.activeDetail.snapshot.project, sectionId: null },
+      };
+    }
+    renderProjectList();
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
+async function handleMoveProjectToSection(projectId: string, sectionId: string | null): Promise<void> {
+  try {
+    const res = await api<{ snapshot: ProjectSnapshot }>(`/api/projects/${encodeURIComponent(projectId)}/section`, {
+      method: 'PATCH',
+      body: JSON.stringify({ sectionId }),
+    });
+    const idx = state.projects.findIndex(p => p.project.projectId === projectId);
+    if (idx >= 0) state.projects[idx] = res.snapshot;
+    if (state.activeDetail?.snapshot.project.projectId === projectId) {
+      state.activeDetail.snapshot = res.snapshot;
+    }
+    renderProjectList();
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
+function buildProjectItemButton(snap: ProjectSnapshot): HTMLButtonElement {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = `project-item${snap.project.projectId === state.selectedProjectId ? ' active' : ''}`;
+  btn.dataset.projectId = snap.project.projectId;
+  btn.addEventListener('click', () => { void selectProject(snap.project.projectId); });
+  btn.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    const currentSectionId = snap.project.sectionId ?? null;
+    const entries: ContextMenuEntry[] = [];
+    if (state.sections.length > 0) {
+      entries.push({ kind: 'label', label: '섹션으로 이동' });
+      for (const sec of state.sections) {
+        entries.push({
+          kind: 'item',
+          label: sec.name,
+          checked: currentSectionId === sec.sectionId,
+          onClick: () => { void handleMoveProjectToSection(snap.project.projectId, sec.sectionId); },
+        });
+      }
+      entries.push({ kind: 'separator' });
+    }
+    if (currentSectionId) {
+      entries.push({
+        kind: 'item',
+        label: '섹션에서 빼기',
+        onClick: () => { void handleMoveProjectToSection(snap.project.projectId, null); },
+      });
+    }
+    entries.push({
+      kind: 'item',
+      label: '새 섹션 만들기',
+      onClick: () => { openSectionNameModal('create', { assignProjectId: snap.project.projectId }); },
+    });
+    openContextMenu(event.clientX, event.clientY, entries);
+  });
+
+  const top = document.createElement('div');
+  top.className = 'project-item-row';
+  const left = document.createElement('div');
+  left.className = 'project-item-left';
+  const name = document.createElement('span');
+  name.className = 'project-item-name';
+  name.textContent = snap.project.name;
+  left.append(createFolderSvg(), name);
+
+  const orchEngine = getOrchestratorEngine(snap.codex);
+  const isProjectBusy = snap.codex.status === 'running'
+    || snap.codex.status === 'starting'
+    || snap.workers.some(w => w.status === 'working' || w.status === 'starting');
+  const isUnread = !isProjectBusy
+    && snap.project.projectId !== state.selectedProjectId
+    && state.unreadCompletedProjects.has(snap.project.projectId);
+
+  const rightIndicator = document.createElement('span');
+  rightIndicator.className = 'project-item-right';
+  if (isProjectBusy) {
+    const spinner = document.createElement('span');
+    spinner.className = 'project-spinner';
+    spinner.title = `${engineLabel(orchEngine)} 작업 진행 중`;
+    rightIndicator.appendChild(spinner);
+  } else {
+    if (isUnread) {
+      const unreadDot = document.createElement('span');
+      unreadDot.className = 'project-unread-dot';
+      unreadDot.title = '새 응답 완료';
+      rightIndicator.appendChild(unreadDot);
+    }
+    const dot = document.createElement('span');
+    dot.className = `status-dot ${statusDotClass(snap.codex.status)}`;
+    dot.title = `${engineLabel(orchEngine)}: ${statusLabel(snap.codex.status)}`;
+    rightIndicator.appendChild(dot);
+  }
+  top.append(left, rightIndicator);
+
+  const sub = document.createElement('div');
+  sub.className = 'project-item-sub';
+  const branch = document.createElement('span');
+  branch.className = 'mono-text truncate';
+  branch.textContent = snap.handoff.branchStatus;
+  const workerCount = document.createElement('span');
+  const activeWorkers = snap.workers.filter(w => w.status === 'ready' || w.status === 'working').length;
+  workerCount.textContent = `워커 ${activeWorkers}/${snap.workers.length}`;
+  sub.append(branch, workerCount);
+
+  btn.append(top, sub);
+  return btn;
+}
+
 function renderProjectList(): void {
   const container = el<HTMLDivElement>('projectList');
   clearChildren(container);
@@ -1234,7 +1652,7 @@ function renderProjectList(): void {
     )
     : state.projects;
 
-  if (filtered.length === 0) {
+  if (filtered.length === 0 && (query || state.sections.length === 0)) {
     const empty = document.createElement('div');
     empty.className = 'muted-text';
     empty.style.padding = '12px 8px';
@@ -1244,75 +1662,231 @@ function renderProjectList(): void {
     return;
   }
 
-  for (const snap of filtered) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `project-item${snap.project.projectId === state.selectedProjectId ? ' active' : ''}`;
-    btn.dataset.projectId = snap.project.projectId;
-    btn.addEventListener('click', () => { void selectProject(snap.project.projectId); });
+  const sectionIds = new Set(state.sections.map(s => s.sectionId));
+  let renderedSections = 0;
 
-    const top = document.createElement('div');
-    top.className = 'project-item-row';
-    const left = document.createElement('div');
-    left.className = 'project-item-left';
-    const name = document.createElement('span');
-    name.className = 'project-item-name';
-    name.textContent = snap.project.name;
-    left.append(createFolderSvg(), name);
+  for (const section of state.sections) {
+    const members = filtered.filter(s => s.project.sectionId === section.sectionId);
+    if (query && members.length === 0) continue;
+    renderedSections++;
 
-    const dot = document.createElement('span');
-    dot.className = `status-dot ${statusDotClass(snap.codex.status)}`;
-    dot.title = `Codex: ${statusLabel(snap.codex.status)}`;
-    top.append(left, dot);
+    const isCollapsed = !query && section.collapsed;
+    const group = document.createElement('div');
+    group.className = `project-section-group${isCollapsed ? ' is-collapsed' : ''}`;
+    group.dataset.sectionId = section.sectionId;
 
-    const sub = document.createElement('div');
-    sub.className = 'project-item-sub';
-    const branch = document.createElement('span');
-    branch.className = 'mono-text truncate';
-    branch.textContent = snap.handoff.branchStatus;
-    const workerCount = document.createElement('span');
-    const activeWorkers = snap.workers.filter(w => w.status === 'ready' || w.status === 'working').length;
-    workerCount.textContent = `워커 ${activeWorkers}/${snap.workers.length}`;
-    sub.append(branch, workerCount);
+    const head = document.createElement('button');
+    head.type = 'button';
+    head.className = 'project-section-header';
+    head.dataset.sectionId = section.sectionId;
+    head.setAttribute('aria-expanded', String(!isCollapsed));
+    head.addEventListener('click', () => { void handleToggleSectionCollapse(section.sectionId); });
+    head.addEventListener('contextmenu', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      openContextMenu(event.clientX, event.clientY, [
+        {
+          kind: 'item',
+          label: '이름 바꾸기',
+          onClick: () => { openSectionNameModal('rename', { sectionId: section.sectionId, initialName: section.name }); },
+        },
+        { kind: 'separator' },
+        {
+          kind: 'item',
+          label: '섹션 삭제',
+          danger: true,
+          onClick: () => { void handleDeleteSection(section.sectionId); },
+        },
+      ]);
+    });
 
-    btn.append(top, sub);
-    container.appendChild(btn);
+    const left = document.createElement('span');
+    left.className = 'project-section-left';
+    const chevron = document.createElement('span');
+    chevron.className = 'project-section-chevron';
+    chevron.textContent = '▾';
+    const title = document.createElement('span');
+    title.className = 'truncate';
+    title.textContent = section.name;
+    left.append(chevron, title);
+
+    const count = document.createElement('span');
+    count.className = 'project-section-count';
+    count.textContent = String(members.length);
+    head.append(left, count);
+    group.appendChild(head);
+
+    if (!isCollapsed) {
+      const itemsWrap = document.createElement('div');
+      itemsWrap.className = 'project-section-items';
+      if (members.length === 0) {
+        const emptySec = document.createElement('div');
+        emptySec.className = 'project-section-empty';
+        emptySec.textContent = '프로젝트를 우클릭해 이동하세요';
+        itemsWrap.appendChild(emptySec);
+      } else {
+        for (const snap of members) {
+          itemsWrap.appendChild(buildProjectItemButton(snap));
+        }
+      }
+      group.appendChild(itemsWrap);
+    }
+
+    container.appendChild(group);
   }
+
+  const ungrouped = filtered.filter(s => !s.project.sectionId || !sectionIds.has(s.project.sectionId));
+  if (renderedSections > 0 && ungrouped.length > 0) {
+    const sep = document.createElement('div');
+    sep.className = 'project-ungrouped-sep';
+    container.appendChild(sep);
+  }
+  for (const snap of ungrouped) {
+    container.appendChild(buildProjectItemButton(snap));
+  }
+}
+
+const CANCELLABLE_REQUEST_STATUSES = new Set([
+  'accepted',
+  'codex_running',
+  'worker_working',
+  'codex_reviewing',
+  'waiting_user',
+  'waiting_approval',
+]);
+
+function getActiveCancellableRequest(): RequestRecord | null {
+  const detail = state.activeDetail;
+  if (!detail) return null;
+  const target = state.composerTarget || 'codex';
+  const isWorkerTarget = target.startsWith('worker:');
+  const targetWorkerId = isWorkerTarget ? target.slice('worker:'.length) : null;
+  for (let i = detail.requests.length - 1; i >= 0; i -= 1) {
+    const req = detail.requests[i]!;
+    if (!CANCELLABLE_REQUEST_STATUSES.has(req.status)) continue;
+    if (isWorkerTarget) {
+      if (req.mode === 'direct_worker' && req.targetWorkerId === targetWorkerId) return req;
+    } else if (req.mode !== 'direct_worker') {
+      return req;
+    }
+  }
+  return null;
+}
+
+function autoResizePromptInput(): void {
+  const input = document.getElementById('promptInput') as HTMLTextAreaElement | null;
+  if (!input) return;
+  input.style.height = 'auto';
+  const nextHeight = Math.min(200, Math.max(24, input.scrollHeight));
+  input.style.height = `${nextHeight}px`;
+  input.style.overflowY = input.scrollHeight > 200 ? 'auto' : 'hidden';
+}
+
+function isConversationNearBottom(scroller: HTMLElement): boolean {
+  return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 96;
+}
+
+function updateScrollBottomBtn(): void {
+  const btn = document.getElementById('scrollToBottomBtn');
+  const scroller = document.getElementById('conversationScroll');
+  if (!btn || !scroller) return;
+  const hidden = !state.activeDetail || isConversationNearBottom(scroller);
+  btn.classList.toggle('hidden', hidden);
+}
+
+function scrollConversationToBottom(smooth = false): void {
+  const scroller = document.getElementById('conversationScroll');
+  if (!scroller) return;
+  scroller.scrollTo({
+    top: scroller.scrollHeight,
+    behavior: smooth ? 'smooth' : 'auto',
+  });
+  updateScrollBottomBtn();
+}
+
+function syncComposerSendButton(): void {
+  const sendBtn = el<HTMLButtonElement>('sendBtn');
+  const input = el<HTMLTextAreaElement>('promptInput');
+  const arrowIcon = document.getElementById('sendBtnArrowIcon');
+  const stopIcon = document.getElementById('sendBtnStopIcon');
+  const detail = state.activeDetail;
+
+  if (!detail) {
+    sendBtn.disabled = true;
+    sendBtn.classList.remove('is-stop');
+    sendBtn.dataset.mode = 'send';
+    sendBtn.title = '전송 (Enter)';
+    sendBtn.setAttribute('aria-label', '전송');
+    arrowIcon?.classList.remove('hidden');
+    stopIcon?.classList.add('hidden');
+    return;
+  }
+
+  const hasDraft = input.value.trim().length > 0;
+  const activeReq = getActiveCancellableRequest();
+  const showStop = Boolean(activeReq) && !hasDraft;
+
+  // 대기 상태에서 입력이 비어 있으면 비활성 회색으로 표시해 Codex Desktop과 동일하게 동작한다.
+  sendBtn.disabled = !showStop && !hasDraft;
+  sendBtn.classList.toggle('is-stop', showStop);
+  sendBtn.dataset.mode = showStop ? 'stop' : 'send';
+  sendBtn.title = showStop ? '작업 취소' : '전송 (Enter)';
+  sendBtn.setAttribute('aria-label', showStop ? '작업 취소' : '전송');
+  arrowIcon?.classList.toggle('hidden', showStop);
+  stopIcon?.classList.toggle('hidden', !showStop);
 }
 
 function renderHeaderAndComposer(): void {
   const detail = state.activeDetail;
   const headerName = el<HTMLSpanElement>('headerProjectName');
+  const branchBadge = document.getElementById('headerBranchBadge');
+  const openFolderBtn = document.getElementById('openFolderBtn') as HTMLButtonElement | null;
+  const openVscodeBtn = document.getElementById('openVscodeBtn') as HTMLButtonElement | null;
   const emptyState = el<HTMLDivElement>('emptyState');
   const feedContainer = el<HTMLDivElement>('feedContainer');
   const input = el<HTMLTextAreaElement>('promptInput');
-  const sendBtn = el<HTMLButtonElement>('sendBtn');
   const targetBtn = el<HTMLButtonElement>('targetPickerBtn');
+  const engineBtn = document.getElementById('orchEnginePickerBtn') as HTMLButtonElement | null;
   const permBtn = el<HTMLButtonElement>('codexPermPickerBtn');
   const modelBtn = el<HTMLButtonElement>('codexModelEffortBtn');
   const addWorkerBtn = el<HTMLButtonElement>('openAddWorkerBtn');
-  const instBtn = el<HTMLButtonElement>('instructionsModalBtn');
-  const instDot = el<HTMLSpanElement>('instructionsDot');
 
   if (!detail) {
     headerName.textContent = '프로젝트를 선택하세요';
+    branchBadge?.classList.add('hidden');
+    openFolderBtn?.classList.add('hidden');
+    openVscodeBtn?.classList.add('hidden');
     emptyState.classList.remove('hidden');
     feedContainer.classList.add('hidden');
     el<HTMLDivElement>('turnMinimap').classList.add('hidden');
     input.disabled = true;
-    sendBtn.disabled = true;
+    autoResizePromptInput();
+    syncComposerSendButton();
     targetBtn.disabled = true;
+    if (engineBtn) engineBtn.disabled = true;
     permBtn.disabled = true;
     modelBtn.disabled = true;
     addWorkerBtn.disabled = true;
-    instBtn.disabled = true;
-    instDot.classList.add('hidden');
+    updateScrollBottomBtn();
     return;
   }
 
-  const { project, codex, workers } = detail.snapshot;
+  const { project, codex, workers, handoff } = detail.snapshot;
   headerName.textContent = project.name;
   headerName.title = codex.cwd;
+
+  if (branchBadge) {
+    const bText = handoff.branchStatus?.trim();
+    if (bText && bText !== 'Git 없음' && bText !== '확인 필요') {
+      branchBadge.textContent = bText;
+      branchBadge.title = `현재 브랜치: ${bText}`;
+      branchBadge.classList.remove('hidden');
+    } else {
+      branchBadge.classList.add('hidden');
+    }
+  }
+  openFolderBtn?.classList.remove('hidden');
+  openVscodeBtn?.classList.remove('hidden');
 
   emptyState.classList.add('hidden');
   feedContainer.classList.remove('hidden');
@@ -1326,27 +1900,44 @@ function renderHeaderAndComposer(): void {
     ? workers.find(w => `worker:${w.workerId}` === state.composerTarget)
     : undefined;
 
+  const orchEngine = getOrchestratorEngine(codex);
+  const orchName = engineLabel(orchEngine);
+  const orchCatalog = catalogForEngine(orchEngine);
+
   targetBtn.disabled = false;
-  el<HTMLSpanElement>('targetPickerLabel').textContent = activeTargetWorker ? `직접 · ${activeTargetWorker.name}` : 'Codex';
+  el<HTMLSpanElement>('targetPickerLabel').textContent = activeTargetWorker ? `직접 · ${activeTargetWorker.name}` : '오케스트레이터';
+
+  if (engineBtn) {
+    engineBtn.disabled = Boolean(activeTargetWorker);
+    engineBtn.classList.toggle('hidden', Boolean(activeTargetWorker));
+    const lbl = document.getElementById('orchEngineLabel');
+    if (lbl) lbl.textContent = orchName;
+    engineBtn.title = isOrchestratorBusy(detail)
+      ? '작업 완료 후 오케스트레이터 AI를 전환할 수 있습니다'
+      : '오케스트레이터 AI 빠른 전환';
+  }
 
   permBtn.disabled = false;
+  permBtn.title = `${orchName} 권한 범위`;
   el<HTMLSpanElement>('codexPermPickerLabel').textContent = CODEX_SANDBOX_LABELS[codex.sandboxMode] ?? codex.sandboxMode;
 
   modelBtn.disabled = false;
-  const isFastOn = codex.serviceTier === 'priority' || codex.serviceTier === 'fast';
+  modelBtn.title = `${orchName} 모델 및 추론 강도`;
+  const isFastOn = orchEngine === 'codex' && (codex.serviceTier === 'priority' || codex.serviceTier === 'fast');
   document.getElementById('codexFastIcon')?.classList.toggle('hidden', !isFastOn);
-  el<HTMLSpanElement>('codexModelLabel').textContent = shortModelLabel(codex.model, state.models.codex);
-  el<HTMLSpanElement>('codexEffortLabel').textContent = effortDisplay(codex.reasoningEffort, state.models.codex, codex.model);
+  el<HTMLSpanElement>('codexModelLabel').textContent = shortModelLabel(codex.model, orchCatalog);
+  el<HTMLSpanElement>('codexEffortLabel').textContent = effortDisplay(codex.reasoningEffort, orchCatalog, codex.model);
 
   input.disabled = false;
-  sendBtn.disabled = false;
+  autoResizePromptInput();
+  syncComposerSendButton();
   input.placeholder = activeTargetWorker
     ? `${activeTargetWorker.name}에게 직접 메시지를 보내세요`
-    : 'Codex와 함께 작업하세요';
+    : `${orchName}와 함께 작업하세요`;
 
   addWorkerBtn.disabled = false;
-  instBtn.disabled = false;
-  instDot.classList.toggle('hidden', !codex.customInstructions?.trim());
+  renderUsage();
+  updateScrollBottomBtn();
 }
 
 function getRequestProgressEntries(req: RequestRecord): ProgressLogEntry[] {
@@ -1364,7 +1955,7 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
   const latest = entries.at(-1);
 
   const box = document.createElement('div');
-  box.className = 'thinking-box';
+  box.className = `thinking-box${isExpanded ? ' is-expanded' : ''}`;
   box.dataset.requestThinking = req.requestId;
 
   const toggle = document.createElement('button');
@@ -1380,16 +1971,26 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
   dot.className = `thinking-dot ${isActive ? 'active' : (req.status === 'completed' ? 'done' : '')}`;
 
   const summary = document.createElement('span');
-  summary.className = 'thinking-summary';
-  summary.textContent = latest
-    ? latest.summary
-    : (isActive ? `${statusLabel(req.status)} 중...` : `${statusLabel(req.status)}`);
+  summary.className = `thinking-summary${isActive ? ' is-shimmer' : ''}`;
+  if (isActive) {
+    summary.textContent = latest ? latest.summary : `${statusLabel(req.status)} 중...`;
+  } else {
+    const endTs = entries.at(-1)?.ts ?? req.updatedAt ?? req.createdAt;
+    const duration = formatWorkDuration(req.createdAt, endTs);
+    if (req.status === 'completed' && duration) {
+      summary.textContent = duration;
+    } else if (duration) {
+      summary.textContent = `${duration} · ${statusLabel(req.status)}`;
+    } else {
+      summary.textContent = latest ? latest.summary : statusLabel(req.status);
+    }
+  }
 
-  const meta = document.createElement('span');
-  meta.className = 'thinking-meta';
-  meta.textContent = `${entries.length > 0 ? `로그 ${entries.length} ` : ''}${isExpanded ? '▴' : '▾'}`;
+  const chevron = document.createElement('span');
+  chevron.className = 'thinking-chevron';
+  chevron.textContent = '›';
 
-  toggle.append(dot, summary, meta);
+  toggle.append(dot, summary, chevron);
   box.appendChild(toggle);
 
   if (isExpanded) {
@@ -1573,11 +2174,99 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, _worker
     turn.appendChild(qBox);
   } else if (req.finalText) {
     turn.appendChild(renderMarkdownSafe(req.finalText));
-  } else if (req.error) {
+  } else if (req.error && req.status !== 'cancelled') {
     const err = document.createElement('div');
     err.className = 'assistant-error';
     err.textContent = `[${statusLabel(req.status)}] ${req.error}`;
     turn.appendChild(err);
+  }
+
+async function openFileDiffModal(projectId: string, relPath: string): Promise<void> {
+  el<HTMLElement>('fileDiffModalTitle').textContent = relPath;
+  const pre = el<HTMLPreElement>('fileDiffPre');
+  pre.textContent = '변경 내역을 불러오는 중...';
+  openModal('fileDiffModal');
+  try {
+    const res = await api<{ path: string; diff: string }>(`/api/projects/${encodeURIComponent(projectId)}/file-diff?path=${encodeURIComponent(relPath)}`);
+    pre.textContent = res.diff || '(표시할 변경 내역이 없습니다.)';
+  } catch (error) {
+    pre.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange[]): HTMLElement {
+  const card = document.createElement('div');
+  card.className = 'changed-files-card';
+
+  if (fileChanges.length > 1) {
+    const head = document.createElement('div');
+    head.className = 'changed-files-head';
+    const lbl = document.createElement('span');
+    lbl.textContent = `변경된 파일 ${fileChanges.length}개`;
+    const totals = fileChanges.reduce(
+      (acc, f) => ({ add: acc.add + f.additions, del: acc.del + f.deletions }),
+      { add: 0, del: 0 },
+    );
+    const stat = document.createElement('span');
+    stat.className = 'changed-file-stats';
+    if (totals.add > 0 || totals.del > 0) {
+      const a = document.createElement('span');
+      a.className = 'diff-add';
+      a.textContent = `+${totals.add}`;
+      const d = document.createElement('span');
+      d.className = 'diff-del';
+      d.textContent = `-${totals.del}`;
+      stat.append(a, d);
+    }
+    head.append(lbl, stat);
+    card.appendChild(head);
+  }
+
+  const list = document.createElement('div');
+  list.className = 'changed-files-list';
+  for (const fc of fileChanges) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'changed-file-row';
+    row.addEventListener('click', () => { void openFileDiffModal(projectId, fc.path); });
+
+    const left = document.createElement('span');
+    left.className = 'changed-file-left';
+    const badge = document.createElement('span');
+    badge.className = `changed-file-badge${fc.status === 'added' ? ' is-added' : (fc.status === 'deleted' ? ' is-deleted' : '')}`;
+    badge.textContent = fc.status === 'added' ? '+' : fc.status === 'deleted' ? '−' : '±';
+
+    const name = document.createElement('span');
+    name.className = 'changed-file-name mono-text';
+    const statusTxt = fc.status === 'added' ? '추가됨' : fc.status === 'deleted' ? '삭제됨' : '수정됨';
+    name.textContent = `${fc.path} ${statusTxt}`;
+    left.append(badge, name);
+
+    const right = document.createElement('span');
+    right.className = 'changed-file-stats';
+    if (fc.additions > 0 || fc.deletions > 0) {
+      const a = document.createElement('span');
+      a.className = 'diff-add';
+      a.textContent = `+${fc.additions}`;
+      const d = document.createElement('span');
+      d.className = 'diff-del';
+      d.textContent = `-${fc.deletions}`;
+      right.append(a, d);
+    }
+    const viewTag = document.createElement('span');
+    viewTag.className = 'changed-file-action';
+    viewTag.textContent = '변경 사항 보기';
+    right.appendChild(viewTag);
+
+    row.append(left, right);
+    list.appendChild(row);
+  }
+  card.appendChild(list);
+  return card;
+}
+
+  if (req.fileChanges && req.fileChanges.length > 0 && req.status === 'completed') {
+    turn.appendChild(buildChangedFilesCard(projectId, req.fileChanges));
   }
 
   const footer = document.createElement('div');
@@ -1590,25 +2279,18 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, _worker
     footer.appendChild(createCopyIconButton(copyPayload, '응답 복사'));
   }
 
-  const isCancellable = ['accepted', 'codex_running', 'worker_working', 'codex_reviewing', 'waiting_user', 'waiting_approval'].includes(req.status);
-  if (isCancellable) {
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'footer-icon-btn';
-    cancelBtn.textContent = '취소';
-    cancelBtn.addEventListener('click', () => { void handleCancelRequest(projectId, req.requestId); });
-    footer.appendChild(cancelBtn);
+  const showStagePill = req.status !== 'completed' || req.mode === 'direct_worker' || req.round > 1;
+  if (showStagePill) {
+    const stagePill = document.createElement('span');
+    const pillVariant = req.status === 'waiting_user' || req.status === 'waiting_approval'
+      ? 'waiting'
+      : req.status === 'failed' || req.status === 'timed_out'
+        ? 'failed'
+        : '';
+    stagePill.className = `stage-pill${pillVariant ? ` ${pillVariant}` : ''}`;
+    stagePill.textContent = `${req.mode === 'direct_worker' ? '직접 · ' : ''}${statusLabel(req.status)}${req.round > 1 ? ` (${req.round}차)` : ''}`;
+    footer.appendChild(stagePill);
   }
-
-  const stagePill = document.createElement('span');
-  const pillVariant = req.status === 'waiting_user' || req.status === 'waiting_approval'
-    ? 'waiting'
-    : req.status === 'failed' || req.status === 'timed_out'
-      ? 'failed'
-      : '';
-  stagePill.className = `stage-pill${pillVariant ? ` ${pillVariant}` : ''}`;
-  stagePill.textContent = `${req.mode === 'direct_worker' ? '직접 · ' : ''}${statusLabel(req.status)}${req.round > 1 ? ` (${req.round}차)` : ''}`;
-  footer.appendChild(stagePill);
 
   const timeSpan = document.createElement('span');
   timeSpan.textContent = koreanClockTime(req.updatedAt || req.createdAt);
@@ -1659,7 +2341,7 @@ function patchRequestGroup(requestId: string): void {
   if (!req || req.mode === 'direct_worker') return;
   const feed = el<HTMLDivElement>('messageFeed');
   const scroller = el<HTMLElement>('conversationScroll');
-  const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 72;
+  const wasNearBottom = isConversationNearBottom(scroller);
   const projectId = detail.snapshot.project.projectId;
   const workerById = new Map(detail.snapshot.workers.map(w => [w.workerId, w]));
   const nextEl = buildRequestGroupElement(req, projectId, workerById);
@@ -1672,7 +2354,8 @@ function patchRequestGroup(requestId: string): void {
     feed.appendChild(nextEl);
     renderTurnMinimap();
   }
-  if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
+  if (wasNearBottom) scrollConversationToBottom(false);
+  else updateScrollBottomBtn();
 }
 
 function renderMessages(): void {
@@ -1680,7 +2363,7 @@ function renderMessages(): void {
   const scroller = el<HTMLElement>('conversationScroll');
   const loadOlderWrap = el<HTMLDivElement>('loadOlderWrap');
   const loadOlderBtn = el<HTMLButtonElement>('loadOlderBtn');
-  const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 72;
+  const wasNearBottom = isConversationNearBottom(scroller);
   clearChildren(feed);
   const detail = state.activeDetail;
   if (!detail) return;
@@ -1707,6 +2390,7 @@ function renderMessages(): void {
     placeholder.append(title, desc);
     feed.appendChild(placeholder);
     renderTurnMinimap();
+    updateScrollBottomBtn();
     return;
   }
 
@@ -1716,56 +2400,8 @@ function renderMessages(): void {
     feed.appendChild(buildRequestGroupElement(req, projectId, workerById));
   }
   renderTurnMinimap();
-  if (wasNearBottom) scroller.scrollTop = scroller.scrollHeight;
-}
-
-function renderHcomMessages(): void {
-  const detail = state.activeDetail;
-  const count = el<HTMLSpanElement>('hcomLogCount');
-  const list = el<HTMLDivElement>('hcomLogList');
-  const actDot = el<HTMLSpanElement>('activityDot');
-  const actTxt = el<HTMLSpanElement>('activitySummaryText');
-  clearChildren(list);
-
-  const items = detail?.hcomMessages ?? [];
-  count.textContent = String(items.length);
-
-  if (detail) {
-    const workingCount = detail.snapshot.workers.filter(w => w.status === 'working').length;
-    const readyCount = detail.snapshot.workers.filter(w => w.status === 'ready').length;
-    actDot.className = `status-dot ${workingCount > 0 ? 'dot-working' : (readyCount > 0 ? 'dot-ready' : 'dot-stopped')}`;
-    actTxt.textContent = workingCount > 0 ? `hcom · 작업 중 ${workingCount}` : 'hcom 활동';
-  } else {
-    actDot.className = 'status-dot dot-stopped';
-    actTxt.textContent = 'hcom 활동';
-  }
-
-  if (items.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'muted-text';
-    empty.style.fontSize = '11.5px';
-    empty.style.padding = '4px 2px';
-    empty.textContent = 'hcom 메시지가 아직 없습니다.';
-    list.appendChild(empty);
-    return;
-  }
-
-  for (const item of items.slice(-30).reverse()) {
-    const row = document.createElement('div');
-    row.className = 'hcom-log-item';
-    const meta = document.createElement('div');
-    meta.className = 'hcom-log-meta';
-    const route = document.createElement('span');
-    route.textContent = `#${item.eventId} ${item.from} → ${item.deliveredTo.join(', ') || '-'}`;
-    const intent = document.createElement('span');
-    intent.textContent = `${item.intent ?? 'msg'}${item.replyTo ? ` (#${item.replyTo})` : ''}`;
-    meta.append(route, intent);
-
-    const text = document.createElement('div');
-    text.textContent = item.text;
-    row.append(meta, text);
-    list.appendChild(row);
-  }
+  if (wasNearBottom) scrollConversationToBottom(false);
+  else updateScrollBottomBtn();
 }
 
 function extractTranscriptEntries(transcript: unknown): Array<{ label: string; time: string; text: string }> {
@@ -1884,7 +2520,7 @@ function collectWorkerReports(projectId: string, workerId: string): WorkerReport
         status: req.status,
         time: shortTime(req.updatedAt || req.createdAt),
         prompt: req.prompt,
-        report: req.finalText ?? req.error ?? null,
+        report: req.finalText ?? (req.status === 'cancelled' ? null : req.error) ?? null,
         requestEventId: linkedDel?.requestEventId ?? null,
         replyEventId: linkedDel?.replyEventId ?? null,
         sortKey: Date.parse(req.createdAt) || 0,
@@ -2060,6 +2696,7 @@ function populateWorkerReportAndLogs(
 ): void {
   const prevThread = slot.querySelector<HTMLElement>('.worker-chat-thread');
   const prevScrollTop = prevThread?.scrollTop ?? 0;
+  const wasNearBottom = !prevThread || (prevThread.scrollHeight - prevThread.scrollTop - prevThread.clientHeight < 64);
 
   clearChildren(slot);
   const key = `${projectId}:${workerId}`;
@@ -2272,10 +2909,8 @@ function populateWorkerReportAndLogs(
   }
 
   slot.appendChild(thread);
-  if (autoScroll) {
-    window.requestAnimationFrame(() => {
-      thread.scrollTop = thread.scrollHeight;
-    });
+  if (autoScroll && wasNearBottom) {
+    thread.scrollTop = thread.scrollHeight;
   } else {
     thread.scrollTop = prevScrollTop;
   }
@@ -2340,11 +2975,378 @@ function patchWorkerLogSlot(projectId: string, workerId: string, autoScroll = tr
   populateWorkerReportAndLogs(slot, projectId, workerId, autoScroll);
 }
 
+function getCurrentWorkerRecord(projectId: string, workerId: string): WorkerRecord | undefined {
+  if (state.activeDetail?.snapshot.project.projectId !== projectId) return undefined;
+  return state.activeDetail.snapshot.workers.find(w => w.workerId === workerId);
+}
+
+function workerActionState(status: string): 'running' | 'starting' | 'stopped' {
+  if (status === 'ready' || status === 'working' || status === 'needs_attention') return 'running';
+  if (status === 'starting') return 'starting';
+  return 'stopped';
+}
+
+function openWorkerModelPickerFor(projectId: string, worker: WorkerRecord, anchorEl: HTMLElement): void {
+  const engine = getWorkerEngine(worker);
+  openModelEffortPopover({
+    anchor: anchorEl,
+    source: engine,
+    currentModel: worker.model,
+    currentEffort: worker.reasoningEffort,
+    preferAbove: false,
+    onChange: next => {
+      const latest = getCurrentWorkerRecord(projectId, worker.workerId) ?? worker;
+      void handleUpdateWorkerSettings(projectId, worker.workerId, {
+        model: next.model,
+        reasoningEffort: next.effort,
+        permissionMode: latest.permissionMode,
+        autoApply: true,
+      });
+    },
+  });
+}
+
+function buildWorkerBodyElement(projectId: string, worker: WorkerRecord): HTMLElement {
+  const workerKey = `${projectId}:${worker.workerId}`;
+  const body = document.createElement('div');
+  body.className = 'worker-body';
+  body.dataset.role = 'worker-body';
+
+  const err = document.createElement('div');
+  err.className = 'error-text hidden';
+  err.dataset.role = 'worker-error';
+  body.appendChild(err);
+
+  const pillRow = document.createElement('div');
+  pillRow.className = 'worker-pill-row';
+
+  const modelPill = document.createElement('button');
+  modelPill.type = 'button';
+  modelPill.className = 'worker-pill-btn';
+  modelPill.dataset.role = 'worker-model-pill';
+  modelPill.addEventListener('click', event => {
+    event.stopPropagation();
+    const current = getCurrentWorkerRecord(projectId, worker.workerId);
+    if (!current) return;
+    openWorkerModelPickerFor(projectId, current, modelPill);
+  });
+
+  const permPill = document.createElement('button');
+  permPill.type = 'button';
+  permPill.className = 'worker-pill-btn';
+  permPill.dataset.role = 'worker-perm-pill';
+  permPill.addEventListener('click', event => {
+    event.stopPropagation();
+    const current = getCurrentWorkerRecord(projectId, worker.workerId);
+    if (!current) return;
+    openOptionPopover({
+      anchor: permPill,
+      title: '워커 권한 수준',
+      options: WORKER_PERMISSION_OPTIONS,
+      currentValue: current.permissionMode,
+      preferAbove: false,
+      onSelect: nextPerm => {
+        const latest = getCurrentWorkerRecord(projectId, worker.workerId) ?? current;
+        void handleUpdateWorkerSettings(projectId, worker.workerId, {
+          model: latest.model,
+          reasoningEffort: latest.reasoningEffort,
+          permissionMode: nextPerm as WorkerRecord['permissionMode'],
+          autoApply: true,
+        });
+      },
+    });
+  });
+
+  pillRow.append(modelPill, permPill);
+  body.appendChild(pillRow);
+
+  const actions = document.createElement('div');
+  actions.className = 'worker-actions';
+  actions.dataset.role = 'worker-actions';
+  body.appendChild(actions);
+
+  const reportAndLogsSlot = document.createElement('div');
+  reportAndLogsSlot.className = 'worker-report-slot';
+  reportAndLogsSlot.dataset.workerLogList = worker.workerId;
+  body.appendChild(reportAndLogsSlot);
+
+  const chatRow = document.createElement('div');
+  chatRow.className = 'worker-chat-row';
+  const chatInput = document.createElement('input');
+  chatInput.className = 'input';
+  chatInput.type = 'text';
+  chatInput.dataset.role = 'worker-chat-input';
+  chatInput.placeholder = `${worker.name}에게 직접 지시 (Enter)`;
+  chatInput.value = state.workerChatDrafts.get(workerKey) ?? '';
+  chatInput.addEventListener('input', () => {
+    state.workerChatDrafts.set(workerKey, chatInput.value);
+  });
+  const chatBtn = document.createElement('button');
+  chatBtn.type = 'button';
+  chatBtn.className = 'btn btn-primary btn-xs';
+  chatBtn.textContent = '전송';
+  const sendDirect = () => {
+    const text = chatInput.value.trim();
+    if (!text) return;
+    chatInput.value = '';
+    state.workerChatDrafts.delete(workerKey);
+    void handleDirectWorkerChat(projectId, worker.workerId, text);
+  };
+  chatBtn.addEventListener('click', sendDirect);
+  chatInput.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      sendDirect();
+    }
+  });
+  chatRow.append(chatInput, chatBtn);
+  body.appendChild(chatRow);
+
+  return body;
+}
+
+function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLElement {
+  const workerKey = `${projectId}:${worker.workerId}`;
+  const card = document.createElement('div');
+  card.className = 'worker-card';
+  card.dataset.workerCard = worker.workerId;
+  card.dataset.projectId = projectId;
+
+  const headerBtn = document.createElement('div');
+  headerBtn.setAttribute('role', 'button');
+  headerBtn.tabIndex = 0;
+  headerBtn.className = 'worker-card-header';
+  headerBtn.dataset.role = 'worker-header';
+
+  const toggleExpand = () => {
+    const wasExpanded = state.expandedWorkers.has(workerKey);
+    if (wasExpanded) {
+      state.expandedWorkers.delete(workerKey);
+      patchWorkerCard(projectId, worker.workerId, false);
+    } else {
+      state.expandedWorkers.add(workerKey);
+      patchWorkerCard(projectId, worker.workerId, true);
+      void fetchWorkerLogs(projectId, worker.workerId);
+    }
+  };
+  headerBtn.addEventListener('click', toggleExpand);
+  headerBtn.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      toggleExpand();
+    }
+  });
+
+  const top = document.createElement('div');
+  top.className = 'worker-card-top';
+  const nameWrap = document.createElement('div');
+  nameWrap.className = 'worker-name-wrap';
+  const dot = document.createElement('span');
+  dot.dataset.role = 'worker-dot';
+  const nameText = document.createElement('span');
+  nameText.className = 'truncate';
+  nameText.dataset.role = 'worker-name';
+  nameWrap.append(dot, nameText);
+  if (worker.isDefault) {
+    const def = document.createElement('span');
+    def.className = 'chip';
+    def.textContent = '기본';
+    nameWrap.appendChild(def);
+  }
+  const engineChip = document.createElement('span');
+  engineChip.className = 'worker-engine-chip';
+  engineChip.dataset.role = 'worker-engine-chip';
+  nameWrap.appendChild(engineChip);
+
+  const rightWrap = document.createElement('div');
+  rightWrap.className = 'worker-card-right';
+  const statusText = document.createElement('span');
+  statusText.className = 'muted-text';
+  statusText.style.fontSize = '11px';
+  statusText.dataset.role = 'worker-status';
+  const chevron = document.createElement('span');
+  chevron.className = 'worker-chevron';
+  chevron.textContent = '▾';
+  rightWrap.append(statusText, chevron);
+  top.append(nameWrap, rightWrap);
+
+  const compactSub = document.createElement('div');
+  compactSub.className = 'worker-compact-sub';
+  const modelSummaryBtn = document.createElement('button');
+  modelSummaryBtn.type = 'button';
+  modelSummaryBtn.className = 'worker-sub-picker';
+  modelSummaryBtn.dataset.role = 'worker-model-btn';
+  modelSummaryBtn.title = '클릭하여 워커 모델·추론 강도 변경';
+  modelSummaryBtn.addEventListener('click', event => {
+    event.stopPropagation();
+    const current = getCurrentWorkerRecord(projectId, worker.workerId);
+    if (!current) return;
+    openWorkerModelPickerFor(projectId, current, modelSummaryBtn);
+  });
+  const permBadge = document.createElement('span');
+  permBadge.className = 'mono-text';
+  permBadge.dataset.role = 'worker-perm-badge';
+  compactSub.append(modelSummaryBtn, permBadge);
+
+  const liveLine = document.createElement('div');
+  liveLine.className = 'worker-live-line hidden';
+  liveLine.dataset.workerLiveSlot = worker.workerId;
+  const liveDot = document.createElement('span');
+  liveDot.className = 'thinking-dot active';
+  const liveTxt = document.createElement('span');
+  liveTxt.className = 'truncate worker-live-text';
+  liveLine.append(liveDot, liveTxt);
+
+  headerBtn.append(top, compactSub, liveLine);
+  card.appendChild(headerBtn);
+  return card;
+}
+
+function patchWorkerCardElement(
+  card: HTMLElement,
+  projectId: string,
+  worker: WorkerRecord,
+  refreshLogsSlot = false,
+): void {
+  const workerKey = `${projectId}:${worker.workerId}`;
+  const isExpanded = state.expandedWorkers.has(workerKey);
+  const latestProgress = state.workerLatestProgress.get(workerKey);
+  const workerEngine = getWorkerEngine(worker);
+  const workerCatalog = catalogForEngine(workerEngine);
+  const modelLabelText = `${shortModelLabel(worker.model, workerCatalog)} · ${effortDisplay(worker.reasoningEffort, workerCatalog, worker.model)} ▾`;
+  const permShort = PERMISSION_SHORT_LABELS[worker.permissionMode] ?? worker.permissionMode;
+
+  card.classList.toggle('expanded', isExpanded);
+  const headerBtn = card.querySelector<HTMLElement>('[data-role="worker-header"]');
+  if (headerBtn) headerBtn.setAttribute('aria-expanded', String(isExpanded));
+
+  const dot = card.querySelector<HTMLElement>('[data-role="worker-dot"]');
+  if (dot) dot.className = `status-dot ${statusDotClass(worker.status)}`;
+
+  const nameText = card.querySelector<HTMLElement>('[data-role="worker-name"]');
+  if (nameText && nameText.textContent !== worker.name) nameText.textContent = worker.name;
+
+  const engineChip = card.querySelector<HTMLElement>('[data-role="worker-engine-chip"]');
+  const nextEngineBadge = engineShortBadge(workerEngine);
+  if (engineChip && engineChip.textContent !== nextEngineBadge) engineChip.textContent = nextEngineBadge;
+
+  const statusText = card.querySelector<HTMLElement>('[data-role="worker-status"]');
+  const nextStatusLabel = workerStatusLabel(worker.status);
+  if (statusText && statusText.textContent !== nextStatusLabel) statusText.textContent = nextStatusLabel;
+
+  const modelBtn = card.querySelector<HTMLElement>('[data-role="worker-model-btn"]');
+  if (modelBtn && modelBtn.textContent !== modelLabelText) modelBtn.textContent = modelLabelText;
+
+  const permBadge = card.querySelector<HTMLElement>('[data-role="worker-perm-badge"]');
+  if (permBadge && permBadge.textContent !== permShort) permBadge.textContent = permShort;
+
+  const liveLine = card.querySelector<HTMLElement>(`[data-worker-live-slot="${CSS.escape(worker.workerId)}"]`);
+  if (liveLine) {
+    const showLive = Boolean(latestProgress && worker.status === 'working');
+    liveLine.classList.toggle('hidden', !showLive);
+    if (showLive && latestProgress) {
+      const txt = liveLine.querySelector<HTMLElement>('.worker-live-text');
+      if (txt && txt.textContent !== latestProgress.summary) txt.textContent = latestProgress.summary;
+    }
+  }
+
+  let body = card.querySelector<HTMLElement>('[data-role="worker-body"]');
+  if (!isExpanded) {
+    if (body) body.remove();
+    return;
+  }
+
+  let newlyMountedBody = false;
+  if (!body) {
+    body = buildWorkerBodyElement(projectId, worker);
+    card.appendChild(body);
+    newlyMountedBody = true;
+  }
+
+  const errEl = body.querySelector<HTMLElement>('[data-role="worker-error"]');
+  if (errEl) {
+    if (worker.lastError) {
+      errEl.textContent = worker.lastError;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+  }
+
+  const modelPill = body.querySelector<HTMLElement>('[data-role="worker-model-pill"]');
+  if (modelPill && modelPill.textContent !== modelLabelText) modelPill.textContent = modelLabelText;
+
+  const permPill = body.querySelector<HTMLElement>('[data-role="worker-perm-pill"]');
+  const permPillText = `${permShort} ▾`;
+  if (permPill && permPill.textContent !== permPillText) permPill.textContent = permPillText;
+
+  const actions = body.querySelector<HTMLElement>('[data-role="worker-actions"]');
+  const nextActState = workerActionState(worker.status);
+  if (actions && actions.dataset.actionState !== nextActState) {
+    actions.dataset.actionState = nextActState;
+    clearChildren(actions);
+    if (nextActState === 'running') {
+      const activeBtn = document.createElement('button');
+      activeBtn.type = 'button';
+      activeBtn.className = 'btn btn-outline btn-xs';
+      activeBtn.textContent = '작동 중';
+      activeBtn.disabled = true;
+
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'btn btn-subtle btn-xs';
+      stopBtn.textContent = '정지';
+      stopBtn.addEventListener('click', () => { void runWorkerAction(projectId, worker.workerId, 'stop'); });
+
+      actions.append(activeBtn, stopBtn);
+    } else if (nextActState === 'starting') {
+      const startingBtn = document.createElement('button');
+      startingBtn.type = 'button';
+      startingBtn.className = 'btn btn-outline btn-xs';
+      startingBtn.textContent = '시작 중';
+      startingBtn.disabled = true;
+      actions.appendChild(startingBtn);
+    } else {
+      const startBtn = document.createElement('button');
+      startBtn.type = 'button';
+      startBtn.className = 'btn btn-outline btn-xs';
+      startBtn.textContent = '시작';
+      startBtn.addEventListener('click', () => { void runWorkerAction(projectId, worker.workerId, 'start'); });
+      actions.appendChild(startBtn);
+    }
+  }
+
+  const chatInput = body.querySelector<HTMLInputElement>('[data-role="worker-chat-input"]');
+  if (chatInput) {
+    const nextPlaceholder = `${worker.name}에게 직접 지시 (Enter)`;
+    if (chatInput.placeholder !== nextPlaceholder) chatInput.placeholder = nextPlaceholder;
+  }
+
+  if (newlyMountedBody || refreshLogsSlot) {
+    const slot = body.querySelector<HTMLElement>(`[data-worker-log-list="${CSS.escape(worker.workerId)}"]`);
+    if (slot) populateWorkerReportAndLogs(slot, projectId, worker.workerId, newlyMountedBody);
+  }
+}
+
+function patchWorkerCard(projectId: string, workerId: string, refreshLogsSlot = false): void {
+  const worker = getCurrentWorkerRecord(projectId, workerId);
+  if (!worker) return;
+  const workerList = el<HTMLDivElement>('workerList');
+  const existing = workerList.querySelector<HTMLElement>(`[data-worker-card="${CSS.escape(workerId)}"]`);
+  if (!existing || existing.dataset.projectId !== projectId) {
+    renderWorkersPanel();
+    return;
+  }
+  patchWorkerCardElement(existing, projectId, worker, refreshLogsSlot);
+}
+
 function renderWorkersPanel(): void {
   const workerList = el<HTMLDivElement>('workerList');
-  clearChildren(workerList);
   const detail = state.activeDetail;
   if (!detail) {
+    workerList.dataset.projectId = '';
+    clearChildren(workerList);
     const empty = document.createElement('div');
     empty.className = 'muted-text';
     empty.style.fontSize = '12px';
@@ -2354,245 +3356,41 @@ function renderWorkersPanel(): void {
   }
 
   const projectId = detail.snapshot.project.projectId;
-  for (const worker of detail.snapshot.workers) {
-    const workerKey = `${projectId}:${worker.workerId}`;
-    const isExpanded = state.expandedWorkers.has(workerKey);
-    const latestProgress = state.workerLatestProgress.get(workerKey);
-
-    const card = document.createElement('div');
-    card.className = `worker-card${isExpanded ? ' expanded' : ''}`;
-
-    const headerBtn = document.createElement('div');
-    headerBtn.setAttribute('role', 'button');
-    headerBtn.tabIndex = 0;
-    headerBtn.className = 'worker-card-header';
-    headerBtn.setAttribute('aria-expanded', String(isExpanded));
-    const toggleExpand = () => {
-      if (state.expandedWorkers.has(workerKey)) {
-        state.expandedWorkers.delete(workerKey);
-        renderWorkersPanel();
-      } else {
-        state.expandedWorkers.add(workerKey);
-        renderWorkersPanel();
-        void fetchWorkerLogs(projectId, worker.workerId);
-      }
-    };
-    headerBtn.addEventListener('click', toggleExpand);
-    headerBtn.addEventListener('keydown', event => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        toggleExpand();
-      }
-    });
-
-    const top = document.createElement('div');
-    top.className = 'worker-card-top';
-    const nameWrap = document.createElement('div');
-    nameWrap.className = 'worker-name-wrap';
-    const dot = document.createElement('span');
-    dot.className = `status-dot ${statusDotClass(worker.status)}`;
-    const nameText = document.createElement('span');
-    nameText.className = 'truncate';
-    nameText.textContent = worker.name;
-    nameWrap.append(dot, nameText);
-    if (worker.isDefault) {
-      const def = document.createElement('span');
-      def.className = 'chip';
-      def.textContent = '기본';
-      nameWrap.appendChild(def);
+  const projectChanged = workerList.dataset.projectId !== projectId;
+  if (projectChanged) {
+    workerList.dataset.projectId = projectId;
+    clearChildren(workerList);
+  } else {
+    for (const child of [...workerList.children]) {
+      if (!(child instanceof HTMLElement) || !child.dataset.workerCard) child.remove();
     }
+  }
 
-    const rightWrap = document.createElement('div');
-    rightWrap.className = 'worker-card-right';
-    const statusText = document.createElement('span');
-    statusText.className = 'muted-text';
-    statusText.style.fontSize = '11px';
-    statusText.textContent = workerStatusLabel(worker.status);
-    const chevron = document.createElement('span');
-    chevron.className = 'worker-chevron';
-    chevron.textContent = '▾';
-    rightWrap.append(statusText, chevron);
-    top.append(nameWrap, rightWrap);
+  const existingById = new Map<string, HTMLElement>();
+  for (const child of workerList.querySelectorAll<HTMLElement>(':scope > [data-worker-card]')) {
+    const wid = child.dataset.workerCard;
+    if (wid) existingById.set(wid, child);
+  }
 
-    const agyCatalog = getAgyCatalog();
-    const openWorkerModelPicker = (anchorEl: HTMLElement) => {
-      openModelEffortPopover({
-        anchor: anchorEl,
-        source: 'agy',
-        currentModel: worker.model,
-        currentEffort: worker.reasoningEffort,
-        preferAbove: false,
-        onChange: next => {
-          void handleUpdateWorkerSettings(projectId, worker.workerId, {
-            model: next.model,
-            reasoningEffort: next.effort,
-            permissionMode: worker.permissionMode,
-            autoApply: true,
-          });
-        },
-      });
-    };
+  const nextIds = new Set(detail.snapshot.workers.map(w => w.workerId));
+  for (const [wid, node] of existingById.entries()) {
+    if (!nextIds.has(wid)) node.remove();
+  }
 
-    const compactSub = document.createElement('div');
-    compactSub.className = 'worker-compact-sub';
-    const modelSummaryBtn = document.createElement('button');
-    modelSummaryBtn.type = 'button';
-    modelSummaryBtn.className = 'worker-sub-picker';
-    modelSummaryBtn.title = '클릭하여 워커 모델·추론 강도 변경';
-    modelSummaryBtn.textContent = `${shortModelLabel(worker.model, agyCatalog)} · ${effortDisplay(worker.reasoningEffort, agyCatalog, worker.model)} ▾`;
-    modelSummaryBtn.addEventListener('click', event => {
-      event.stopPropagation();
-      openWorkerModelPicker(modelSummaryBtn);
-    });
-    const permBadge = document.createElement('span');
-    permBadge.className = 'mono-text';
-    permBadge.textContent = PERMISSION_SHORT_LABELS[worker.permissionMode] ?? worker.permissionMode;
-    compactSub.append(modelSummaryBtn, permBadge);
-
-    headerBtn.append(top, compactSub);
-
-    const liveLine = document.createElement('div');
-    liveLine.className = `worker-live-line${latestProgress && worker.status === 'working' ? '' : ' hidden'}`;
-    liveLine.dataset.workerLiveSlot = worker.workerId;
-    const liveDot = document.createElement('span');
-    liveDot.className = 'thinking-dot active';
-    const liveTxt = document.createElement('span');
-    liveTxt.className = 'truncate worker-live-text';
-    liveTxt.textContent = latestProgress?.summary ?? '';
-    liveLine.append(liveDot, liveTxt);
-    headerBtn.appendChild(liveLine);
-
-    card.appendChild(headerBtn);
-
-    if (isExpanded) {
-      const body = document.createElement('div');
-      body.className = 'worker-body';
-
-      if (worker.lastError) {
-        const err = document.createElement('div');
-        err.className = 'error-text';
-        err.textContent = worker.lastError;
-        body.appendChild(err);
-      }
-
-      // 깔끔한 커스텀 팝오버 필 버튼 (모델·추론 슬라이더 & 권한)
-      const pillRow = document.createElement('div');
-      pillRow.className = 'worker-pill-row';
-
-      const modelPill = document.createElement('button');
-      modelPill.type = 'button';
-      modelPill.className = 'worker-pill-btn';
-      modelPill.textContent = `${shortModelLabel(worker.model, agyCatalog)} · ${effortDisplay(worker.reasoningEffort, agyCatalog, worker.model)} ▾`;
-      modelPill.addEventListener('click', event => {
-        event.stopPropagation();
-        openWorkerModelPicker(modelPill);
-      });
-
-      const permPill = document.createElement('button');
-      permPill.type = 'button';
-      permPill.className = 'worker-pill-btn';
-      permPill.textContent = `${PERMISSION_SHORT_LABELS[worker.permissionMode] ?? worker.permissionMode} ▾`;
-      permPill.addEventListener('click', event => {
-        event.stopPropagation();
-        openOptionPopover({
-          anchor: permPill,
-          title: '워커 권한 수준',
-          options: WORKER_PERMISSION_OPTIONS,
-          currentValue: worker.permissionMode,
-          preferAbove: false,
-          onSelect: nextPerm => {
-            void handleUpdateWorkerSettings(projectId, worker.workerId, {
-              model: worker.model,
-              reasoningEffort: worker.reasoningEffort,
-              permissionMode: nextPerm as WorkerRecord['permissionMode'],
-              autoApply: true,
-            });
-          },
-        });
-      });
-
-      pillRow.append(modelPill, permPill);
-      body.appendChild(pillRow);
-
-      const actions = document.createElement('div');
-      actions.className = 'worker-actions';
-      const isRunning = worker.status === 'ready' || worker.status === 'working' || worker.status === 'needs_attention';
-      const isStarting = worker.status === 'starting';
-
-      if (isRunning) {
-        const activeBtn = document.createElement('button');
-        activeBtn.type = 'button';
-        activeBtn.className = 'btn btn-outline btn-xs';
-        activeBtn.textContent = '작동 중';
-        activeBtn.disabled = true;
-
-        const stopBtn = document.createElement('button');
-        stopBtn.type = 'button';
-        stopBtn.className = 'btn btn-subtle btn-xs';
-        stopBtn.textContent = '정지';
-        stopBtn.addEventListener('click', () => { void runWorkerAction(projectId, worker.workerId, 'stop'); });
-
-        actions.append(activeBtn, stopBtn);
-      } else if (isStarting) {
-        const startingBtn = document.createElement('button');
-        startingBtn.type = 'button';
-        startingBtn.className = 'btn btn-outline btn-xs';
-        startingBtn.textContent = '시작 중';
-        startingBtn.disabled = true;
-        actions.append(startingBtn);
-      } else {
-        const startBtn = document.createElement('button');
-        startBtn.type = 'button';
-        startBtn.className = 'btn btn-outline btn-xs';
-        startBtn.textContent = '시작';
-        startBtn.addEventListener('click', () => { void runWorkerAction(projectId, worker.workerId, 'start'); });
-        actions.append(startBtn);
-      }
-      body.appendChild(actions);
-
-      // Level 1 (Codex 스타일 워커 보고) + Level 2 (접히는 내부 로그 · 터미널)
-      const reportAndLogsSlot = document.createElement('div');
-      reportAndLogsSlot.className = 'worker-report-slot';
-      reportAndLogsSlot.dataset.workerLogList = worker.workerId;
-      body.appendChild(reportAndLogsSlot);
-      populateWorkerReportAndLogs(reportAndLogsSlot, projectId, worker.workerId);
-
-      // 워커 전용 직접 대화 입력창
-      const chatRow = document.createElement('div');
-      chatRow.className = 'worker-chat-row';
-      const chatInput = document.createElement('input');
-      chatInput.className = 'input';
-      chatInput.type = 'text';
-      chatInput.placeholder = `${worker.name}에게 직접 지시 (Enter)`;
-      chatInput.value = state.workerChatDrafts.get(workerKey) ?? '';
-      chatInput.addEventListener('input', () => {
-        state.workerChatDrafts.set(workerKey, chatInput.value);
-      });
-      const chatBtn = document.createElement('button');
-      chatBtn.type = 'button';
-      chatBtn.className = 'btn btn-primary btn-xs';
-      chatBtn.textContent = '전송';
-      const sendDirect = () => {
-        const text = chatInput.value.trim();
-        if (!text) return;
-        chatInput.value = '';
-        state.workerChatDrafts.delete(workerKey);
-        void handleDirectWorkerChat(projectId, worker.workerId, text);
-      };
-      chatBtn.addEventListener('click', sendDirect);
-      chatInput.addEventListener('keydown', event => {
-        if (event.key === 'Enter' && !event.isComposing) {
-          event.preventDefault();
-          sendDirect();
-        }
-      });
-      chatRow.append(chatInput, chatBtn);
-      body.appendChild(chatRow);
-
-      card.appendChild(body);
+  const workers = detail.snapshot.workers;
+  for (let i = 0; i < workers.length; i++) {
+    const worker = workers[i]!;
+    let card = existingById.get(worker.workerId);
+    let created = false;
+    if (!card) {
+      card = buildWorkerCardElement(projectId, worker);
+      created = true;
     }
-
-    workerList.appendChild(card);
+    patchWorkerCardElement(card, projectId, worker, created || projectChanged);
+    const currentAtIdx = workerList.children[i];
+    if (currentAtIdx !== card) {
+      workerList.insertBefore(card, currentAtIdx ?? null);
+    }
   }
 }
 
@@ -2600,7 +3398,6 @@ function renderAll(): void {
   renderProjectList();
   renderHeaderAndComposer();
   renderMessages();
-  renderHcomMessages();
   renderWorkersPanel();
 }
 
@@ -2617,17 +3414,17 @@ function flushPartialRenders(): void {
   const projectId = state.selectedProjectId;
   const reqGroupIds = [...state.dirtyRequestGroups];
   const reqThinkingIds = [...state.dirtyRequestThinking];
+  const workerCards = [...state.dirtyWorkerCards];
   const workerSlots = [...state.dirtyWorkerSlots];
   const workersPanel = state.dirtyWorkersPanel;
   const header = state.dirtyHeader;
-  const hcom = state.dirtyHcom;
 
   state.dirtyRequestGroups.clear();
   state.dirtyRequestThinking.clear();
+  state.dirtyWorkerCards.clear();
   state.dirtyWorkerSlots.clear();
   state.dirtyWorkersPanel = false;
   state.dirtyHeader = false;
-  state.dirtyHcom = false;
 
   window.requestAnimationFrame(() => {
     for (const reqId of reqGroupIds) patchRequestGroup(reqId);
@@ -2638,18 +3435,29 @@ function flushPartialRenders(): void {
       renderWorkersPanel();
       renderProjectList();
     } else if (projectId) {
-      for (const workerId of workerSlots) {
+      const slotSet = new Set(workerSlots);
+      for (const workerId of workerCards) {
+        patchWorkerCard(projectId, workerId, slotSet.has(workerId));
+        slotSet.delete(workerId);
+      }
+      for (const workerId of slotSet) {
         patchWorkerLiveSlot(projectId, workerId);
         if (state.expandedWorkers.has(`${projectId}:${workerId}`)) {
           patchWorkerLogSlot(projectId, workerId);
         }
       }
+      if (workerCards.length > 0) renderProjectList();
     }
     if (header) {
       renderHeaderAndComposer();
       renderProjectList();
+    } else if (reqGroupIds.length > 0 || workerSlots.length > 0) {
+      syncComposerSendButton();
     }
-    if (hcom || workersPanel || reqGroupIds.length > 0) renderHcomMessages();
+    const settingsModal = document.getElementById('settingsModal');
+    if (settingsModal && !settingsModal.classList.contains('hidden')) {
+      renderSettingsModal();
+    }
   });
 }
 
@@ -2693,10 +3501,18 @@ function applyEventDelta(projectId: string, delta: EventDelta): boolean {
   if (delta.worker) {
     const workers = [...detail.snapshot.workers];
     const idx = workers.findIndex(w => w.workerId === delta.worker!.workerId);
-    if (idx >= 0) workers[idx] = delta.worker;
-    else workers.push(delta.worker);
+    if (idx >= 0) {
+      const prevStatus = workers[idx]!.status;
+      workers[idx] = delta.worker;
+      state.dirtyWorkerCards.add(delta.worker.workerId);
+      if (prevStatus !== delta.worker.status) {
+        state.dirtyWorkerSlots.add(delta.worker.workerId);
+      }
+    } else {
+      workers.push(delta.worker);
+      state.dirtyWorkersPanel = true;
+    }
     detail.snapshot = { ...detail.snapshot, workers };
-    state.dirtyWorkersPanel = true;
     state.dirtyHeader = true;
     applied = true;
   }
@@ -2748,6 +3564,65 @@ function closeSse(): void {
   }
 }
 
+let projectsListRefreshTimer: number | null = null;
+
+function scheduleProjectsListRefresh(): void {
+  if (projectsListRefreshTimer !== null) return;
+  projectsListRefreshTimer = window.setTimeout(() => {
+    projectsListRefreshTimer = null;
+    void refreshProjectsList().then(() => {
+      renderProjectList();
+    }).catch(() => {});
+  }, 220);
+}
+
+function connectGlobalSse(): void {
+  if (state.globalEventSource) {
+    state.globalEventSource.close();
+    state.globalEventSource = null;
+  }
+  const url = `${state.config.baseUrl}/api/events?token=${encodeURIComponent(state.config.token)}`;
+  const source = new EventSource(url);
+  state.globalEventSource = source;
+
+  source.addEventListener('project.event', event => {
+    try {
+      const parsed = JSON.parse((event as MessageEvent<string>).data) as {
+        projectId?: string;
+        kind?: string;
+        delta?: EventDelta;
+      };
+      const pid = parsed.projectId;
+      if (!pid || pid === state.selectedProjectId) return;
+
+      if (parsed.kind === 'request.finished' && (!parsed.delta?.request || parsed.delta.request.status === 'completed')) {
+        state.unreadCompletedProjects.add(pid);
+      }
+
+      const idx = state.projects.findIndex(p => p.project.projectId === pid);
+      if (idx >= 0 && parsed.delta) {
+        const cur = state.projects[idx]!;
+        let nextWorkers = cur.workers;
+        if (parsed.delta.worker) {
+          const wIdx = cur.workers.findIndex(w => w.workerId === parsed.delta!.worker!.workerId);
+          nextWorkers = wIdx >= 0
+            ? cur.workers.map((w, i) => (i === wIdx ? parsed.delta!.worker! : w))
+            : [...cur.workers, parsed.delta.worker];
+        }
+        state.projects[idx] = {
+          ...cur,
+          ...(parsed.delta.codex ? { codex: parsed.delta.codex } : {}),
+          ...(parsed.delta.handoff ? { handoff: parsed.delta.handoff } : {}),
+          workers: nextWorkers,
+        };
+        renderProjectList();
+      } else {
+        scheduleProjectsListRefresh();
+      }
+    } catch {}
+  });
+}
+
 function connectSse(projectId: string, afterSeq: number): void {
   closeSse();
   const url = `${state.config.baseUrl}/api/projects/${encodeURIComponent(projectId)}/events?token=${encodeURIComponent(state.config.token)}&afterSeq=${afterSeq}`;
@@ -2795,6 +3670,7 @@ function connectSse(projectId: string, afterSeq: number): void {
           state.activeDetail.latestSeq = parsed.seq;
         }
         if (parsed.delta && kind !== 'project.stopped' && kind !== 'hcom.db_reset') {
+          if (kind === 'request.finished') scheduleUsageRefresh();
           if (applyEventDelta(projectId, parsed.delta)) return;
         }
       } catch {}
@@ -2845,33 +3721,43 @@ function connectSse(projectId: string, afterSeq: number): void {
     } catch {}
   });
 
-  source.addEventListener('hcom.message', event => {
-    if (state.selectedProjectId !== projectId || !state.activeDetail) return;
+  source.addEventListener('usage.updated', event => {
+    if (state.selectedProjectId !== projectId) return;
     try {
       const parsed = JSON.parse((event as MessageEvent<string>).data) as {
-        seq: number;
         projectId: string;
-        createdAt: string;
-        payload: { eventId: number; from: string; intent: string | null; replyTo: string | null; deliveredTo: string[]; text: string };
+        tokenUsage?: SessionTokenUsage;
       };
-      if (parsed.projectId !== projectId) return;
-      if (state.activeDetail.hcomMessages.some(m => m.seq === parsed.seq)) return;
-      state.activeDetail.hcomMessages.push({
-        seq: parsed.seq,
-        eventId: parsed.payload.eventId,
-        from: parsed.payload.from,
-        intent: parsed.payload.intent,
-        replyTo: parsed.payload.replyTo,
-        deliveredTo: parsed.payload.deliveredTo ?? [],
-        text: parsed.payload.text,
-        createdAt: parsed.createdAt,
-      });
-      if (state.activeDetail.hcomMessages.length > 100) {
-        state.activeDetail.hcomMessages.splice(0, state.activeDetail.hcomMessages.length - 100);
+      if (parsed.projectId !== projectId || !parsed.tokenUsage) return;
+      if (!state.usage) {
+        state.usage = {
+          codex: {
+            available: false,
+            planType: null,
+            email: null,
+            primary: null,
+            secondary: null,
+            creditsBalance: null,
+            creditsUnlimited: false,
+            resetCreditsAvailable: 0,
+          },
+          providers: [],
+          sessionTokens: {},
+          fetchedAt: new Date().toISOString(),
+        };
       }
-      state.activeDetail.latestSeq = Math.max(state.activeDetail.latestSeq, parsed.seq);
-      state.dirtyHcom = true;
-      schedulePartialRender();
+      const nextSessionTokens = {
+        ...state.usage.sessionTokens,
+        [parsed.tokenUsage.engine]: parsed.tokenUsage,
+      };
+      state.usage = {
+        ...state.usage,
+        sessionTokens: nextSessionTokens,
+        providers: state.usage.providers.map(p =>
+          p.id === parsed.tokenUsage!.engine ? { ...p, sessionTokens: parsed.tokenUsage } : p,
+        ),
+      };
+      renderUsage();
     } catch {}
   });
 }
@@ -2881,8 +3767,13 @@ function connectSse(projectId: string, afterSeq: number): void {
  * ========================================================================== */
 
 async function refreshProjectsList(): Promise<void> {
-  const data = await api<{ projects: ProjectSnapshot[]; selectedProjectId: string | null }>('/api/projects');
+  const data = await api<{
+    projects: ProjectSnapshot[];
+    sections?: ProjectSectionRecord[];
+    selectedProjectId: string | null;
+  }>('/api/projects');
   state.projects = data.projects;
+  state.sections = data.sections ?? [];
   if (!state.selectedProjectId) {
     state.selectedProjectId = data.selectedProjectId ?? data.projects[0]?.project.projectId ?? null;
   }
@@ -2906,9 +3797,6 @@ async function refreshActiveProject(projectId: string, reconnectSse: boolean): P
     }>(`/api/projects/${encodeURIComponent(projectId)}?limit=${PAGE_LIMIT}`);
     if (state.selectedProjectId !== projectId) return;
 
-    const existingMessages = state.activeDetail?.snapshot.project.projectId === projectId
-      ? state.activeDetail.hcomMessages
-      : [];
     const mergedProgress: Record<string, ProgressLogEntry[]> = {
       ...(state.activeDetail?.snapshot.project.projectId === projectId ? state.activeDetail.progressByRequest : {}),
       ...(data.progressByRequest ?? {}),
@@ -2918,7 +3806,6 @@ async function refreshActiveProject(projectId: string, reconnectSse: boolean): P
       requests: data.requests,
       delegations: data.delegations,
       progressByRequest: mergedProgress,
-      hcomMessages: existingMessages,
       latestSeq: data.latestSeq,
       hasMoreRequests: Boolean(data.hasMoreRequests),
       totalRequests: data.totalRequests ?? data.requests.length,
@@ -2995,10 +3882,13 @@ async function handleLoadOlderRequests(): Promise<void> {
 async function selectProject(projectId: string): Promise<void> {
   closePopover();
   showNotice(null);
+  state.unreadCompletedProjects.delete(projectId);
   state.selectedProjectId = projectId;
   state.composerTarget = 'codex';
   await api(`/api/projects/${encodeURIComponent(projectId)}/select`, { method: 'POST' });
   await refreshActiveProject(projectId, true);
+  scrollConversationToBottom(false);
+  void loadUsage(false);
 }
 
 async function loadModels(refresh = false): Promise<void> {
@@ -3018,11 +3908,1031 @@ async function loadModels(refresh = false): Promise<void> {
   }
 }
 
+function remainingSeverityClass(remainingPct: number): string {
+  if (remainingPct <= 5) return 'is-danger';
+  if (remainingPct <= 20) return 'is-warn';
+  return '';
+}
+
+function formatWindowDuration(mins: number): string {
+  if (mins >= 10080) return '주간 한도';
+  if (mins >= 1440) return `${Math.round(mins / 1440)}일 한도`;
+  if (mins >= 60) return `${Math.round(mins / 60)}시간 한도`;
+  return `${mins}분 한도`;
+}
+
+function formatWindowShortLabel(mins: number): string {
+  if (mins >= 10080) return '주간 한도';
+  if (mins >= 1440) return `${Math.round(mins / 1440)}일 한도`;
+  if (mins >= 60) return `${Math.round(mins / 60)}시간 한도`;
+  return `${mins}분 한도`;
+}
+
+function formatResetCountdown(iso: string | null): string {
+  if (!iso) return '미사용';
+  const target = new Date(iso);
+  if (Number.isNaN(target.getTime())) return '미사용';
+  const diffMs = target.getTime() - Date.now();
+  const clock = target.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  if (diffMs <= 0) return `곧 초기화 (${clock})`;
+  const totalMins = Math.ceil(diffMs / 60_000);
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}일`);
+  if (hours > 0) parts.push(`${hours}시간`);
+  if (days === 0 && mins > 0) parts.push(`${mins}분`);
+  return `${parts.join(' ') || '1분 미만'} 후 초기화 · ${clock}`;
+}
+
+function formatTokenCount(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}K`;
+  return String(count);
+}
+
+const USAGE_TAB_ORDER: ProviderUsageSnapshot['id'][] = ['codex', 'agy', 'claude', 'gemini'];
+
+function getConnectedUsageProviders(): ProviderUsageSnapshot[] {
+  const usage = state.usage;
+  if (!usage) return [];
+  const raw = Array.isArray(usage.providers) && usage.providers.length > 0
+    ? usage.providers.filter(p => p.connected)
+    : (usage.codex.available
+      ? [{
+        id: 'codex' as const,
+        label: 'Codex',
+        connected: true,
+        planType: usage.codex.planType,
+        primary: usage.codex.primary,
+        secondary: usage.codex.secondary,
+        creditsBalance: usage.codex.creditsBalance,
+        creditsUnlimited: usage.codex.creditsUnlimited,
+        resetCreditsAvailable: usage.codex.resetCreditsAvailable,
+        sessionTokens: usage.sessionTokens.codex ?? null,
+      }]
+      : []);
+  return [...raw].sort((a, b) => USAGE_TAB_ORDER.indexOf(a.id) - USAGE_TAB_ORDER.indexOf(b.id));
+}
+
+function resolveActiveUsageProvider(connected: ProviderUsageSnapshot[]): ProviderUsageSnapshot | undefined {
+  if (connected.length === 0) return undefined;
+  if (state.usageActiveTab) {
+    const pinned = connected.find(p => p.id === state.usageActiveTab);
+    if (pinned) return pinned;
+  }
+  const activeEngine = getOrchestratorEngine(state.activeDetail?.snapshot.codex);
+  return connected.find(p => p.id === activeEngine) ?? connected[0];
+}
+
+function buildUsageTabsBar(
+  connected: ProviderUsageSnapshot[],
+  activeId: ProviderUsageSnapshot['id'],
+  onSelect: (id: ProviderUsageSnapshot['id']) => void,
+): HTMLElement {
+  const bar = document.createElement('div');
+  bar.className = 'usage-tabs';
+  bar.setAttribute('role', 'tablist');
+  for (const p of connected) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `usage-tab-btn${p.id === activeId ? ' is-active' : ''}`;
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', String(p.id === activeId));
+    btn.textContent = p.label;
+    btn.addEventListener('click', event => {
+      event.stopPropagation();
+      onSelect(p.id);
+    });
+    bar.appendChild(btn);
+  }
+  return bar;
+}
+
+function setUsageArcRemaining(arcId: string, remainingPercent: number | null): void {
+  const path = document.getElementById(arcId);
+  if (!path) return;
+  // 기본은 100% 꽉 찬 상태로 표시하고, 사용할수록 남은 비율만큼 줄어든다.
+  const pct = remainingPercent === null ? 100 : Math.max(0, Math.min(100, Math.round(remainingPercent)));
+  path.setAttribute('stroke-dasharray', `${pct} 100`);
+  const sev = remainingPercent === null ? '' : remainingSeverityClass(pct);
+  path.setAttribute('class', sev ? `usage-arc-fill ${sev}` : 'usage-arc-fill');
+}
+
+function repositionUsageHoverPopover(): void {
+  const anchor = document.getElementById('usageBtn');
+  const pop = document.getElementById('usageHoverPopover');
+  if (!anchor || !pop || pop.classList.contains('hidden')) return;
+  const aRect = anchor.getBoundingClientRect();
+  const pRect = pop.getBoundingClientRect();
+  const margin = 10;
+  const left = Math.min(window.innerWidth - pRect.width - margin, aRect.right + 10);
+  const top = Math.max(margin, Math.min(window.innerHeight - pRect.height - margin, aRect.bottom - pRect.height));
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+}
+
+function renderUsageHoverPopover(): void {
+  const pop = document.getElementById('usageHoverPopover');
+  if (!pop) return;
+  clearChildren(pop);
+
+  const usage = state.usage;
+  const connected = getConnectedUsageProviders();
+
+  if (!usage) {
+    const head = document.createElement('div');
+    head.className = 'usage-hover-head';
+    const title = document.createElement('span');
+    title.className = 'usage-hover-title';
+    title.textContent = '남은 사용량';
+    const badge = document.createElement('span');
+    badge.className = 'usage-hover-badge';
+    badge.textContent = state.usageLoading ? '확인 중' : '-';
+    head.append(title, badge);
+    pop.appendChild(head);
+    const note = document.createElement('div');
+    note.className = 'usage-hover-sub';
+    note.textContent = state.usageLoading ? '연동된 AI 사용량을 불러오는 중...' : '사용량 정보를 불러올 수 없습니다.';
+    pop.appendChild(note);
+  } else if (connected.length === 0) {
+    const head = document.createElement('div');
+    head.className = 'usage-hover-head';
+    const title = document.createElement('span');
+    title.className = 'usage-hover-title';
+    title.textContent = '남은 사용량';
+    head.appendChild(title);
+    pop.appendChild(head);
+    const note = document.createElement('div');
+    note.className = 'usage-hover-sub';
+    note.textContent = '연동된 AI 계정이 없습니다.';
+    pop.appendChild(note);
+  } else {
+    const provider = resolveActiveUsageProvider(connected)!;
+    if (connected.length > 1) {
+      pop.appendChild(buildUsageTabsBar(connected, provider.id, nextId => {
+        state.usageActiveTab = nextId;
+        renderUsageHoverPopover();
+        repositionUsageHoverPopover();
+      }));
+    }
+
+    const sec = document.createElement('div');
+    sec.className = 'usage-hover-provider';
+
+    const head = document.createElement('div');
+    head.className = 'usage-hover-head';
+    const title = document.createElement('span');
+    title.className = 'usage-hover-title';
+    title.textContent = provider.label;
+    const badge = document.createElement('span');
+    badge.className = 'usage-hover-badge';
+    badge.textContent = provider.planType ? provider.planType.toUpperCase() : '연동됨';
+    head.append(title, badge);
+    sec.appendChild(head);
+
+    const groups = provider.groups && provider.groups.length > 0
+      ? provider.groups
+      : (provider.primary || provider.secondary ? [{ name: '', primary: provider.primary, secondary: provider.secondary }] : []);
+
+    if (groups.length > 0) {
+      for (const group of groups) {
+        if (group.name) {
+          const gLbl = document.createElement('div');
+          gLbl.className = 'usage-hover-sub';
+          gLbl.style.fontWeight = '600';
+          gLbl.style.color = 'var(--text-secondary)';
+          gLbl.textContent = group.name;
+          sec.appendChild(gLbl);
+        }
+        const windows = [group.primary, group.secondary].filter((w): w is UsageWindowSnapshot => Boolean(w));
+        for (const win of windows) {
+          const rem = win.remainingPercent;
+          const sev = remainingSeverityClass(rem);
+          const row = document.createElement('div');
+          row.className = 'usage-hover-row';
+
+          const top = document.createElement('div');
+          top.className = 'usage-hover-row-top';
+          const lbl = document.createElement('span');
+          lbl.textContent = formatWindowShortLabel(win.windowDurationMins);
+          const pct = document.createElement('span');
+          pct.className = `mono-text ${sev}`.trim();
+          pct.textContent = `${rem}% 남음`;
+          top.append(lbl, pct);
+
+          const track = document.createElement('div');
+          track.className = 'usage-bar-track';
+          const fill = document.createElement('div');
+          fill.className = `usage-bar-fill ${sev}`.trim();
+          fill.style.width = `${rem}%`;
+          track.appendChild(fill);
+
+          if (win.resetsAt) {
+            const sub = document.createElement('div');
+            sub.className = 'usage-hover-sub';
+            sub.textContent = formatResetCountdown(win.resetsAt);
+            row.append(top, track, sub);
+          } else {
+            row.append(top, track);
+          }
+          sec.appendChild(row);
+        }
+      }
+    } else {
+      const tok = provider.sessionTokens ?? (provider.id === 'codex' || provider.id === 'agy' ? usage.sessionTokens[provider.id] : null);
+      const sub = document.createElement('div');
+      sub.className = 'usage-hover-sub';
+      sub.textContent = tok
+        ? `현재 세션 ${formatTokenCount(tok.totalTokens)} tok 사용`
+        : (provider.note ?? '연동됨 · 세션 토큰 대기 중');
+      sec.appendChild(sub);
+    }
+    pop.appendChild(sec);
+  }
+
+  const foot = document.createElement('div');
+  foot.className = 'usage-hover-foot';
+  const hint = document.createElement('span');
+  hint.textContent = '클릭하여 상세 보기';
+  const time = document.createElement('span');
+  time.textContent = usage?.fetchedAt ? shortTime(usage.fetchedAt) : '';
+  foot.append(hint, time);
+  pop.appendChild(foot);
+}
+
+function showUsageHoverPopover(): void {
+  if (state.usageHoverHideTimer !== null) {
+    window.clearTimeout(state.usageHoverHideTimer);
+    state.usageHoverHideTimer = null;
+  }
+  const modal = document.getElementById('usageModal');
+  if (modal && !modal.classList.contains('hidden')) return;
+  const anchor = document.getElementById('usageBtn');
+  const pop = document.getElementById('usageHoverPopover');
+  if (!anchor || !pop) return;
+  renderUsageHoverPopover();
+  pop.classList.remove('hidden');
+  repositionUsageHoverPopover();
+}
+
+function hideUsageHoverPopover(immediate = false): void {
+  if (state.usageHoverHideTimer !== null) {
+    window.clearTimeout(state.usageHoverHideTimer);
+    state.usageHoverHideTimer = null;
+  }
+  const doHide = () => {
+    document.getElementById('usageHoverPopover')?.classList.add('hidden');
+  };
+  if (immediate) {
+    doHide();
+    return;
+  }
+  state.usageHoverHideTimer = window.setTimeout(() => {
+    state.usageHoverHideTimer = null;
+    doHide();
+  }, 150);
+}
+
+function renderUsage(): void {
+  const connected = getConnectedUsageProviders();
+  const activeEngine = getOrchestratorEngine(state.activeDetail?.snapshot.codex);
+  const ringProvider = connected.find(p => p.id === activeEngine && (p.primary || p.secondary))
+    ?? connected.find(p => p.primary || p.secondary);
+  setUsageArcRemaining('usageArc5h', ringProvider?.primary ? ringProvider.primary.remainingPercent : null);
+  setUsageArcRemaining('usageArcWeek', ringProvider?.secondary ? ringProvider.secondary.remainingPercent : null);
+
+  const hoverPop = document.getElementById('usageHoverPopover');
+  if (hoverPop && !hoverPop.classList.contains('hidden')) {
+    renderUsageHoverPopover();
+  }
+  const modal = document.getElementById('usageModal');
+  if (modal && !modal.classList.contains('hidden')) {
+    renderUsageModal();
+  }
+}
+
+function renderUsageModal(): void {
+  const container = el<HTMLDivElement>('usageModalContent');
+  clearChildren(container);
+  const usage = state.usage;
+
+  if (!usage) {
+    const loading = document.createElement('div');
+    loading.className = 'muted-text';
+    loading.style.fontSize = '12.5px';
+    loading.textContent = state.usageLoading ? '실시간 사용량을 불러오는 중입니다...' : '사용량 정보를 불러올 수 없습니다.';
+    container.appendChild(loading);
+    return;
+  }
+
+  const connected = getConnectedUsageProviders();
+  if (connected.length === 0) {
+    const emptyCard = document.createElement('div');
+    emptyCard.className = 'settings-card';
+    const note = document.createElement('div');
+    note.className = 'settings-hint';
+    note.textContent = '연동된 AI 계정이 없습니다. 사용할 AI CLI에 로그인하면 실시간 사용량이 자동으로 표시됩니다.';
+    emptyCard.appendChild(note);
+    container.appendChild(emptyCard);
+    return;
+  }
+
+  const provider = resolveActiveUsageProvider(connected)!;
+  if (connected.length > 1) {
+    container.appendChild(buildUsageTabsBar(connected, provider.id, nextId => {
+      state.usageActiveTab = nextId;
+      renderUsageModal();
+    }));
+  }
+
+  {
+    const group = document.createElement('div');
+    group.className = 'settings-group';
+    const gTitle = document.createElement('div');
+    gTitle.className = 'settings-group-title';
+    gTitle.textContent = provider.label;
+    group.appendChild(gTitle);
+
+    const card = document.createElement('div');
+    card.className = 'settings-card';
+
+    const head = document.createElement('div');
+    head.className = 'settings-card-head';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'settings-card-name';
+    const dot = document.createElement('span');
+    dot.className = 'status-dot dot-ready';
+    const nameTxt = document.createElement('span');
+    nameTxt.textContent = provider.planType ? `${provider.label} (${provider.planType.toUpperCase()})` : provider.label;
+    titleWrap.append(dot, nameTxt);
+    const fetched = document.createElement('span');
+    fetched.className = 'muted-text';
+    fetched.style.fontSize = '11px';
+    fetched.textContent = `${shortTime(usage.fetchedAt)} 기준`;
+    head.append(titleWrap, fetched);
+    card.appendChild(head);
+
+    const groups = provider.groups && provider.groups.length > 0
+      ? provider.groups
+      : (provider.primary || provider.secondary ? [{ name: '', primary: provider.primary, secondary: provider.secondary }] : []);
+
+    for (const grp of groups) {
+      if (grp.name) {
+        const gSub = document.createElement('div');
+        gSub.className = 'settings-row-label';
+        gSub.style.fontWeight = '600';
+        gSub.style.marginTop = '2px';
+        gSub.textContent = grp.name;
+        card.appendChild(gSub);
+      }
+      const windows = [grp.primary, grp.secondary].filter((w): w is UsageWindowSnapshot => Boolean(w));
+      for (const win of windows) {
+        const rem = win.remainingPercent;
+        const sev = remainingSeverityClass(rem);
+        const block = document.createElement('div');
+        block.className = 'usage-meter-block';
+
+        const top = document.createElement('div');
+        top.className = 'usage-meter-top';
+        const lbl = document.createElement('span');
+        lbl.className = 'usage-meter-title';
+        lbl.textContent = formatWindowDuration(win.windowDurationMins);
+        const pct = document.createElement('span');
+        pct.className = `usage-meter-pct ${sev}`.trim();
+        pct.textContent = `${rem}% 남음`;
+        top.append(lbl, pct);
+
+        const track = document.createElement('div');
+        track.className = 'usage-bar-track is-lg';
+        const fill = document.createElement('div');
+        fill.className = `usage-bar-fill ${sev}`.trim();
+        fill.style.width = `${rem}%`;
+        track.appendChild(fill);
+
+        const sub = document.createElement('div');
+        sub.className = 'usage-meter-sub';
+        const resetTxt = document.createElement('span');
+        resetTxt.textContent = formatResetCountdown(win.resetsAt);
+        const usedTxt = document.createElement('span');
+        usedTxt.textContent = `${win.usedPercent}% 사용됨`;
+        sub.append(resetTxt, usedTxt);
+
+        block.append(top, track, sub);
+        card.appendChild(block);
+      }
+    }
+
+    if (provider.resetCreditsAvailable > 0 || provider.creditsUnlimited || (provider.creditsBalance && provider.creditsBalance !== '0')) {
+      const creditHint = document.createElement('div');
+      creditHint.className = 'settings-hint';
+      const notes: string[] = [];
+      if (provider.resetCreditsAvailable > 0) {
+        notes.push(`한도 초기화 크레딧 ${provider.resetCreditsAvailable}회 보유`);
+      }
+      if (provider.creditsUnlimited) {
+        notes.push('추가 크레딧 무제한');
+      } else if (provider.creditsBalance && provider.creditsBalance !== '0') {
+        notes.push(`추가 크레딧 잔액: ${provider.creditsBalance}`);
+      }
+      creditHint.textContent = notes.join(' · ');
+      card.appendChild(creditHint);
+    }
+
+    const tok = provider.sessionTokens ?? (provider.id === 'codex' || provider.id === 'agy' ? usage.sessionTokens[provider.id] : null);
+    if (tok) {
+      const grid = document.createElement('div');
+      grid.className = 'usage-token-grid';
+      const cells: Array<[string, string]> = [
+        ['세션 합계', formatTokenCount(tok.totalTokens)],
+        ['입력 토큰', `${formatTokenCount(tok.inputTokens)}${tok.cachedInputTokens > 0 ? ` (캐시 ${formatTokenCount(tok.cachedInputTokens)})` : ''}`],
+        ['출력 토큰', formatTokenCount(tok.outputTokens)],
+        ['추론 토큰', formatTokenCount(tok.reasoningTokens)],
+      ];
+      for (const [k, v] of cells) {
+        const cell = document.createElement('div');
+        cell.className = 'usage-token-cell';
+        const kEl = document.createElement('span');
+        kEl.className = 'usage-token-k';
+        kEl.textContent = k;
+        const vEl = document.createElement('span');
+        vEl.className = 'usage-token-v';
+        vEl.textContent = v;
+        cell.append(kEl, vEl);
+        grid.appendChild(cell);
+      }
+      card.appendChild(grid);
+
+      if (tok.contextWindow && tok.contextWindow > 0) {
+        const ctxRem = Math.max(0, Math.min(100, Math.round(((tok.contextWindow - tok.totalTokens) / tok.contextWindow) * 100)));
+        const sev = remainingSeverityClass(ctxRem);
+        const ctxBlock = document.createElement('div');
+        ctxBlock.className = 'usage-meter-block';
+        const ctxTop = document.createElement('div');
+        ctxTop.className = 'usage-meter-sub';
+        const ctxLbl = document.createElement('span');
+        ctxLbl.textContent = `컨텍스트 여유 (${formatTokenCount(Math.max(0, tok.contextWindow - tok.totalTokens))} / ${formatTokenCount(tok.contextWindow)})`;
+        const ctxVal = document.createElement('span');
+        ctxVal.className = `mono-text ${sev}`.trim();
+        ctxVal.textContent = `${ctxRem}% 남음`;
+        ctxTop.append(ctxLbl, ctxVal);
+        const track = document.createElement('div');
+        track.className = 'usage-bar-track';
+        const fill = document.createElement('div');
+        fill.className = `usage-bar-fill ${sev}`.trim();
+        fill.style.width = `${ctxRem}%`;
+        track.appendChild(fill);
+        ctxBlock.append(ctxTop, track);
+        card.appendChild(ctxBlock);
+      }
+    }
+
+    if (provider.note) {
+      const noteEl = document.createElement('div');
+      noteEl.className = 'settings-hint';
+      noteEl.textContent = provider.note;
+      card.appendChild(noteEl);
+    }
+
+    group.appendChild(card);
+    container.appendChild(group);
+  }
+}
+
+async function loadUsage(refresh = false): Promise<void> {
+  state.usageLoading = true;
+  renderUsage();
+  try {
+    const params = new URLSearchParams();
+    if (refresh) params.set('refresh', '1');
+    if (state.selectedProjectId) params.set('projectId', state.selectedProjectId);
+    const qs = params.toString();
+    state.usage = await api<UsageSnapshot>(`/api/usage${qs ? `?${qs}` : ''}`);
+  } catch {
+  } finally {
+    state.usageLoading = false;
+    renderUsage();
+  }
+}
+
+function scheduleUsageRefresh(): void {
+  if (state.usageRefreshTimer !== null) window.clearTimeout(state.usageRefreshTimer);
+  state.usageRefreshTimer = window.setTimeout(() => {
+    state.usageRefreshTimer = null;
+    if (!document.hidden) void loadUsage(true);
+  }, 1500);
+}
+
 async function loadDiagnostics(refresh = false): Promise<void> {
   try {
     state.diagnostics = await api<CliDiagnostics>(`/api/diagnostics${refresh ? '?refresh=1' : ''}`);
     renderDiagnostics();
+    if (!el<HTMLElement>('settingsModal').classList.contains('hidden')) {
+      renderSettingsModal();
+    }
   } catch {}
+}
+
+function isOrchestratorBusy(detail: NonNullable<typeof state.activeDetail>): boolean {
+  const status = detail.snapshot.codex.status;
+  if (status === 'running' || status === 'starting') return true;
+  if (status === 'stopped') return false;
+  return detail.requests.some(r => r.mode !== 'direct_worker' && ACTIVE_REQUEST_STATUSES.has(r.status));
+}
+
+function isWorkerBusy(_detail: NonNullable<typeof state.activeDetail>, worker: WorkerRecord): boolean {
+  return worker.status === 'working' || worker.status === 'starting';
+}
+
+async function handleSwitchOrchestratorEngine(nextEngine: AiEngine): Promise<void> {
+  const detail = state.activeDetail;
+  if (!detail || state.settingsSwitching) return;
+  const projectId = detail.snapshot.project.projectId;
+  if (getOrchestratorEngine(detail.snapshot.codex) === nextEngine) return;
+  const errBox = el<HTMLDivElement>('settingsError');
+  errBox.classList.add('hidden');
+  state.settingsSwitching = true;
+  renderSettingsModal();
+  try {
+    const res = await api<{ codex: CodexRecord }>(`/api/projects/${encodeURIComponent(projectId)}/codex/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify({ aiEngine: nextEngine }),
+    });
+    applyEventDelta(projectId, { codex: res.codex });
+    showNotice(`오케스트레이터 AI를 ${engineLabel(nextEngine)}(으)로 변경했습니다.`);
+    window.setTimeout(() => showNotice(null), 1800);
+  } catch (error) {
+    errBox.textContent = error instanceof Error ? error.message : String(error);
+    errBox.classList.remove('hidden');
+  } finally {
+    state.settingsSwitching = false;
+    renderSettingsModal();
+  }
+}
+
+async function handleSwitchWorkerEngine(workerId: string, nextEngine: AiEngine): Promise<void> {
+  const detail = state.activeDetail;
+  if (!detail || state.settingsSwitching) return;
+  const projectId = detail.snapshot.project.projectId;
+  const worker = detail.snapshot.workers.find(w => w.workerId === workerId);
+  if (!worker || getWorkerEngine(worker) === nextEngine) return;
+  const errBox = el<HTMLDivElement>('settingsError');
+  errBox.classList.add('hidden');
+  state.settingsSwitching = true;
+  renderSettingsModal();
+  try {
+    showNotice(`워커(${worker.name}) AI를 ${engineLabel(nextEngine)}(으)로 변경하는 중입니다...`);
+    const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify({ aiEngine: nextEngine, applyNow: true }),
+    });
+    applyEventDelta(projectId, { worker: res.worker });
+    showNotice(`워커(${worker.name}) AI가 ${engineLabel(nextEngine)}(으)로 변경되었습니다.`);
+    window.setTimeout(() => showNotice(null), 1800);
+  } catch (error) {
+    showNotice(null);
+    errBox.textContent = error instanceof Error ? error.message : String(error);
+    errBox.classList.remove('hidden');
+  } finally {
+    state.settingsSwitching = false;
+    renderSettingsModal();
+  }
+}
+
+function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
+  // 1. 화면 테마 (라이트 / 시스템 / 다크)
+  const themeGroup = document.createElement('div');
+  themeGroup.className = 'settings-group';
+  const themeTitle = document.createElement('div');
+  themeTitle.className = 'settings-group-title';
+  themeTitle.textContent = '화면 테마';
+  themeGroup.appendChild(themeTitle);
+
+  const themeCard = document.createElement('div');
+  themeCard.className = 'settings-card';
+  const themeRow = document.createElement('div');
+  themeRow.className = 'settings-row';
+  const themeLbl = document.createElement('span');
+  themeLbl.className = 'settings-row-label';
+  themeLbl.textContent = '테마 모드';
+  const themeSeg = document.createElement('div');
+  themeSeg.className = 'engine-segmented';
+  for (const [mode, label] of [['light', '라이트'], ['system', '시스템'], ['dark', '다크']] as const) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `engine-seg-btn${state.themeMode === mode ? ' is-active' : ''}`;
+    btn.textContent = label;
+    btn.addEventListener('click', () => {
+      applyThemeMode(mode);
+      renderSettingsModal();
+    });
+    themeSeg.appendChild(btn);
+  }
+  themeRow.append(themeLbl, themeSeg);
+  themeCard.appendChild(themeRow);
+  themeGroup.appendChild(themeCard);
+
+  // 2. CLI 환경 진단
+  const cliGroup = document.createElement('div');
+  cliGroup.className = 'settings-group';
+  const cliTitleRow = document.createElement('div');
+  cliTitleRow.className = 'settings-card-head';
+  const cliTitle = document.createElement('div');
+  cliTitle.className = 'settings-group-title';
+  cliTitle.textContent = '로컬 CLI 연결 상태';
+  const recheckBtn = document.createElement('button');
+  recheckBtn.type = 'button';
+  recheckBtn.className = 'btn btn-outline btn-xs';
+  recheckBtn.textContent = '다시 확인';
+  recheckBtn.addEventListener('click', () => { void loadDiagnostics(true); });
+  cliTitleRow.append(cliTitle, recheckBtn);
+  cliGroup.appendChild(cliTitleRow);
+
+  const cliCard = document.createElement('div');
+  cliCard.className = 'settings-card';
+  const diag = state.diagnostics;
+  if (!diag) {
+    const loading = document.createElement('div');
+    loading.className = 'settings-hint';
+    loading.textContent = 'CLI 연결 상태를 확인하는 중입니다...';
+    cliCard.appendChild(loading);
+  } else {
+    for (const [label, check] of [['Codex CLI', diag.codex], ['hcom CLI', diag.hcom], ['Antigravity (agy)', diag.agy]] as const) {
+      const row = document.createElement('div');
+      row.className = 'settings-row';
+      const left = document.createElement('div');
+      left.className = 'settings-card-name';
+      const dot = document.createElement('span');
+      dot.className = `status-dot ${check.ok && check.authenticated !== false ? 'dot-ready' : 'dot-error'}`;
+      const name = document.createElement('span');
+      name.className = 'settings-row-label';
+      name.textContent = label;
+      left.append(dot, name);
+
+      const right = document.createElement('span');
+      right.className = 'mono-text truncate';
+      right.style.fontSize = '11.5px';
+      right.style.maxWidth = '280px';
+      right.title = check.path || check.error || check.authReason || '';
+      right.textContent = !check.ok
+        ? (check.error || '미설치')
+        : (check.authenticated === false
+          ? (check.authReason || '로그인 필요')
+          : (check.version || '연결됨'));
+      row.append(left, right);
+      cliCard.appendChild(row);
+    }
+  }
+  cliGroup.appendChild(cliCard);
+
+  return [themeGroup, cliGroup];
+}
+
+function buildAppUpdateSettingsGroup(): HTMLElement {
+  const group = document.createElement('div');
+  group.className = 'settings-group';
+  const title = document.createElement('div');
+  title.className = 'settings-group-title';
+  title.textContent = '앱 정보 및 업데이트';
+  group.appendChild(title);
+
+  const card = document.createElement('div');
+  card.className = 'settings-card';
+
+  const verRow = document.createElement('div');
+  verRow.className = 'settings-row';
+  const verLbl = document.createElement('span');
+  verLbl.className = 'settings-row-label';
+  verLbl.textContent = '현재 버전';
+  const verVal = document.createElement('span');
+  verVal.className = 'mono-text';
+  verVal.style.fontSize = '12px';
+  verVal.textContent = `v${state.config.version}`;
+  verRow.append(verLbl, verVal);
+  card.appendChild(verRow);
+
+  const dirRow = document.createElement('div');
+  dirRow.className = 'settings-row';
+  const dirLbl = document.createElement('span');
+  dirLbl.className = 'settings-row-label';
+  dirLbl.textContent = '사용자 데이터 경로';
+  const dirVal = document.createElement('span');
+  dirVal.className = 'mono-text truncate';
+  dirVal.style.fontSize = '11.5px';
+  dirVal.style.maxWidth = '320px';
+  dirVal.title = state.config.dataDir || '-';
+  dirVal.textContent = state.config.dataDir || '-';
+  dirRow.append(dirLbl, dirVal);
+  card.appendChild(dirRow);
+
+  const errBox = document.createElement('div');
+  errBox.className = 'error-text hidden';
+  card.appendChild(errBox);
+
+  const actionRow = document.createElement('div');
+  actionRow.className = 'settings-row';
+  const actLbl = document.createElement('span');
+  actLbl.className = 'settings-row-label';
+  actLbl.textContent = '설치 파일 업데이트';
+  const updateBtn = document.createElement('button');
+  updateBtn.type = 'button';
+  updateBtn.className = 'btn btn-outline btn-xs';
+  updateBtn.textContent = '최신 설치 파일(.exe) 실행';
+  updateBtn.addEventListener('click', async () => {
+    errBox.classList.add('hidden');
+    if (!window.hcomGui) {
+      errBox.textContent = '설치형 데스크톱 앱에서만 설치 파일 실행 업데이트를 지원합니다.';
+      errBox.classList.remove('hidden');
+      return;
+    }
+    const result = await window.hcomGui.pickInstallerAndUpdate();
+    if (result.error) {
+      errBox.textContent = result.error;
+      errBox.classList.remove('hidden');
+    }
+  });
+  actionRow.append(actLbl, updateBtn);
+  card.appendChild(actionRow);
+
+  group.appendChild(card);
+  return group;
+}
+
+function renderSettingsModal(): void {
+  const detail = state.activeDetail;
+  const projLabel = el<HTMLElement>('settingsProjectLabel');
+  const content = el<HTMLDivElement>('settingsContent');
+  clearChildren(content);
+
+  if (!detail) {
+    projLabel.textContent = '선택된 프로젝트 없음';
+    const empty = document.createElement('div');
+    empty.className = 'muted-text';
+    empty.style.fontSize = '12.5px';
+    empty.textContent = '왼쪽 목록에서 프로젝트를 선택하면 오케스트레이터와 워커의 AI를 설정할 수 있습니다.';
+    content.appendChild(empty);
+    for (const g of buildAppearanceAndCliSettingsGroups()) content.appendChild(g);
+    content.appendChild(buildAppUpdateSettingsGroup());
+    return;
+  }
+
+  const { project, codex, workers } = detail.snapshot;
+  projLabel.textContent = project.name;
+  const projectId = project.projectId;
+
+  // 1. 오케스트레이터 AI 설정
+  const orchGroup = document.createElement('div');
+  orchGroup.className = 'settings-group';
+  const orchTitle = document.createElement('div');
+  orchTitle.className = 'settings-group-title';
+  orchTitle.textContent = '오케스트레이터';
+  orchGroup.appendChild(orchTitle);
+
+  const orchCard = document.createElement('div');
+  orchCard.className = 'settings-card';
+  const orchEngine = getOrchestratorEngine(codex);
+  const orchBusy = isOrchestratorBusy(detail);
+  const orchCatalog = catalogForEngine(orchEngine);
+
+  const orchHead = document.createElement('div');
+  orchHead.className = 'settings-card-head';
+  const orchNameWrap = document.createElement('div');
+  orchNameWrap.className = 'settings-card-name';
+  const orchDot = document.createElement('span');
+  orchDot.className = `status-dot ${statusDotClass(codex.status)}`;
+  const orchNameTxt = document.createElement('span');
+  orchNameTxt.textContent = '메인 오케스트레이터';
+  orchNameWrap.append(orchDot, orchNameTxt);
+  const orchStatus = document.createElement('span');
+  orchStatus.className = 'muted-text';
+  orchStatus.style.fontSize = '11px';
+  orchStatus.textContent = statusLabel(codex.status);
+  orchHead.append(orchNameWrap, orchStatus);
+  orchCard.appendChild(orchHead);
+
+  const orchAiRow = document.createElement('div');
+  orchAiRow.className = 'settings-row';
+  const orchAiLbl = document.createElement('span');
+  orchAiLbl.className = 'settings-row-label';
+  orchAiLbl.textContent = 'AI 종류';
+  const orchSeg = document.createElement('div');
+  orchSeg.className = 'engine-segmented';
+  const orchReasons: string[] = [];
+  for (const engine of ['codex', 'agy'] as const) {
+    const cap = getRoleCapability('orchestrator', engine);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `engine-seg-btn${orchEngine === engine ? ' is-active' : ''}`;
+    btn.textContent = engineLabel(engine);
+    btn.disabled = state.settingsSwitching || (orchEngine !== engine && (orchBusy || !cap.available));
+    if (!cap.available && cap.reason) {
+      btn.title = cap.reason;
+      orchReasons.push(`${engineLabel(engine)}: ${cap.reason}`);
+    }
+    btn.addEventListener('click', () => { void handleSwitchOrchestratorEngine(engine); });
+    orchSeg.appendChild(btn);
+  }
+  orchAiRow.append(orchAiLbl, orchSeg);
+  orchCard.appendChild(orchAiRow);
+
+  const orchModelRow = document.createElement('div');
+  orchModelRow.className = 'settings-row';
+  const orchModelLbl = document.createElement('span');
+  orchModelLbl.className = 'settings-row-label';
+  orchModelLbl.textContent = '모델 · 추론';
+  const orchModelBtn = document.createElement('button');
+  orchModelBtn.type = 'button';
+  orchModelBtn.className = 'worker-pill-btn';
+  orchModelBtn.textContent = `${shortModelLabel(codex.model, orchCatalog)} · ${effortDisplay(codex.reasoningEffort, orchCatalog, codex.model)} ▾`;
+  orchModelBtn.addEventListener('click', event => {
+    event.stopPropagation();
+    openModelEffortPopover({
+      anchor: orchModelBtn,
+      source: orchEngine,
+      currentModel: codex.model,
+      currentEffort: codex.reasoningEffort,
+      currentFast: orchEngine === 'codex' && (codex.serviceTier === 'priority' || codex.serviceTier === 'fast'),
+      preferAbove: false,
+      onChange: next => {
+        void handleUpdateCodexSettings({ model: next.model, reasoningEffort: next.effort }).then(() => renderSettingsModal());
+      },
+      ...(orchEngine === 'codex' ? {
+        onToggleFast: (fast: boolean) => {
+          void handleUpdateCodexSettings({ serviceTier: fast ? 'priority' : null }).then(() => renderSettingsModal());
+        },
+      } : {}),
+    });
+  });
+  orchModelRow.append(orchModelLbl, orchModelBtn);
+  orchCard.appendChild(orchModelRow);
+
+  if (orchBusy) {
+    const busyHint = document.createElement('div');
+    busyHint.className = 'settings-hint is-warn';
+    busyHint.textContent = '작업 진행 중에는 오케스트레이터 AI를 변경할 수 없습니다. 작업 완료 후 변경해 주세요.';
+    orchCard.appendChild(busyHint);
+  } else {
+    const otherEngine: AiEngine = orchEngine === 'codex' ? 'agy' : 'codex';
+    const hasSavedOther = Boolean(codex.engineSessions?.[otherEngine]?.sessionId);
+    const hint = document.createElement('div');
+    hint.className = 'settings-hint';
+    hint.textContent = hasSavedOther
+      ? `${engineLabel(otherEngine)}로 전환하면 저장된 세션을 이어서 사용하며, 그동안 다른 AI와 나눈 대화 맥락도 첫 메시지에 자동 인계됩니다.`
+      : 'AI를 전환하면 첫 메시지 전송 시 직전 AI와의 대화 맥락이 자동 인계되며, 원래 AI로 돌아오면 기존 세션을 이어서 사용합니다.';
+    orchCard.appendChild(hint);
+  }
+  for (const reason of orchReasons) {
+    const rEl = document.createElement('div');
+    rEl.className = 'settings-hint is-warn';
+    rEl.textContent = reason;
+    orchCard.appendChild(rEl);
+  }
+  orchGroup.appendChild(orchCard);
+  content.appendChild(orchGroup);
+
+  // 2. 워커별 AI 설정
+  const workersGroup = document.createElement('div');
+  workersGroup.className = 'settings-group';
+  const workersTitle = document.createElement('div');
+  workersTitle.className = 'settings-group-title';
+  workersTitle.textContent = `워커 (${workers.length})`;
+  workersGroup.appendChild(workersTitle);
+
+  for (const worker of workers) {
+    const card = document.createElement('div');
+    card.className = 'settings-card';
+    const wEngine = getWorkerEngine(worker);
+    const wBusy = isWorkerBusy(detail, worker);
+    const wCatalog = catalogForEngine(wEngine);
+
+    const head = document.createElement('div');
+    head.className = 'settings-card-head';
+    const nameWrap = document.createElement('div');
+    nameWrap.className = 'settings-card-name';
+    const dot = document.createElement('span');
+    dot.className = `status-dot ${statusDotClass(worker.status)}`;
+    const nameTxt = document.createElement('span');
+    nameTxt.className = 'truncate';
+    nameTxt.textContent = worker.name;
+    nameWrap.append(dot, nameTxt);
+    if (worker.isDefault) {
+      const def = document.createElement('span');
+      def.className = 'chip';
+      def.textContent = '기본';
+      nameWrap.appendChild(def);
+    }
+    const st = document.createElement('span');
+    st.className = 'muted-text';
+    st.style.fontSize = '11px';
+    st.textContent = workerStatusLabel(worker.status);
+    head.append(nameWrap, st);
+    card.appendChild(head);
+
+    const aiRow = document.createElement('div');
+    aiRow.className = 'settings-row';
+    const aiLbl = document.createElement('span');
+    aiLbl.className = 'settings-row-label';
+    aiLbl.textContent = 'AI 종류';
+    const seg = document.createElement('div');
+    seg.className = 'engine-segmented';
+    const wReasons: string[] = [];
+    for (const engine of ['agy', 'codex'] as const) {
+      const cap = getRoleCapability('worker', engine);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `engine-seg-btn${wEngine === engine ? ' is-active' : ''}`;
+      btn.textContent = engineLabel(engine);
+      btn.disabled = state.settingsSwitching || (wEngine !== engine && (wBusy || !cap.available));
+      if (!cap.available && cap.reason) {
+        btn.title = cap.reason;
+        wReasons.push(`${engineLabel(engine)}: ${cap.reason}`);
+      }
+      btn.addEventListener('click', () => { void handleSwitchWorkerEngine(worker.workerId, engine); });
+      seg.appendChild(btn);
+    }
+    aiRow.append(aiLbl, seg);
+    card.appendChild(aiRow);
+
+    const modelRow = document.createElement('div');
+    modelRow.className = 'settings-row';
+    const modelLbl = document.createElement('span');
+    modelLbl.className = 'settings-row-label';
+    modelLbl.textContent = '모델 · 추론';
+    const modelBtn = document.createElement('button');
+    modelBtn.type = 'button';
+    modelBtn.className = 'worker-pill-btn';
+    modelBtn.textContent = `${shortModelLabel(worker.model, wCatalog)} · ${effortDisplay(worker.reasoningEffort, wCatalog, worker.model)} ▾`;
+    modelBtn.addEventListener('click', event => {
+      event.stopPropagation();
+      openModelEffortPopover({
+        anchor: modelBtn,
+        source: wEngine,
+        currentModel: worker.model,
+        currentEffort: worker.reasoningEffort,
+        preferAbove: false,
+        onChange: next => {
+          void handleUpdateWorkerSettings(projectId, worker.workerId, {
+            model: next.model,
+            reasoningEffort: next.effort,
+            permissionMode: worker.permissionMode,
+            autoApply: true,
+          }).then(() => renderSettingsModal());
+        },
+      });
+    });
+    modelRow.append(modelLbl, modelBtn);
+    card.appendChild(modelRow);
+
+    if (wBusy) {
+      const busyHint = document.createElement('div');
+      busyHint.className = 'settings-hint is-warn';
+      busyHint.textContent = '작업 진행 중에는 워커 AI를 변경할 수 없습니다. 작업 완료 후 변경해 주세요.';
+      card.appendChild(busyHint);
+    }
+    for (const reason of wReasons) {
+      const rEl = document.createElement('div');
+      rEl.className = 'settings-hint is-warn';
+      rEl.textContent = reason;
+      card.appendChild(rEl);
+    }
+    workersGroup.appendChild(card);
+  }
+  content.appendChild(workersGroup);
+
+  // 3. 프로젝트 지침 (Custom Instructions)
+  const instGroup = document.createElement('div');
+  instGroup.className = 'settings-group';
+  const instTitle = document.createElement('div');
+  instTitle.className = 'settings-group-title';
+  instTitle.textContent = '프로젝트 지침 (Custom Instructions)';
+  instGroup.appendChild(instTitle);
+
+  const instCard = document.createElement('div');
+  instCard.className = 'settings-card';
+  const instInput = document.createElement('textarea');
+  instInput.id = 'settingsInstructionsInput';
+  instInput.className = 'input settings-textarea';
+  instInput.placeholder = '예: 항상 TypeScript로 작성하고 작업 후 테스트를 실행하세요. (비워두면 추가 토큰 소모 없음)';
+  instInput.value = codex.customInstructions ?? '';
+
+  const instFoot = document.createElement('div');
+  instFoot.className = 'settings-card-actions';
+  const instSaveBtn = document.createElement('button');
+  instSaveBtn.type = 'button';
+  instSaveBtn.className = 'btn btn-primary btn-xs';
+  instSaveBtn.textContent = '지침 저장';
+  instSaveBtn.addEventListener('click', () => {
+    void handleUpdateCodexSettings({ customInstructions: instInput.value });
+  });
+  instFoot.appendChild(instSaveBtn);
+  instCard.append(instInput, instFoot);
+  instGroup.appendChild(instCard);
+  content.appendChild(instGroup);
+
+  // 4. 화면 테마 · CLI 환경 · 앱 정보 및 업데이트
+  for (const g of buildAppearanceAndCliSettingsGroups()) content.appendChild(g);
+  content.appendChild(buildAppUpdateSettingsGroup());
 }
 
 async function handleUpdateCodexSettings(patch: {
@@ -3155,10 +5065,11 @@ function closeModal(id: string): void {
 }
 
 function syncAddWorkerModalLabels(): void {
-  const { model, effort, permissionMode } = state.addWorkerDraft;
-  const agyCatalog = getAgyCatalog();
+  const { aiEngine, model, effort, permissionMode } = state.addWorkerDraft;
+  const catalog = catalogForEngine(aiEngine);
+  el<HTMLButtonElement>('addWorkerEngineBtn').textContent = `${engineLabel(aiEngine)} ▾`;
   el<HTMLButtonElement>('addWorkerModelEffortBtn').textContent =
-    `${shortModelLabel(model, agyCatalog)} · ${effortDisplay(effort, agyCatalog, model)}`;
+    `${shortModelLabel(model, catalog)} · ${effortDisplay(effort, catalog, model)}`;
   el<HTMLButtonElement>('addWorkerPermBtn').textContent =
     `${PERMISSION_SHORT_LABELS[permissionMode] ?? permissionMode} ▾`;
 }
@@ -3187,6 +5098,8 @@ async function handleSendPrompt(): Promise<void> {
   const target = state.composerTarget || 'codex';
   const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   input.value = '';
+  autoResizePromptInput();
+  syncComposerSendButton();
   try {
     showNotice(null);
     if (target.startsWith('worker:')) {
@@ -3391,14 +5304,32 @@ function bindEvents(): void {
     renderProjectList();
   });
 
-  el<HTMLButtonElement>('toggleHcomLogBtn').addEventListener('click', () => {
-    const hidden = el<HTMLDivElement>('hcomLogList').classList.toggle('hidden');
-    el<HTMLSpanElement>('hcomChevron').textContent = hidden ? '▾' : '▴';
-  });
-
   el<HTMLButtonElement>('loadOlderBtn').addEventListener('click', () => {
     void handleLoadOlderRequests();
   });
+
+  const conversationScroll = el<HTMLElement>('conversationScroll');
+  conversationScroll.addEventListener('scroll', () => {
+    updateScrollBottomBtn();
+  }, { passive: true });
+  el<HTMLButtonElement>('scrollToBottomBtn').addEventListener('click', () => {
+    scrollConversationToBottom(true);
+  });
+
+  const openExternal = async (target: 'folder' | 'vscode') => {
+    const projectId = state.selectedProjectId;
+    if (!projectId) return;
+    try {
+      await api(`/api/projects/${encodeURIComponent(projectId)}/open`, {
+        method: 'POST',
+        body: JSON.stringify({ target }),
+      });
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : String(error), true);
+    }
+  };
+  el<HTMLButtonElement>('openFolderBtn').addEventListener('click', () => { void openExternal('folder'); });
+  el<HTMLButtonElement>('openVscodeBtn').addEventListener('click', () => { void openExternal('vscode'); });
 
   for (const btn of document.querySelectorAll<HTMLElement>('.modal-close')) {
     btn.addEventListener('click', () => {
@@ -3412,12 +5343,13 @@ function bindEvents(): void {
     event.stopPropagation();
     const detail = state.activeDetail;
     if (!detail) return;
+    const orchEngine = getOrchestratorEngine(detail.snapshot.codex);
     const options: OptionChoice[] = [
-      { value: 'codex', title: 'Codex', subtitle: '오케스트레이터 (위임·검수·직접 답변)' },
+      { value: 'codex', title: `오케스트레이터 (${engineLabel(orchEngine)})`, subtitle: '위임·검수·직접 답변' },
       ...detail.snapshot.workers.map(w => ({
         value: `worker:${w.workerId}`,
         title: `직접 · ${w.name}`,
-        subtitle: `Antigravity 워커 (${statusLabel(w.status)})`,
+        subtitle: `${engineLabel(getWorkerEngine(w))} 워커 (${statusLabel(w.status)})`,
       })),
     ];
     openOptionPopover({
@@ -3433,13 +5365,46 @@ function bindEvents(): void {
     });
   });
 
+  el<HTMLButtonElement>('orchEnginePickerBtn').addEventListener('click', event => {
+    event.stopPropagation();
+    const detail = state.activeDetail;
+    if (!detail) return;
+    const currentEngine = getOrchestratorEngine(detail.snapshot.codex);
+    const busy = isOrchestratorBusy(detail);
+    const options: OptionChoice[] = (['codex', 'agy'] as const).map(engine => {
+      const cap = getRoleCapability('orchestrator', engine);
+      const saved = Boolean(detail.snapshot.codex.engineSessions?.[engine]?.sessionId);
+      const subtitle = busy && engine !== currentEngine
+        ? '작업 완료 후 전환 가능'
+        : !cap.available
+          ? (cap.reason ?? '사용 불가')
+          : saved
+            ? '저장된 세션 재개 + 맥락 자동 인계'
+            : '새 세션 시작 + 직전 맥락 자동 인계';
+      return { value: engine, title: engineLabel(engine), subtitle };
+    });
+    openOptionPopover({
+      anchor: el<HTMLButtonElement>('orchEnginePickerBtn'),
+      title: '오케스트레이터 AI',
+      options,
+      currentValue: currentEngine,
+      preferAbove: true,
+      onSelect: val => {
+        const nextEngine: AiEngine = val === 'agy' ? 'agy' : 'codex';
+        if (nextEngine !== currentEngine) {
+          void handleSwitchOrchestratorEngine(nextEngine);
+        }
+      },
+    });
+  });
+
   el<HTMLButtonElement>('codexPermPickerBtn').addEventListener('click', event => {
     event.stopPropagation();
     const codex = state.activeDetail?.snapshot.codex;
     if (!codex) return;
     openOptionPopover({
       anchor: el<HTMLButtonElement>('codexPermPickerBtn'),
-      title: 'Codex 권한 범위',
+      title: `${engineLabel(getOrchestratorEngine(codex))} 권한 범위`,
       options: CODEX_PERMISSION_OPTIONS,
       currentValue: codex.sandboxMode,
       preferAbove: true,
@@ -3453,33 +5418,23 @@ function bindEvents(): void {
     event.stopPropagation();
     const codex = state.activeDetail?.snapshot.codex;
     if (!codex) return;
+    const orchEngine = getOrchestratorEngine(codex);
     openModelEffortPopover({
       anchor: el<HTMLButtonElement>('codexModelEffortBtn'),
-      source: 'codex',
+      source: orchEngine,
       currentModel: codex.model,
       currentEffort: codex.reasoningEffort,
-      currentFast: codex.serviceTier === 'priority' || codex.serviceTier === 'fast',
+      currentFast: orchEngine === 'codex' && (codex.serviceTier === 'priority' || codex.serviceTier === 'fast'),
       preferAbove: true,
       onChange: next => {
         void handleUpdateCodexSettings({ model: next.model, reasoningEffort: next.effort });
       },
-      onToggleFast: fast => {
-        void handleUpdateCodexSettings({ serviceTier: fast ? 'priority' : null });
-      },
+      ...(orchEngine === 'codex' ? {
+        onToggleFast: (fast: boolean) => {
+          void handleUpdateCodexSettings({ serviceTier: fast ? 'priority' : null });
+        },
+      } : {}),
     });
-  });
-
-  // Optional custom instructions modal (from far-left rail)
-  el<HTMLButtonElement>('instructionsModalBtn').addEventListener('click', () => {
-    const codex = state.activeDetail?.snapshot.codex;
-    if (!codex) return;
-    el<HTMLTextAreaElement>('customInstructionsInput').value = codex.customInstructions ?? '';
-    openModal('instructionsModal');
-  });
-
-  el<HTMLButtonElement>('saveInstructionsBtn').addEventListener('click', async () => {
-    await handleUpdateCodexSettings({ customInstructions: el<HTMLTextAreaElement>('customInstructionsInput').value });
-    closeModal('instructionsModal');
   });
 
   const openRegister = () => {
@@ -3489,7 +5444,6 @@ function bindEvents(): void {
     openModal('registerModal');
     el<HTMLInputElement>('registerPathInput').focus();
   };
-  el<HTMLButtonElement>('openRegisterBtn').addEventListener('click', openRegister);
   el<HTMLButtonElement>('quickRegisterRowBtn').addEventListener('click', openRegister);
   el<HTMLButtonElement>('railRegisterBtn').addEventListener('click', openRegister);
   el<HTMLButtonElement>('emptyRegisterBtn').addEventListener('click', openRegister);
@@ -3528,6 +5482,7 @@ function bindEvents(): void {
     if (!state.activeDetail) return;
     state.addWorkerDraft = {
       projectId: state.activeDetail.snapshot.project.projectId,
+      aiEngine: 'agy',
       model: null,
       effort: null,
       permissionMode: 'always-proceed',
@@ -3540,11 +5495,47 @@ function bindEvents(): void {
     openModal('addWorkerModal');
   });
 
+  el<HTMLButtonElement>('addWorkerEngineBtn').addEventListener('click', event => {
+    event.stopPropagation();
+    const options: OptionChoice[] = (['agy', 'codex'] as const).map(engine => {
+      const cap = getRoleCapability('worker', engine);
+      return {
+        value: engine,
+        title: engineLabel(engine),
+        subtitle: cap.available ? 'hcom 워커 실행 가능' : (cap.reason ?? '사용 불가'),
+      };
+    });
+    openOptionPopover({
+      anchor: el<HTMLButtonElement>('addWorkerEngineBtn'),
+      title: '워커 AI 종류',
+      options,
+      currentValue: state.addWorkerDraft.aiEngine,
+      preferAbove: false,
+      onSelect: val => {
+        const nextEngine: AiEngine = val === 'codex' ? 'codex' : 'agy';
+        const cap = getRoleCapability('worker', nextEngine);
+        if (!cap.available) {
+          const errBox = el<HTMLDivElement>('addWorkerError');
+          errBox.textContent = cap.reason ?? `${engineLabel(nextEngine)} 워커를 사용할 수 없습니다.`;
+          errBox.classList.remove('hidden');
+          return;
+        }
+        el<HTMLDivElement>('addWorkerError').classList.add('hidden');
+        if (state.addWorkerDraft.aiEngine !== nextEngine) {
+          state.addWorkerDraft.aiEngine = nextEngine;
+          state.addWorkerDraft.model = null;
+          state.addWorkerDraft.effort = null;
+        }
+        syncAddWorkerModalLabels();
+      },
+    });
+  });
+
   el<HTMLButtonElement>('addWorkerModelEffortBtn').addEventListener('click', event => {
     event.stopPropagation();
     openModelEffortPopover({
       anchor: el<HTMLButtonElement>('addWorkerModelEffortBtn'),
-      source: 'agy',
+      source: state.addWorkerDraft.aiEngine,
       currentModel: state.addWorkerDraft.model,
       currentEffort: state.addWorkerDraft.effort,
       preferAbove: false,
@@ -3593,6 +5584,7 @@ function bindEvents(): void {
           name,
           requestKey,
           ...(cwd ? { cwd } : {}),
+          aiEngine: state.addWorkerDraft.aiEngine,
           model: state.addWorkerDraft.model,
           reasoningEffort: state.addWorkerDraft.effort,
           permissionMode: state.addWorkerDraft.permissionMode,
@@ -3614,43 +5606,132 @@ function bindEvents(): void {
   });
 
   const promptInput = el<HTMLTextAreaElement>('promptInput');
+  promptInput.addEventListener('input', () => {
+    autoResizePromptInput();
+    syncComposerSendButton();
+  });
   promptInput.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       void handleSendPrompt();
     }
   });
-  el<HTMLButtonElement>('sendBtn').addEventListener('click', () => { void handleSendPrompt(); });
-
-  el<HTMLButtonElement>('diagnosticsBtn').addEventListener('click', () => {
-    openModal('diagnosticsModal');
-    void loadDiagnostics(false);
-  });
-  el<HTMLButtonElement>('refreshDiagBtn').addEventListener('click', () => { void loadDiagnostics(true); });
-
-  el<HTMLButtonElement>('updateBtn').addEventListener('click', () => {
-    el<HTMLSpanElement>('updateCurrentVersion').textContent = `v${state.config.version}`;
-    el<HTMLSpanElement>('updateDataDir').textContent = state.config.dataDir || '-';
-    el<HTMLDivElement>('updateError').classList.add('hidden');
-    openModal('updateModal');
-  });
-
-  el<HTMLButtonElement>('runInstallerUpdateBtn').addEventListener('click', async () => {
-    const errBox = el<HTMLDivElement>('updateError');
-    if (!window.hcomGui) {
-      errBox.textContent = '설치형 데스크톱 앱에서만 설치 파일 실행 업데이트를 지원합니다.';
-      errBox.classList.remove('hidden');
+  el<HTMLButtonElement>('sendBtn').addEventListener('click', () => {
+    if (promptInput.value.trim().length > 0) {
+      void handleSendPrompt();
       return;
     }
-    const result = await window.hcomGui.pickInstallerAndUpdate();
-    if (result.error) {
-      errBox.textContent = result.error;
-      errBox.classList.remove('hidden');
+    const projectId = state.selectedProjectId;
+    const activeReq = getActiveCancellableRequest();
+    if (projectId && activeReq) {
+      void handleCancelRequest(projectId, activeReq.requestId);
     }
   });
+
+  // Real-time Usage Ring Icon (Hover Mini Popup + Click Detail Modal)
+  const usageBtn = el<HTMLButtonElement>('usageBtn');
+  const usageHoverPop = el<HTMLDivElement>('usageHoverPopover');
+  usageBtn.addEventListener('mouseenter', () => { showUsageHoverPopover(); });
+  usageBtn.addEventListener('focus', () => { showUsageHoverPopover(); });
+  usageBtn.addEventListener('mouseleave', () => { hideUsageHoverPopover(false); });
+  usageBtn.addEventListener('blur', () => { hideUsageHoverPopover(false); });
+  usageHoverPop.addEventListener('mouseenter', () => {
+    if (state.usageHoverHideTimer !== null) {
+      window.clearTimeout(state.usageHoverHideTimer);
+      state.usageHoverHideTimer = null;
+    }
+  });
+  usageHoverPop.addEventListener('mouseleave', () => { hideUsageHoverPopover(false); });
+  usageBtn.addEventListener('click', () => {
+    hideUsageHoverPopover(true);
+    renderUsageModal();
+    openModal('usageModal');
+    void loadUsage(false);
+  });
+  el<HTMLButtonElement>('refreshUsageBtn').addEventListener('click', () => { void loadUsage(true); });
+
+  // Settings Modal (Bottom-left Gear Icon)
+  el<HTMLButtonElement>('settingsBtn').addEventListener('click', () => {
+    el<HTMLDivElement>('settingsError').classList.add('hidden');
+    renderSettingsModal();
+    openModal('settingsModal');
+    void loadDiagnostics(false);
+  });
+
+  // Project List Background Right-Click -> 섹션 만들기
+  el<HTMLDivElement>('projectList').addEventListener('contextmenu', event => {
+    event.preventDefault();
+    openContextMenu(event.clientX, event.clientY, [
+      {
+        kind: 'item',
+        label: '섹션 만들기',
+        onClick: () => { openSectionNameModal('create'); },
+      },
+    ]);
+  });
+
+  el<HTMLButtonElement>('confirmSectionNameBtn').addEventListener('click', () => {
+    void handleSaveSectionName();
+  });
+  el<HTMLInputElement>('sectionNameInput').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      void handleSaveSectionName();
+    }
+  });
+
+  document.addEventListener('click', () => { closeContextMenu(); });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      closeContextMenu();
+      hideUsageHoverPopover(true);
+      for (const id of ['fileDiffModal', 'sectionNameModal', 'addWorkerModal', 'registerModal', 'usageModal', 'settingsModal']) {
+        const modal = document.getElementById(id);
+        if (modal && !modal.classList.contains('hidden')) {
+          closeModal(id);
+          break;
+        }
+      }
+      return;
+    }
+
+    const mod = event.ctrlKey || event.metaKey;
+    if (!mod || event.altKey) return;
+    const key = event.key.toLowerCase();
+
+    if (key === 'b' && !event.shiftKey) {
+      event.preventDefault();
+      toggleLeft();
+    } else if (key === 'b' && event.shiftKey) {
+      event.preventDefault();
+      toggleRight();
+    } else if (key === 'k' && !event.shiftKey) {
+      event.preventDefault();
+      const leftPanel = el<HTMLElement>('leftSidebar');
+      if (leftPanel.classList.contains('collapsed')) toggleLeft();
+      el<HTMLDivElement>('projectSearchWrap').classList.remove('hidden');
+      const searchInput = el<HTMLInputElement>('projectSearchInput');
+      searchInput.focus();
+      searchInput.select();
+    } else if (event.key === ',' && !event.shiftKey) {
+      event.preventDefault();
+      el<HTMLDivElement>('settingsError').classList.add('hidden');
+      renderSettingsModal();
+      openModal('settingsModal');
+      void loadDiagnostics(false);
+    }
+  });
+  el<HTMLDivElement>('projectList').addEventListener('scroll', () => { closeContextMenu(); }, { passive: true });
 }
 
 async function bootstrap(): Promise<void> {
+  applyThemeMode(state.themeMode);
+  try {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (state.themeMode === 'system') applyThemeMode('system');
+    });
+  } catch {}
+
   bindEvents();
   if (window.hcomGui) {
     state.config = await window.hcomGui.getConfig();
@@ -3663,9 +5744,9 @@ async function bootstrap(): Promise<void> {
       if (health.dataDir) state.config.dataDir = health.dataDir;
     } catch {}
   }
-  el<HTMLSpanElement>('versionLabel').textContent = state.config.version.split('.').slice(0, 2).join('.');
 
   await refreshProjectsList();
+  connectGlobalSse();
   if (state.selectedProjectId) {
     await refreshActiveProject(state.selectedProjectId, true);
   } else {
@@ -3673,6 +5754,10 @@ async function bootstrap(): Promise<void> {
   }
   void loadDiagnostics(false);
   void loadModels(false);
+  void loadUsage(false);
+  window.setInterval(() => {
+    if (!document.hidden) void loadUsage(false);
+  }, 60_000);
 }
 
 void bootstrap();
