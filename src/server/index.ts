@@ -1,12 +1,15 @@
+import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { EnrichedProjectEvent, ProjectManager } from '../runtime/index.ts';
-import type { StoredCodexSandboxMode, WorkerPermissionMode } from '../store/index.ts';
-import { createDiagnosticsLoader, type CliDiagnostics } from './diagnostics.ts';
+import type { AiEngine, StoredCodexSandboxMode, WorkerPermissionMode } from '../store/index.ts';
+import { createDiagnosticsLoader, deriveRoleCapabilities, resolveExecutableAsync, type CliDiagnostics } from './diagnostics.ts';
 import { createModelCatalogLoader, type ModelCatalog } from './models.ts';
+import { buildProvidersFromCodexSnapshot, createUsageLoader, type CodexRateLimitsSnapshot, type LoadedUsageData, type ProviderUsageSnapshot, type UsageSnapshot } from './usage.ts';
 
 export interface GuiServerOptions {
   readonly manager: ProjectManager;
@@ -17,6 +20,7 @@ export interface GuiServerOptions {
   readonly codexCommand?: string;
   readonly getDiagnostics?: (refresh?: boolean) => CliDiagnostics | Promise<CliDiagnostics>;
   readonly getModels?: (refresh?: boolean) => Promise<ModelCatalog>;
+  readonly getUsage?: (refresh?: boolean) => CodexRateLimitsSnapshot | LoadedUsageData | Promise<CodexRateLimitsSnapshot | LoadedUsageData>;
 }
 
 export interface GuiServerHandle {
@@ -25,6 +29,54 @@ export interface GuiServerHandle {
   readonly baseUrl: string;
   readonly token: string;
   close(): Promise<void>;
+}
+
+async function launchExternalProjectApp(folderPath: string, target: 'folder' | 'vscode'): Promise<void> {
+  if (target === 'folder') {
+    const cmd = process.platform === 'win32'
+      ? 'explorer.exe'
+      : process.platform === 'darwin'
+        ? 'open'
+        : 'xdg-open';
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(cmd, [folderPath], { detached: true, stdio: 'ignore', windowsHide: false });
+      child.once('error', err => reject(err));
+      child.once('spawn', () => {
+        child.unref();
+        resolve();
+      });
+    });
+    return;
+  }
+
+  const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+  const candidates = process.platform === 'win32'
+    ? [
+      join(localAppData, 'Programs', 'Microsoft VS Code', 'Code.exe'),
+      join(localAppData, 'Programs', 'Microsoft VS Code', 'bin', 'code.cmd'),
+      'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      'C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd',
+    ]
+    : ['/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code'];
+  const codeBin = await resolveExecutableAsync(undefined, process.platform === 'win32' ? 'code.cmd' : 'code', candidates)
+    ?? await resolveExecutableAsync(undefined, 'code', candidates);
+  if (!codeBin) {
+    throw new Error('VS Code(code) 실행 파일을 찾을 수 없습니다.');
+  }
+  const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(codeBin);
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(codeBin, [folderPath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      ...(useShell ? { shell: true } : {}),
+    });
+    child.once('error', err => reject(err));
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
 }
 
 function safeTokenEqual(provided: string | undefined, expected: string): boolean {
@@ -84,6 +136,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     5 * 60_000,
     join(manager.dataDir, 'models-cache.json'),
   );
+  const getUsage = options.getUsage ?? createUsageLoader(options.codexCommand, 30_000);
   // 실제 서버 기동 시 백그라운드로 CLI 모델 카탈로그를 미리 워밍업해 첫 클릭부터 즉시 표시한다.
   if (!options.getModels) {
     void getModels(false).catch(() => {});
@@ -127,7 +180,11 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   app.get('/api/diagnostics', async (req, res) => {
     try {
       const refresh = queryString(req.query.refresh) === '1' || queryString(req.query.refresh) === 'true';
-      res.json(await diagnostics(refresh));
+      const data = await diagnostics(refresh);
+      res.json({
+        ...data,
+        capabilities: data.capabilities ?? deriveRoleCapabilities(data),
+      });
     } catch (error) {
       sendError(res, error);
     }
@@ -143,12 +200,130 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
+  app.get('/api/usage', async (req, res) => {
+    try {
+      const refresh = queryString(req.query.refresh) === '1' || queryString(req.query.refresh) === 'true';
+      const projectId = queryString(req.query.projectId) ?? manager.getSelectedProjectId();
+      const raw = await getUsage(refresh);
+      const loaded: LoadedUsageData = 'providers' in raw
+        ? raw
+        : { codex: raw, providers: buildProvidersFromCodexSnapshot(raw) };
+      const sessionTokens = projectId ? manager.getProjectTokenUsage(projectId) : {};
+      const providers: ProviderUsageSnapshot[] = loaded.providers
+        .filter(p => p.connected)
+        .map(p => ({
+          ...p,
+          ...(p.id === 'codex' || p.id === 'agy' ? { sessionTokens: sessionTokens[p.id] ?? null } : {}),
+        }));
+      const payload: UsageSnapshot = {
+        codex: loaded.codex,
+        providers,
+        sessionTokens,
+        fetchedAt: new Date().toISOString(),
+      };
+      res.json(payload);
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.get('/api/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+    sseClients.add(res);
+
+    const unsubscribe = manager.subscribeEvents(event => {
+      if (res.writableEnded) return;
+      res.write(`event: project.event\ndata: ${JSON.stringify({
+        seq: event.seq,
+        projectId: event.projectId,
+        kind: event.kind,
+        delta: event.delta,
+        createdAt: event.createdAt,
+      })}\n\n`);
+    });
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(': keepalive\n\n');
+    }, 25_000);
+    heartbeat.unref();
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      sseClients.delete(res);
+    });
+  });
+
   app.get('/api/projects', (_req, res) => {
     try {
       res.json({
         projects: manager.listProjects(),
+        sections: manager.listSections(),
         selectedProjectId: manager.getSelectedProjectId(),
       });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.post('/api/sections', (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!name) {
+        res.status(400).json({ error: '섹션 이름이 필요합니다.' });
+        return;
+      }
+      const section = manager.createSection(name);
+      res.status(201).json({ section });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.patch('/api/sections/:sectionId', (req, res) => {
+    try {
+      const sectionId = paramString(req.params.sectionId);
+      const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const section = manager.updateSection(sectionId, {
+        ...(typeof body.name === 'string' ? { name: body.name } : {}),
+        ...(typeof body.collapsed === 'boolean' ? { collapsed: body.collapsed } : {}),
+        ...(typeof body.sortOrder === 'number' && Number.isFinite(body.sortOrder) ? { sortOrder: body.sortOrder } : {}),
+      });
+      res.json({ section });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.delete('/api/sections/:sectionId', (req, res) => {
+    try {
+      const sectionId = paramString(req.params.sectionId);
+      manager.deleteSection(sectionId);
+      res.json({ ok: true });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.patch('/api/projects/:projectId/section', (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const sectionId = body.sectionId === null
+        ? null
+        : typeof body.sectionId === 'string' && body.sectionId.trim()
+          ? body.sectionId.trim()
+          : undefined;
+      if (sectionId === undefined) {
+        res.status(400).json({ error: 'sectionId(문자열 또는 null)가 필요합니다.' });
+        return;
+      }
+      const snapshot = manager.setProjectSection(projectId, sectionId);
+      res.json({ snapshot });
     } catch (error) {
       sendError(res, error);
     }
@@ -229,13 +404,18 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
-  app.patch('/api/projects/:projectId/codex/settings', (req, res) => {
+  app.patch('/api/projects/:projectId/codex/settings', async (req, res) => {
     try {
       const projectId = paramString(req.params.projectId);
       const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const rawEngine = typeof body.aiEngine === 'string' ? body.aiEngine.trim() : undefined;
+      if (rawEngine !== undefined && rawEngine !== 'codex' && rawEngine !== 'agy') {
+        res.status(400).json({ error: '유효하지 않은 오케스트레이터 AI 종류입니다.' });
+        return;
+      }
       const rawSandbox = typeof body.sandboxMode === 'string' ? body.sandboxMode.trim() : undefined;
       if (rawSandbox !== undefined && rawSandbox !== 'read-only' && rawSandbox !== 'workspace-write' && rawSandbox !== 'danger-full-access') {
-        res.status(400).json({ error: '유효하지 않은 Codex 권한 모드입니다.' });
+        res.status(400).json({ error: '유효하지 않은 오케스트레이터 권한 모드입니다.' });
         return;
       }
       const rawServiceTier = body.serviceTier === null
@@ -243,13 +423,23 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         : typeof body.serviceTier === 'string'
           ? (body.serviceTier.trim() === 'priority' || body.serviceTier.trim() === 'fast' ? 'priority' : null)
           : undefined;
-      const codex = manager.updateCodexSettings(projectId, {
-        ...(body.model === null || typeof body.model === 'string' ? { model: body.model } : {}),
-        ...(body.reasoningEffort === null || typeof body.reasoningEffort === 'string' ? { reasoningEffort: body.reasoningEffort } : {}),
-        ...(rawServiceTier !== undefined ? { serviceTier: rawServiceTier } : {}),
-        ...(rawSandbox ? { sandboxMode: rawSandbox as StoredCodexSandboxMode } : {}),
-        ...(typeof body.customInstructions === 'string' ? { customInstructions: body.customInstructions } : {}),
-      });
+      if (rawEngine) {
+        await manager.switchOrchestratorEngine(projectId, rawEngine as AiEngine);
+      }
+      const hasOtherPatch = body.model !== undefined
+        || body.reasoningEffort !== undefined
+        || rawServiceTier !== undefined
+        || rawSandbox !== undefined
+        || typeof body.customInstructions === 'string';
+      const codex = hasOtherPatch
+        ? manager.updateCodexSettings(projectId, {
+          ...(body.model === null || typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(body.reasoningEffort === null || typeof body.reasoningEffort === 'string' ? { reasoningEffort: body.reasoningEffort } : {}),
+          ...(rawServiceTier !== undefined ? { serviceTier: rawServiceTier } : {}),
+          ...(rawSandbox ? { sandboxMode: rawSandbox as StoredCodexSandboxMode } : {}),
+          ...(typeof body.customInstructions === 'string' ? { customInstructions: body.customInstructions } : {}),
+        })
+        : manager.getProjectSnapshot(projectId).codex;
       res.json({ codex });
     } catch (error) {
       sendError(res, error);
@@ -284,6 +474,11 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined;
       const model = body.model === null || typeof body.model === 'string' ? body.model : undefined;
       const reasoningEffort = body.reasoningEffort === null || typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined;
+      const rawEngine = typeof body.aiEngine === 'string' ? body.aiEngine.trim() : undefined;
+      if (rawEngine !== undefined && rawEngine !== 'agy' && rawEngine !== 'codex') {
+        res.status(400).json({ error: '유효하지 않은 워커 AI 종류입니다.' });
+        return;
+      }
       const rawPerm = typeof body.permissionMode === 'string' ? body.permissionMode.trim() : undefined;
       if (rawPerm !== undefined && rawPerm !== 'always-proceed' && rawPerm !== 'ask' && rawPerm !== 'read-only') {
         res.status(400).json({ error: '유효하지 않은 워커 권한 모드입니다.' });
@@ -294,6 +489,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         name,
         requestKey,
         cwd,
+        aiEngine: rawEngine as AiEngine | undefined,
         model,
         reasoningEffort,
         permissionMode: rawPerm as WorkerPermissionMode | undefined,
@@ -310,12 +506,18 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       const projectId = paramString(req.params.projectId);
       const workerId = paramString(req.params.workerId);
       const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const rawEngine = typeof body.aiEngine === 'string' ? body.aiEngine.trim() : undefined;
+      if (rawEngine !== undefined && rawEngine !== 'agy' && rawEngine !== 'codex') {
+        res.status(400).json({ error: '유효하지 않은 워커 AI 종류입니다.' });
+        return;
+      }
       const rawPerm = typeof body.permissionMode === 'string' ? body.permissionMode.trim() : undefined;
       if (rawPerm !== undefined && rawPerm !== 'always-proceed' && rawPerm !== 'ask' && rawPerm !== 'read-only') {
         res.status(400).json({ error: '유효하지 않은 워커 권한 모드입니다.' });
         return;
       }
       const worker = await manager.updateWorkerSettings(projectId, workerId, {
+        ...(rawEngine ? { aiEngine: rawEngine as AiEngine } : {}),
         ...(body.model === null || typeof body.model === 'string' ? { model: body.model } : {}),
         ...(body.reasoningEffort === null || typeof body.reasoningEffort === 'string' ? { reasoningEffort: body.reasoningEffort } : {}),
         ...(rawPerm ? { permissionMode: rawPerm as WorkerPermissionMode } : {}),
@@ -535,6 +737,42 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       const runPromise = manager.resumePendingRequest(projectId, requestId);
       runPromise.catch(() => {});
       res.status(202).json({ request: existing });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.post('/api/projects/:projectId/handoff', (_req, res) => {
+    res.status(405).json({ error: 'PATCH 메서드를 사용해 주세요.' });
+  });
+
+  app.post('/api/projects/:projectId/open', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const snap = manager.getProjectSnapshot(projectId);
+      const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const target = body.target === 'vscode' ? 'vscode' : body.target === 'folder' ? 'folder' : undefined;
+      if (!target) {
+        res.status(400).json({ error: 'target은 folder 또는 vscode여야 합니다.' });
+        return;
+      }
+      await launchExternalProjectApp(snap.project.rootPath, target);
+      res.json({ ok: true, target });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.get('/api/projects/:projectId/file-diff', (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const relPath = queryString(req.query.path) ?? '';
+      if (!relPath) {
+        res.status(400).json({ error: '파일 경로(path)가 필요합니다.' });
+        return;
+      }
+      const preview = manager.readProjectFileDiff(projectId, relPath);
+      res.json(preview);
     } catch (error) {
       sendError(res, error);
     }

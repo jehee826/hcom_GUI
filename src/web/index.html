@@ -21,7 +21,7 @@
           </svg>
         </button>
 
-        <button id="toggleLeftBtn" class="rail-btn is-active" type="button" title="프로젝트 목록 접기/열기" aria-label="프로젝트 사이드바 토글">
+        <button id="toggleLeftBtn" class="rail-btn is-active" type="button" title="프로젝트 목록 접기/열기 (Ctrl+B)" aria-label="프로젝트 사이드바 토글">
           <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.5"/>
             <line x1="7.5" y1="3.5" x2="7.5" y2="16.5" stroke="currentColor" stroke-width="1.5"/>
@@ -35,36 +35,31 @@
           </svg>
         </button>
 
-        <button id="railRightBtn" class="rail-btn is-active" type="button" title="우측 워커 패널 접기/열기" aria-label="우측 워커 패널 토글">
+        <button id="railRightBtn" class="rail-btn is-active" type="button" title="우측 워커 패널 접기/열기 (Ctrl+Shift+B)" aria-label="우측 워커 패널 토글">
           <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.5"/>
             <line x1="12.5" y1="3.5" x2="12.5" y2="16.5" stroke="currentColor" stroke-width="1.5"/>
           </svg>
         </button>
-
-        <button id="instructionsModalBtn" class="rail-btn" type="button" title="프로젝트 사용자 지침 (선택)" aria-label="사용자 지침" disabled>
-          <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path d="M4.5 5.5H15.5M4.5 10H12.5M4.5 14.5H10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-          </svg>
-          <span id="instructionsDot" class="rail-dot dot-ready hidden"></span>
-        </button>
-
-        <button id="diagnosticsBtn" class="rail-btn" type="button" title="로컬 CLI 연결 상태" aria-label="CLI 연결 상태">
-          <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path d="M4 6.5L7.5 10L4 13.5M10 13.5H16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span id="diagDot" class="rail-dot dot-stopped"></span>
-        </button>
       </div>
 
       <div class="rail-bottom">
-        <button id="updateBtn" class="rail-btn" type="button" title="버전 정보 및 설치 파일 업데이트" aria-label="업데이트">
-          <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5"/>
-            <path d="M10 6.8V10.4M10 13.2V13.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        <button id="usageBtn" class="rail-btn rail-usage-btn" type="button" aria-label="실시간 남은 사용량">
+          <svg class="usage-ring-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path class="usage-arc-track" d="M 5.04 7.12 A 8.5 8.5 0 0 1 18.96 7.12" stroke-width="2.2" stroke-linecap="round"/>
+            <path id="usageArc5h" class="usage-arc-fill" d="M 5.04 7.12 A 8.5 8.5 0 0 1 18.96 7.12" pathLength="100" stroke-dasharray="100 100" stroke-width="2.2" stroke-linecap="round"/>
+            <path class="usage-arc-track" d="M 3.58 13.18 A 8.5 8.5 0 0 0 20.42 13.18" stroke-width="2.2" stroke-linecap="round"/>
+            <path id="usageArcWeek" class="usage-arc-fill" d="M 3.58 13.18 A 8.5 8.5 0 0 0 20.42 13.18" pathLength="100" stroke-dasharray="100 100" stroke-width="2.2" stroke-linecap="round"/>
+            <path class="usage-center-h" d="M 9.6 8.9 V 15.1 M 14.4 8.9 V 15.1 M 9.6 12 H 14.4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
           </svg>
         </button>
-        <span id="versionLabel" class="rail-version">1.0</span>
+
+        <button id="settingsBtn" class="rail-btn" type="button" title="설정 (Ctrl+,)" aria-label="설정">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 .99-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51.99H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
       </div>
     </nav>
 
@@ -74,15 +69,10 @@
         <div class="sidebar-brand-row">
           <span class="sidebar-brand-title">hcom_gui</span>
           <div class="sidebar-brand-tools">
-            <button id="toggleSearchBtn" class="icon-btn-sm" type="button" title="프로젝트 검색" aria-label="프로젝트 검색">
+            <button id="toggleSearchBtn" class="icon-btn-sm" type="button" title="프로젝트 검색 (Ctrl+K)" aria-label="프로젝트 검색">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" stroke-width="1.4"/>
                 <path d="M11 11L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-              </svg>
-            </button>
-            <button id="openRegisterBtn" class="icon-btn-sm" type="button" title="프로젝트 등록" aria-label="프로젝트 등록">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
               </svg>
             </button>
           </div>
@@ -101,12 +91,6 @@
       </div>
 
       <div id="projectList" class="project-list"></div>
-
-      <div class="sidebar-footer">
-        <div class="cli-mini" id="cliMiniList">
-          <span class="muted-text" style="font-size: 11px;">CLI 확인 중...</span>
-        </div>
-      </div>
     </aside>
     <div id="leftResizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="왼쪽 사이드바 너비 조절" title="드래그하여 너비 조절 (더블클릭 초기화)"></div>
 
@@ -120,10 +104,23 @@
               <path d="M2 4.8C2 3.9 2.7 3.2 3.6 3.2H6.4L7.7 4.6H12.4C13.3 4.6 14 5.3 14 6.2V11.4C14 12.3 13.3 13 12.4 13H3.6C2.7 13 2 12.3 2 11.4V4.8Z" stroke="currentColor" stroke-width="1.35"/>
             </svg>
             <span id="headerProjectName" class="header-project">프로젝트를 선택하세요</span>
+            <span id="headerBranchBadge" class="header-branch hidden" title="현재 Git 브랜치"></span>
           </div>
 
           <div class="stage-header-right">
-            <button id="toggleRightBtn" class="icon-btn-sm" type="button" title="우측 워커 패널 접기/열기" aria-label="우측 워커 패널 토글">
+            <button id="openFolderBtn" class="header-action-btn hidden" type="button" title="탐색기에서 폴더 열기" aria-label="폴더 열기">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2 4.8C2 3.9 2.7 3.2 3.6 3.2H6.4L7.7 4.6H12.4C13.3 4.6 14 5.3 14 6.2V11.4C14 12.3 13.3 13 12.4 13H3.6C2.7 13 2 12.3 2 11.4V4.8Z" stroke="currentColor" stroke-width="1.35"/>
+              </svg>
+              <span>폴더</span>
+            </button>
+            <button id="openVscodeBtn" class="header-action-btn hidden" type="button" title="VS Code로 열기" aria-label="VS Code로 열기">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M11.6 2.2L13.8 3.2V12.8L11.6 13.8L5.6 8L2.8 10.2L1.8 9.4L4.2 8L1.8 6.6L2.8 5.8L5.6 8L11.6 2.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+              </svg>
+              <span>VS Code</span>
+            </button>
+            <button id="toggleRightBtn" class="icon-btn-sm" type="button" title="우측 워커 패널 접기/열기 (Ctrl+Shift+B)" aria-label="우측 워커 패널 토글">
               <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                 <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.45"/>
                 <line x1="12.5" y1="3.5" x2="12.5" y2="16.5" stroke="currentColor" stroke-width="1.45"/>
@@ -164,12 +161,19 @@
         </section>
 
         <!-- Floating Codex-style Composer with Custom Pill Popovers -->
+        <div class="scroll-bottom-anchor">
+          <button id="scrollToBottomBtn" class="scroll-bottom-btn hidden" type="button" title="맨 아래로 이동" aria-label="맨 아래로 이동">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3.2V12.2M4.3 8.8L8 12.5L11.7 8.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
         <footer class="composer-wrap">
           <div class="composer-card">
             <textarea
               id="promptInput"
               class="composer-input"
-              rows="2"
+              rows="1"
               placeholder="Codex와 함께 작업하세요"
               disabled
             ></textarea>
@@ -178,6 +182,11 @@
                 <button id="targetPickerBtn" class="picker-trigger" type="button" title="전송 대상 선택" disabled>
                   <span class="composer-plus" aria-hidden="true">+</span>
                   <span id="targetPickerLabel">Codex</span>
+                </button>
+
+                <button id="orchEnginePickerBtn" class="picker-trigger" type="button" title="오케스트레이터 AI 빠른 전환" disabled>
+                  <span id="orchEngineLabel">Codex</span>
+                  <span class="picker-caret" aria-hidden="true">▾</span>
                 </button>
 
                 <button id="codexPermPickerBtn" class="picker-trigger" type="button" title="Codex 권한 범위" disabled>
@@ -196,8 +205,11 @@
                 </button>
 
                 <button id="sendBtn" class="send-circle-btn" type="button" title="전송 (Enter)" aria-label="전송" disabled>
-                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <svg id="sendBtnArrowIcon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <path d="M8 12.5V3.8M4.3 7.3L8 3.6L11.7 7.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <svg id="sendBtnStopIcon" class="hidden" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor"/>
                   </svg>
                 </button>
               </div>
@@ -212,7 +224,7 @@
         <section class="inspector-section inspector-workers-section">
           <div class="inspector-section-head">
             <span class="inspector-title">워커</span>
-            <button id="openAddWorkerBtn" class="icon-btn-sm" type="button" title="Antigravity 워커 추가" aria-label="워커 추가" disabled>
+            <button id="openAddWorkerBtn" class="icon-btn-sm" type="button" title="워커 추가" aria-label="워커 추가" disabled>
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
               </svg>
@@ -220,26 +232,18 @@
           </div>
           <div id="workerList" class="worker-list"></div>
         </section>
-
-        <section class="inspector-section inspector-section-last">
-          <button id="toggleHcomLogBtn" class="inspector-summary-row" type="button">
-            <span class="inspector-summary-left">
-              <span id="activityDot" class="status-dot dot-stopped"></span>
-              <span id="activitySummaryText">hcom 활동</span>
-            </span>
-            <span class="inspector-summary-right">
-              <span id="hcomLogCount" class="inspector-count">0</span>
-              <span id="hcomChevron" class="chevron-icon">▾</span>
-            </span>
-          </button>
-          <div id="hcomLogList" class="hcom-log-list hidden"></div>
-        </section>
       </aside>
     </div>
   </div>
 
   <!-- Floating Custom Popover Portal (Effort Slider + Model / Permission / Target Menus) -->
   <div id="popoverPortal" class="popover-portal hidden" role="dialog" aria-modal="false"></div>
+
+  <!-- Right-Click Context Menu Portal (Project Sections) -->
+  <div id="contextMenu" class="context-menu hidden" role="menu"></div>
+
+  <!-- Usage Hover Mini Popup -->
+  <div id="usageHoverPopover" class="usage-hover-popover hidden" role="tooltip"></div>
 
   <!-- 프로젝트 등록 모달 -->
   <div id="registerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
@@ -273,7 +277,7 @@
   <div id="addWorkerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-header">
-        <h2>Antigravity 워커 추가</h2>
+        <h2>워커 추가</h2>
         <button class="icon-btn-sm modal-close" data-close="addWorkerModal" type="button" aria-label="닫기">×</button>
       </div>
       <div class="modal-body">
@@ -282,6 +286,10 @@
           <span class="field-label">워커 이름</span>
           <input id="addWorkerNameInput" class="input" type="text" placeholder="예: 백엔드 워커" />
         </label>
+        <div class="field">
+          <span class="field-label">AI 종류</span>
+          <button id="addWorkerEngineBtn" class="picker-field-btn" type="button">Antigravity ▾</button>
+        </div>
         <label class="field">
           <span class="field-label">worktree 경로 (선택)</span>
           <div class="input-row">
@@ -308,66 +316,77 @@
     </div>
   </div>
 
-  <!-- 사용자 지침 모달 (좌측 레일에서 선택적으로 열기) -->
-  <div id="instructionsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
+  <!-- 실시간 사용량 모달 -->
+  <div id="usageModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-settings">
       <div class="modal-header">
-        <h2>사용자 지침 (선택)</h2>
-        <button class="icon-btn-sm modal-close" data-close="instructionsModal" type="button" aria-label="닫기">×</button>
+        <h2>실시간 사용량</h2>
+        <button class="icon-btn-sm modal-close" data-close="usageModal" type="button" aria-label="닫기">×</button>
       </div>
-      <div class="modal-body">
-        <textarea
-          id="customInstructionsInput"
-          class="input textarea-md"
-          rows="5"
-          placeholder="원하는 작업 방식·검수 기준을 자유롭게 적어두면 다음 Codex 요청부터 반영됩니다. 비워두면 추가 토큰을 사용하지 않습니다."
-        ></textarea>
+      <div class="modal-body settings-body">
+        <div id="usageModalContent" class="usage-modal-content"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-outline btn-sm modal-close" data-close="instructionsModal" type="button">닫기</button>
-        <button id="saveInstructionsBtn" class="btn btn-primary btn-sm" type="button">저장</button>
+        <button id="refreshUsageBtn" class="btn btn-outline btn-sm" type="button">새로고침</button>
+        <button class="btn btn-primary btn-sm modal-close" data-close="usageModal" type="button">확인</button>
       </div>
     </div>
   </div>
 
-  <!-- 업데이트 모달 -->
-  <div id="updateModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
+  <!-- 설정 모달 (Codex Desktop 스타일 역할별 AI 선택) -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-settings">
       <div class="modal-header">
-        <h2>hcom_gui 업데이트</h2>
-        <button class="icon-btn-sm modal-close" data-close="updateModal" type="button" aria-label="닫기">×</button>
+        <h2>설정</h2>
+        <button class="icon-btn-sm modal-close" data-close="settingsModal" type="button" aria-label="닫기">×</button>
       </div>
-      <div class="modal-body">
-        <div class="meta-box">
-          <span class="meta-label">현재 버전</span>
-          <span id="updateCurrentVersion" class="meta-value mono-text">1.0.0</span>
+      <div class="modal-body settings-body">
+        <div class="settings-project-banner">
+          <span class="settings-project-kicker">현재 프로젝트</span>
+          <strong id="settingsProjectLabel" class="truncate">선택된 프로젝트 없음</strong>
         </div>
-        <div class="meta-box">
-          <span class="meta-label">사용자 데이터 경로</span>
-          <span id="updateDataDir" class="meta-value mono-text">-</span>
-        </div>
-        <div id="updateError" class="error-text hidden"></div>
+        <div id="settingsError" class="error-text hidden"></div>
+        <div id="settingsContent" class="settings-content"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-outline btn-sm modal-close" data-close="updateModal" type="button">닫기</button>
-        <button id="runInstallerUpdateBtn" class="btn btn-primary btn-sm" type="button">최신 설치 파일(.exe) 실행</button>
+        <button class="btn btn-primary btn-sm modal-close" data-close="settingsModal" type="button">완료</button>
       </div>
     </div>
   </div>
 
-  <!-- CLI 진단 모달 -->
-  <div id="diagnosticsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
+  <!-- 섹션 이름 입력 모달 (섹션 만들기 / 이름 바꾸기) -->
+  <div id="sectionNameModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-sm">
       <div class="modal-header">
-        <h2>로컬 CLI 연결 상태</h2>
-        <button class="icon-btn-sm modal-close" data-close="diagnosticsModal" type="button" aria-label="닫기">×</button>
+        <h2 id="sectionNameModalTitle">섹션 만들기</h2>
+        <button class="icon-btn-sm modal-close" data-close="sectionNameModal" type="button" aria-label="닫기">×</button>
       </div>
       <div class="modal-body">
-        <div id="diagnosticsDetail" class="diag-detail"></div>
+        <label class="field">
+          <span class="field-label">섹션 이름</span>
+          <input id="sectionNameInput" class="input" type="text" placeholder="예: 업무, 개인 프로젝트" />
+        </label>
+        <div id="sectionNameError" class="error-text hidden"></div>
       </div>
       <div class="modal-footer">
-        <button id="refreshDiagBtn" class="btn btn-outline btn-sm" type="button">다시 확인</button>
-        <button class="btn btn-primary btn-sm modal-close" data-close="diagnosticsModal" type="button">확인</button>
+        <button class="btn btn-outline btn-sm modal-close" data-close="sectionNameModal" type="button">취소</button>
+        <button id="confirmSectionNameBtn" class="btn btn-primary btn-sm" type="button">저장</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 변경 파일 Diff 모달 -->
+  <div id="fileDiffModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-diff">
+      <div class="modal-header">
+        <h2 id="fileDiffModalTitle" class="truncate">변경 사항 보기</h2>
+        <button class="icon-btn-sm modal-close" data-close="fileDiffModal" type="button" aria-label="닫기">×</button>
+      </div>
+      <div class="modal-body">
+        <pre id="fileDiffPre" class="diff-viewer-pre"></pre>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary btn-sm modal-close" data-close="fileDiffModal" type="button">닫기</button>
       </div>
     </div>
   </div>
