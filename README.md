@@ -51,7 +51,7 @@ flowchart LR
 
 프로젝트별 `HCOM_DIR`과 저장된 세션 ID로 참가자와 메시지를 구분합니다. 작업 기록은 SQLite에 저장합니다. Windows 앱과 로컬 개발 화면은 같은 웹 자산을 사용합니다. 세션 격리는 메시지와 기록에 적용되며, 파일 접근 범위는 각 세션의 권한 설정을 따릅니다.
 
-[아키텍처 상세](docs/design/architecture.md) · [구현 계획](docs/plan/plan.md)
+[아키텍처 상세](docs/design/architecture.md)
 
 ### 로컬 개발
 
