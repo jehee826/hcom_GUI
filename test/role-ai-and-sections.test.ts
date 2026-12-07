@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -970,9 +970,10 @@ test('v1.2.0: 프로젝트·워커 이름 변경, 우클릭 작업 폴더 재할
     });
     assert.equal(assignRes.status, 200);
     const assignJson = await assignRes.json() as { snapshot: { project: { rootPath: string }; codex: { cwd: string }; workers: Array<{ cwd: string; status: string }> } };
-    assert.equal(assignJson.snapshot.project.rootPath, dirB);
-    assert.equal(assignJson.snapshot.codex.cwd, dirB);
-    assert.equal(assignJson.snapshot.workers[0]?.cwd, dirB);
+    const expectedDirB = realpathSync.native(dirB);
+    assert.equal(assignJson.snapshot.project.rootPath, expectedDirB);
+    assert.equal(assignJson.snapshot.codex.cwd, expectedDirB);
+    assert.equal(assignJson.snapshot.workers[0]?.cwd, expectedDirB);
 
     // 4. Assigning folder while worker is working must reject with 409
     manager.store.updateWorker(pid, wid, { status: 'working' });
