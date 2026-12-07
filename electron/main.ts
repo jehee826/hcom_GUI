@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import type { CodexSandboxMode } from '../src/codex/index.ts';
 import { ProjectManager } from '../src/runtime/index.ts';
 import { startGuiServer, type GuiServerHandle } from '../src/server/index.ts';
@@ -133,7 +133,15 @@ function createWindow(baseUrl: string): BrowserWindow {
     },
   });
 
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:') {
+        void shell.openExternal(parsed.toString());
+      }
+    } catch {}
+    return { action: 'deny' };
+  });
   win.webContents.on('will-navigate', (event, targetUrl) => {
     if (!targetUrl.startsWith(baseUrl)) event.preventDefault();
   });

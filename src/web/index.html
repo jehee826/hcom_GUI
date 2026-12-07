@@ -354,6 +354,24 @@
     </div>
   </div>
 
+  <!-- 초기 CLI 설치·로그인 안내 모달 -->
+  <div id="cliSetupModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cliSetupModalTitle">
+    <div class="modal-card modal-card-settings">
+      <div class="modal-header">
+        <h2 id="cliSetupModalTitle">CLI 환경 준비 안내</h2>
+        <button class="icon-btn-sm modal-close" data-close="cliSetupModal" type="button" aria-label="닫기">×</button>
+      </div>
+      <div class="modal-body settings-body">
+        <div id="cliSetupSummary" class="cli-setup-summary"></div>
+        <div id="cliSetupList" class="cli-setup-list"></div>
+      </div>
+      <div class="modal-footer cli-setup-footer">
+        <button id="cliSetupRecheckBtn" class="btn btn-outline btn-sm" type="button">다시 확인</button>
+        <button id="cliSetupDoneBtn" class="btn btn-primary btn-sm modal-close" data-close="cliSetupModal" type="button">나중에 하기</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 섹션 이름 입력 모달 (섹션 만들기 / 이름 바꾸기) -->
   <div id="sectionNameModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-card-sm">
