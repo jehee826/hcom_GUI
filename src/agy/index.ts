@@ -20,9 +20,17 @@ export interface AgyOrchestratorOptions {
   readonly onProgress?: (event: Progress) => void;
 }
 
-interface ParsedToolCall {
+interface ParsedToolCallItem {
   readonly name: string;
   readonly arguments: Record<string, unknown>;
+}
+
+interface ParsedToolCall extends ParsedToolCallItem {
+  readonly commentary: string;
+}
+
+export interface ParsedToolCalls {
+  readonly calls: ParsedToolCallItem[];
   readonly commentary: string;
 }
 
@@ -40,21 +48,36 @@ export function isPendingAgyThreadId(threadId: string | null | undefined): boole
   return typeof threadId === 'string' && threadId.startsWith('agy-pending-');
 }
 
-export function extractAgyToolCall(text: string): ParsedToolCall | null {
-  const match = text.match(/```hcom_tool_call\s*([\s\S]*?)```/i);
-  if (!match) return null;
-  const rawJson = match[1]?.trim() ?? '';
-  if (!rawJson) return null;
-  try {
-    const parsed = asObj(JSON.parse(rawJson));
-    const name = asNonEmpty(parsed.name);
-    if (!name) return null;
-    const args = asObj(parsed.arguments);
-    const before = text.slice(0, match.index).trim();
-    return { name, arguments: args, commentary: before };
-  } catch {
-    return null;
+export function extractAgyToolCalls(text: string): ParsedToolCalls {
+  const regex = /```hcom_tool_call\s*([\s\S]*?)```/gi;
+  const calls: ParsedToolCallItem[] = [];
+  let firstMatchIdx = -1;
+  for (const match of text.matchAll(regex)) {
+    const rawJson = match[1]?.trim() ?? '';
+    if (!rawJson) continue;
+    try {
+      const parsed: unknown = JSON.parse(rawJson);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        const obj = asObj(item);
+        const name = asNonEmpty(obj.name);
+        if (!name) continue;
+        if (firstMatchIdx < 0 && typeof match.index === 'number') {
+          firstMatchIdx = match.index;
+        }
+        calls.push({ name, arguments: asObj(obj.arguments) });
+      }
+    } catch {}
   }
+  const commentary = firstMatchIdx >= 0 ? text.slice(0, firstMatchIdx).trim() : '';
+  return { calls, commentary };
+}
+
+export function extractAgyToolCall(text: string): ParsedToolCall | null {
+  const { calls, commentary } = extractAgyToolCalls(text);
+  const first = calls[0];
+  if (!first) return null;
+  return { name: first.name, arguments: first.arguments, commentary };
 }
 
 export class AgyOrchestratorSession {
@@ -108,25 +131,32 @@ export class AgyOrchestratorSession {
 
   private buildToolHeader(): string {
     if (!this.options.dynamicTools?.length || !this.options.onToolCall) return '';
+    const toolLines = this.options.dynamicTools.map(tool => `- ${tool.name}: ${tool.description}`);
     return [
-      '[hcom_gui 오케스트레이터 도구 규칙]',
-      '당신은 hcom_gui 오케스트레이터입니다. 워커 목록 조회·작업 위임·사용자 질문이 필요할 때 셸에서 hcom이나 agy를 직접 실행하지 말고, 응답 끝에 아래 형식의 코드블록 하나만 출력하세요:',
+      '[hcom_gui 오케스트레이터 안내]',
+      '당신은 이 프로젝트의 오케스트레이터이며 워커 없이 혼자서도 모든 작업을 직접 완수할 수 있습니다.',
+      '병렬 작업이나 분업이 유리하다고 판단될 때만 자율적으로 아래 도구를 호출하세요(위임은 강제가 아닙니다).',
+      '도구 호출 형식:',
       '```hcom_tool_call',
-      '{"name":"list_workers","arguments":{}}',
+      '{"name":"delegate_work","arguments":{"workerId":"<ID>","task":"<작업 내용>"}}',
       '```',
       '사용 가능한 도구:',
-      '- list_workers: {} (현재 프로젝트 워커 목록/상태 조회)',
-      '- delegate_work: {"workerId":"<ID>","task":"<작업 내용>"} (한 턴에 한 워커에게 작업 위임)',
-      '- ask_user: {"question":"<질문>","options":["선택지1","선택지2"]} (사용자 확인이 필요할 때)',
-      '도구 호출이 필요 없는 일반 질문은 코드블록 없이 바로 답변하세요.',
+      ...toolLines,
+      '서로 다른 워커에게는 여러 hcom_tool_call 블록 또는 JSON 배열로 병렬 위임할 수 있습니다.',
+      '직접 처리하거나 바로 답변할 때는 코드블록 없이 일반 응답을 작성하세요.',
       '',
     ].join('\n');
   }
 
-  async runTurn(input: { text: string } | { toolOutput: ToolOutput }): Promise<TurnResult> {
+  isAlive(): boolean {
+    return !this.closed;
+  }
+
+  async runTurn(input: { text: string } | { toolOutput: ToolOutput }, signal?: AbortSignal): Promise<TurnResult> {
     if (this.closed) throw new Error('세션이 이미 종료되었습니다.');
     if (!this.threadId) throw new Error('세션을 먼저 시작하거나 재개해야 합니다.');
     if (this.activeChild) throw new Error('이미 진행 중인 턴이 있습니다.');
+    if (signal?.aborted) throw new Error('사용자 요청에 의해 취소되었습니다.');
 
     const turnId = randomUUID();
     this.options.onProgress?.({ method: 'turn/started', params: { turnId } });
@@ -143,14 +173,15 @@ export class AgyOrchestratorSession {
         `[도구 실행 결과: ${input.toolOutput.name}]`,
         input.toolOutput.output,
         '',
-        '위 워커 회신을 검수하세요. 추가 보완 위임이 필요하면 delegate_work hcom_tool_call 블록을 출력하고, 충분하면 사용자에게 최종 답변을 작성하세요.',
+        '위 워커 결과를 확인하세요. 필요하면 직접 마무리하거나 추가 위임할 수 있으며, 작업이 완료되면 사용자에게 최종 답변을 작성하세요.',
       ].join('\n');
     }
 
     const maxToolHops = 4;
     let currentPrompt = prompt;
     for (let hop = 0; hop <= maxToolHops; hop++) {
-      const exec = await this.executeSinglePrint(currentPrompt, turnId);
+      if (signal?.aborted) throw new Error('사용자 요청에 의해 취소되었습니다.');
+      const exec = await this.executeSinglePrint(currentPrompt, turnId, signal);
       if (exec.conversationId) {
         this.threadId = exec.conversationId;
       }
@@ -163,8 +194,8 @@ export class AgyOrchestratorSession {
         };
       }
 
-      const toolCall = this.options.onToolCall ? extractAgyToolCall(exec.response) : null;
-      if (!toolCall || !this.options.onToolCall) {
+      const parsedCalls = this.options.onToolCall ? extractAgyToolCalls(exec.response) : { calls: [], commentary: '' };
+      if (parsedCalls.calls.length === 0 || !this.options.onToolCall) {
         return {
           threadId: this.threadId,
           turnId,
@@ -173,42 +204,46 @@ export class AgyOrchestratorSession {
         };
       }
 
-      if (toolCall.commentary) {
+      if (parsedCalls.commentary) {
         this.options.onProgress?.({
           method: 'item/completed',
-          params: { item: { type: 'agentMessage', phase: 'commentary', text: toolCall.commentary } },
+          params: { item: { type: 'agentMessage', phase: 'commentary', text: parsedCalls.commentary } },
         });
       }
-      this.options.onProgress?.({
-        method: 'item/started',
-        params: { item: { type: 'dynamicToolCall', tool: toolCall.name } },
-      });
 
-      const callId = randomUUID();
-      const toolResult = await this.options.onToolCall({
-        callId,
-        tool: toolCall.name,
-        arguments: toolCall.arguments,
-      });
+      const callResults = await Promise.all(parsedCalls.calls.map(async toolCall => {
+        this.options.onProgress?.({
+          method: 'item/started',
+          params: { item: { type: 'dynamicToolCall', tool: toolCall.name } },
+        });
+        const callId = randomUUID();
+        const toolResult = await this.options.onToolCall!({
+          callId,
+          tool: toolCall.name,
+          arguments: toolCall.arguments,
+        });
+        this.options.onProgress?.({
+          method: 'item/completed',
+          params: { item: { type: 'dynamicToolCall', tool: toolCall.name } },
+        });
+        return { toolCall, toolResult };
+      }));
 
-      this.options.onProgress?.({
-        method: 'item/completed',
-        params: { item: { type: 'dynamicToolCall', tool: toolCall.name } },
-      });
-
-      const outputText = toolResult.contentItems.map(item => item.text).join('\n');
-      if (toolResult.success && (toolCall.name === 'delegate_work' || toolCall.name === 'ask_user')) {
+      if (callResults.some(r => r.toolResult.success && (r.toolCall.name === 'delegate_work' || r.toolCall.name === 'ask_user'))) {
         return {
           threadId: this.threadId,
           turnId,
           status: 'completed',
-          finalText: toolCall.commentary || undefined,
+          finalText: parsedCalls.commentary || undefined,
         };
       }
 
+      const resultSections = callResults.map(({ toolCall, toolResult }) => {
+        const outputText = toolResult.contentItems.map(item => item.text).join('\n');
+        return `[도구 실행 결과: ${toolCall.name} (${toolResult.success ? '성공' : '실패'})]\n${outputText}`;
+      });
       currentPrompt = [
-        `[도구 실행 결과: ${toolCall.name} (${toolResult.success ? '성공' : '실패'})]`,
-        outputText,
+        ...resultSections,
         '',
         '위 결과를 바탕으로 다음 도구(delegate_work / ask_user)를 호출하거나 사용자에게 최종 답변하세요.',
       ].join('\n');
@@ -247,13 +282,17 @@ export class AgyOrchestratorSession {
     return args;
   }
 
-  private executeSinglePrint(prompt: string, turnId: string): Promise<{
+  private executeSinglePrint(prompt: string, turnId: string, signal?: AbortSignal): Promise<{
     conversationId?: string;
     status: string;
     response: string;
     error?: string;
   }> {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error('사용자 요청에 의해 취소되었습니다.'));
+        return;
+      }
       const args = this.buildCliArgs(prompt);
       const env = sessionEnvironment(this.options.env, this.options.hcomDir);
       const child = spawn(this.options.command, args, {
@@ -272,20 +311,36 @@ export class AgyOrchestratorSession {
       let streamedText = '';
       let stderr = '';
       let timedOut = false;
+      let aborted = false;
       let answerStarted = false;
       const seenTools = new Set<number>();
 
       const timeoutMs = this.options.timeoutMs ?? 300_000;
-      const timer = setTimeout(() => {
+      let timer: NodeJS.Timeout;
+      const resetTimer = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          timedOut = true;
+          try { child.kill(); } catch {}
+        }, timeoutMs);
+      };
+      timer = setTimeout(() => {
         timedOut = true;
         try { child.kill(); } catch {}
       }, timeoutMs);
+
+      const onAbort = () => {
+        aborted = true;
+        try { child.kill(); } catch {}
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk: string) => { stderr += chunk; });
 
       const rl = createInterface({ input: child.stdout });
       rl.on('line', line => {
+        resetTimer();
         const trimmed = line.trim();
         if (!trimmed) return;
         let parsed: Record<string, unknown>;
@@ -313,7 +368,13 @@ export class AgyOrchestratorSession {
               params: { turnId, delta: textDelta },
             });
           } else if (stepType === 'agent_response') {
-            if (textDelta) streamedText += textDelta;
+            if (textDelta) {
+              streamedText += textDelta;
+              this.options.onProgress?.({
+                method: 'item/agentMessage/delta',
+                params: { turnId, delta: textDelta },
+              });
+            }
             if (!answerStarted) {
               answerStarted = true;
               this.options.onProgress?.({
@@ -323,22 +384,25 @@ export class AgyOrchestratorSession {
             }
           } else if (stepType && stepType !== 'user_input') {
             const method = stepState === 'DONE' ? 'item/completed' : (!seenTools.has(stepIndex) ? 'item/started' : null);
+            const stepCommand = asNonEmpty(step.command) ?? asNonEmpty(step.title) ?? stepType;
+            const stepTool = asNonEmpty(step.tool_name) ?? asNonEmpty(step.name) ?? asNonEmpty(step.title) ?? stepType;
+            const stepFile = asNonEmpty(step.file_path) ?? asNonEmpty(step.path) ?? stepType;
             if (method) {
               if (stepIndex >= 0) seenTools.add(stepIndex);
               if (/command|shell|bash|terminal/i.test(stepType)) {
                 this.options.onProgress?.({
                   method,
-                  params: { item: { type: 'commandExecution', command: stepType } },
+                  params: { item: { type: 'commandExecution', command: stepCommand } },
                 });
               } else if (/edit|write|patch|file/i.test(stepType)) {
                 this.options.onProgress?.({
                   method,
-                  params: { item: { type: 'fileChange', changes: stepType } },
+                  params: { item: { type: 'fileChange', changes: stepFile } },
                 });
               } else {
                 this.options.onProgress?.({
                   method,
-                  params: { item: { type: 'dynamicToolCall', tool: stepType } },
+                  params: { item: { type: 'dynamicToolCall', tool: stepTool } },
                 });
               }
             }
@@ -381,6 +445,7 @@ export class AgyOrchestratorSession {
 
       child.on('error', error => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         rl.close();
         if (this.activeChild === child) this.activeChild = undefined;
         reject(error);
@@ -388,8 +453,13 @@ export class AgyOrchestratorSession {
 
       child.on('close', code => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         rl.close();
         if (this.activeChild === child) this.activeChild = undefined;
+        if (aborted) {
+          reject(new Error('사용자 요청에 의해 취소되었습니다.'));
+          return;
+        }
         if (timedOut) {
           reject(new Error('Antigravity 오케스트레이터 응답 시간이 초과됐습니다.'));
           return;

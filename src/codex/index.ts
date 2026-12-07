@@ -29,7 +29,7 @@ function sandboxPolicyFor(mode: CodexSandboxMode): JsonObject {
 }
 
 type Pending = { timer: NodeJS.Timeout; resolve: (value: unknown) => void; reject: (error: Error) => void };
-type ActiveTurn = { threadId: string; turnId?: string; buffered: Progress[]; toolRequests: Array<{ id: RpcId; params: JsonObject }>; finalText?: string; missingPhase: boolean; finished: boolean; resolve: (value: TurnResult) => void; reject: (error: Error) => void };
+type ActiveTurn = { threadId: string; turnId?: string; buffered: Progress[]; toolRequests: Array<{ id: RpcId; params: JsonObject }>; finalText?: string; missingPhase: boolean; finished: boolean; touch?: () => void; resolve: (value: TurnResult) => void; reject: (error: Error) => void };
 const obj = (value: unknown): JsonObject => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {};
 const nonempty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 
@@ -80,6 +80,9 @@ export class CodexSession {
       throw error;
     }
   }
+  isAlive(): boolean {
+    return !this.ended && this.child.exitCode === null && this.child.signalCode === null;
+  }
   async listModels(): Promise<JsonObject> {
     return obj(await this.request('model/list', {}));
   }
@@ -126,10 +129,12 @@ export class CodexSession {
       this.bindingThread = false;
     }
   }
-  async runTurn(input: { text: string } | { toolOutput: ToolOutput }): Promise<TurnResult> {
+  async runTurn(input: { text: string } | { toolOutput: ToolOutput }, signal?: AbortSignal): Promise<TurnResult> {
     const threadId = this.threadId;
     if (!threadId) throw new Error('스레드를 먼저 연결해야 합니다.');
+    if (!this.isAlive()) throw new Error('App Server 연결이 닫혔습니다.');
     if (this.active) throw new Error('이미 진행 중인 턴이 있습니다.');
+    if (signal?.aborted) throw new Error('사용자 요청에 의해 취소되었습니다.');
     if ('text' in input ? !nonempty(input.text) : !nonempty(input.toolOutput.name)) throw new Error('턴 입력이 비어 있습니다.');
     const timeoutMs = this.options.timeoutMs ?? 300_000;
     let resolve!: (value: TurnResult) => void;
@@ -138,11 +143,32 @@ export class CodexSession {
     completed.catch(() => {});
     const active: ActiveTurn = { threadId, buffered: [], toolRequests: [], missingPhase: false, finished: false, resolve, reject };
     this.active = active;
-    const timer = setTimeout(() => {
-      this.fail(new Error('턴 응답 시간이 초과됐습니다. 접수 여부 확인이 필요합니다.'));
-      this.child.kill();
-    }, timeoutMs);
-    completed.finally(() => clearTimeout(timer)).catch(() => {});
+    let timer: NodeJS.Timeout | undefined;
+    const resetTimer = () => {
+      if (timer) clearTimeout(timer);
+      if (active.finished || this.ended) return;
+      timer = setTimeout(() => {
+        this.fail(new Error('턴 응답 시간이 초과됐습니다. 접수 여부 확인이 필요합니다.'));
+        try { this.child.stdin.end(); } catch {}
+        this.child.kill();
+      }, timeoutMs);
+    };
+    active.touch = resetTimer;
+    resetTimer();
+    const onAbort = () => {
+      if (active.finished) return;
+      if (active.turnId && !this.ended && this.child.stdin.writable) {
+        try { this.send({ id: this.nextId++, method: 'turn/interrupt', params: { threadId, turnId: active.turnId } }); } catch {}
+      }
+      this.fail(new Error('사용자 요청에 의해 취소되었습니다.'));
+      try { this.child.stdin.end(); } catch {}
+      try { this.child.kill(); } catch {}
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    completed.finally(() => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }).catch(() => {});
     try {
       const result = obj(await this.request('turn/start', {
         threadId, cwd: this.options.cwd, approvalPolicy: 'never', sandboxPolicy: sandboxPolicyFor(this.sandboxMode()),
@@ -154,14 +180,24 @@ export class CodexSession {
       const turnId = obj(result.turn).id;
       if (!nonempty(turnId)) throw new Error('턴 ID가 없습니다.');
       active.turnId = turnId;
+      resetTimer();
       for (const request of active.toolRequests) void this.serverRequest(request.id, 'item/tool/call', request.params);
       active.toolRequests = [];
       for (const event of active.buffered) this.turnEvent(active, event);
       active.buffered = [];
     } catch (error) {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       if (this.active === active) this.active = undefined;
+      if (signal?.aborted) {
+        const cancelErr = new Error('사용자 요청에 의해 취소되었습니다.');
+        this.fail(cancelErr);
+        try { this.child.stdin.end(); } catch {}
+        try { this.child.kill(); } catch {}
+        throw cancelErr;
+      }
       this.fail(new Error('턴 시작 결과 확인 필요'));
+      try { this.child.stdin.end(); } catch {}
       this.child.kill();
       // 접수 결과가 모호하므로 호출자가 자동 재전송하지 않도록 오류를 전달한다.
       throw error;
@@ -171,6 +207,8 @@ export class CodexSession {
       if (result.status !== 'needs_final_answer') return result;
       return await this.recoverFinalAnswer(result);
     } finally {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       if (this.active === active) this.active = undefined;
     }
   }
@@ -207,11 +245,14 @@ export class CodexSession {
   }
   private request(method: string, params: JsonObject): Promise<unknown> {
     const id = this.nextId++;
+    const rpcTimeoutMs = method === 'initialize'
+      ? Math.max(10_000, this.options.timeoutMs ?? 300_000)
+      : (this.options.timeoutMs ?? 300_000);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.fail(new Error(method + ' 응답 시간이 초과됐습니다. 접수 여부 확인이 필요합니다.'));
         this.child.kill();
-      }, this.options.timeoutMs ?? 300_000);
+      }, rpcTimeoutMs);
       this.pending.set(id, { timer, resolve, reject });
       try { this.send({ id, method, params }); } catch (error) { this.pending.delete(id); clearTimeout(timer); reject(error); }
     });
@@ -245,6 +286,7 @@ export class CodexSession {
     }
   }
   private async serverRequest(id: RpcId, method: string, params: JsonObject): Promise<void> {
+    this.active?.touch?.();
     try {
       if (method === 'item/tool/call' && this.active && !this.active.turnId) {
         this.active.toolRequests.push({ id, params });
@@ -253,14 +295,18 @@ export class CodexSession {
       let result: unknown;
       if (method === 'item/tool/call' && this.options.onToolCall && this.active && !this.active.finished && params.threadId === this.threadId && params.turnId === this.active.turnId) {
         result = await this.options.onToolCall(params);
+        this.active?.touch?.();
       } else if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
         this.options.onProgress?.({ method, params });
         result = { decision: 'decline' };
+      } else if (method === 'item/permissions/requestApproval') {
+        this.options.onProgress?.({ method, params });
+        result = { permissions: {} };
       } else {
-        this.send({ id, error: { code: -32601, message: 'Unsupported request' } });
+        if (!this.ended) this.send({ id, error: { code: -32601, message: 'Unsupported request' } });
         return;
       }
-      this.send({ id, result });
+      if (!this.ended) this.send({ id, result });
     } catch (error) {
       if (!this.ended) this.send({ id, error: { code: -32603, message: error instanceof Error ? error.message : 'Request failed' } });
     }
@@ -270,6 +316,7 @@ export class CodexSession {
     const turn = obj(params.turn);
     const eventTurnId = event.method === 'turn/completed' || event.method === 'turn/started' ? turn.id : params.turnId;
     if (active.finished || params.threadId !== active.threadId || eventTurnId !== active.turnId) return;
+    active.touch?.();
     this.options.onProgress?.(event);
     if (event.method === 'item/completed') {
       const item = obj(params.item);

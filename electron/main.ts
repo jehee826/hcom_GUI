@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import type { CodexSandboxMode } from '../src/codex/index.ts';
 import { ProjectManager } from '../src/runtime/index.ts';
 import { startGuiServer, type GuiServerHandle } from '../src/server/index.ts';
@@ -17,7 +17,6 @@ const ICON_PATH = existsSync(resolve(DIST_DIR, 'assets', 'icon.png'))
   : resolve(DIST_DIR, '..', 'build', 'icon.png');
 
 let mainWindow: BrowserWindow | null = null;
-let tray: Tray | null = null;
 let manager: ProjectManager | null = null;
 let serverHandle: GuiServerHandle | null = null;
 let isQuitting = false;
@@ -46,7 +45,7 @@ function parseWorkerSettings(): Record<string, unknown> | undefined {
 
 function resolveCodexModel(): string | undefined {
   const raw = process.env.HCOM_GUI_MODEL;
-  if (raw === undefined) return 'gpt-6.1-sol';
+  if (raw === undefined) return undefined;
   const trimmed = raw.trim();
   if (!trimmed || trimmed === 'default' || trimmed === 'auto') return undefined;
   return trimmed;
@@ -82,10 +81,6 @@ async function shutdownAndExit(code = 0): Promise<void> {
       try {
         if (serverHandle) await serverHandle.close();
       } catch {}
-      try {
-        tray?.destroy();
-        tray = null;
-      } catch {}
     })();
   }
   await shutdownPromise;
@@ -120,19 +115,6 @@ async function promptAndRunInstallerUpdate(): Promise<{ launched: boolean; cance
   }
 }
 
-function createTray(): void {
-  const image = existsSync(ICON_PATH) ? nativeImage.createFromPath(ICON_PATH) : nativeImage.createEmpty();
-  tray = new Tray(image);
-  tray.setToolTip(`hcom_gui v${app.getVersion()}`);
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'hcom_gui 창 열기', click: () => showMainWindow() },
-    { label: '최신 설치 파일(.exe)로 업데이트', click: () => { void promptAndRunInstallerUpdate(); } },
-    { type: 'separator' },
-    { label: '완전 종료', click: () => { void shutdownAndExit(0); } },
-  ]));
-  tray.on('double-click', () => showMainWindow());
-}
-
 function createWindow(baseUrl: string): BrowserWindow {
   const win = new BrowserWindow({
     width: 1340,
@@ -159,7 +141,7 @@ function createWindow(baseUrl: string): BrowserWindow {
   win.on('close', event => {
     if (!isQuitting) {
       event.preventDefault();
-      win.hide();
+      void shutdownAndExit(0);
     }
   });
 
@@ -220,7 +202,6 @@ async function startApp(): Promise<void> {
   ipcMain.handle('hcomGui:pickInstallerAndUpdate', async () => promptAndRunInstallerUpdate());
 
   mainWindow = createWindow(serverHandle.baseUrl);
-  createTray();
 
   const testInfoFile = process.env.HCOM_GUI_TEST_INFO_FILE?.trim();
   if (testInfoFile) {
@@ -245,7 +226,7 @@ if (!gotSingleInstanceLock) {
   app.on('second-instance', () => showMainWindow());
   app.on('before-quit', () => { isQuitting = true; });
   app.on('window-all-closed', () => {
-    // 트레이 상주 모드에서는 창이 닫혀도 백엔드를 유지한다.
+    if (!isQuitting) void shutdownAndExit(0);
   });
   process.on('SIGINT', () => { void shutdownAndExit(0); });
   process.on('SIGTERM', () => { void shutdownAndExit(0); });

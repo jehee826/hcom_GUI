@@ -129,9 +129,7 @@ class SimHcomClient implements HcomClient {
     return item ? { projectId: this.scope.projectId, ...item } : undefined;
   }
   async settleWorker(): Promise<boolean> { return true; }
-  async clearBannerOverlay(): Promise<boolean> { return false; }
   async readTerminal(): Promise<TerminalState> { return { ready: true, promptEmpty: true, inputText: '', lines: ['>'] }; }
-  async clearJammedInput(): Promise<boolean> { return false; }
   async send(sender: Participant, target: Participant, text: string): Promise<Receipt> {
     const eventId = this.backend.nextEventId++;
     this.backend.recordAndEmit({
@@ -266,7 +264,7 @@ test('1차 회신이 부족하면 같은 요청 안에서 2차 재지시 후 검
       const first = await callTool('delegate_work', { workerId, task: '1차 구현과 테스트 실행' });
       assert.match(first, /1차/);
       const blockedDup = await callTool('delegate_work', { workerId, task: '중복 동시 위임' });
-      assert.match(blockedDup, /한 턴에는 한 워커/);
+      assert.match(blockedDup, /한 턴에 같은 워커/);
       return '1차 위임 전송';
     }
       if (input.toolOutput.output.includes('테스트 누락')) {
@@ -461,12 +459,20 @@ test('시간 초과(timed_out), 취소(cancelled), 실패(failed)를 명확히 �
     const snap = manager.registerProject('C:\\sim\\a', { name: 'Alpha' });
     await manager.startProject(snap.project.projectId);
 
-    // 1. 시간 초과 -> timed_out
-    const timedOut = await manager.submitRequest(snap.project.projectId, 'req-timeout', '회신 없는 작업');
-    assert.equal(timedOut.status, 'timed_out');
-    assert.match(timedOut.error ?? '', /시간 초과/);
+    // 1. 워커 직접 메시지 시간 초과 -> timed_out
+    const defaultWorkerId = snap.workers[0]!.workerId;
+    const directTimedOut = await manager.sendDirectWorkerMessage(snap.project.projectId, defaultWorkerId, 'req-direct-timeout', '직접 회신 없는 작업');
+    assert.equal(directTimedOut.request.status, 'timed_out');
+    assert.match(directTimedOut.request.error ?? '', /시간 초과/);
 
-    // 2. 진행 중 취소 -> cancelled
+    // 2. 오케스트레이터 위임 중 워커 시간 초과 -> 위임은 timed_out 기록, 오케스트레이터가 통지를 받고 직접 완수
+    const recoveredAfterTimeout = await manager.submitRequest(snap.project.projectId, 'req-timeout', '회신 없는 작업');
+    assert.equal(recoveredAfterTimeout.status, 'completed');
+    assert.equal(recoveredAfterTimeout.finalText, '완료');
+    const timeoutDels = manager.listDelegations(snap.project.projectId, 'req-timeout');
+    assert.equal(timeoutDels[0]?.status, 'timed_out');
+
+    // 3. 진행 중 취소 -> cancelled
     const cancelPromise = manager.submitRequest(snap.project.projectId, 'req-cancel', '취소할 작업');
     await new Promise(r => setTimeout(r, 35));
     await manager.cancelRequest(snap.project.projectId, 'req-cancel');

@@ -7,7 +7,6 @@ import { defaultAgyCandidates, resolveExecutable } from '../server/diagnostics.t
 import type { SessionTokenUsage } from '../server/usage.ts';
 import {
   HcomAdapter,
-  isJammedTerminal,
   isWorkerReply,
   type ActiveParticipant,
   type HcomEvent,
@@ -53,7 +52,8 @@ import { KeyedLock } from './locks.ts';
 export interface CodexClient {
   startThread(): Promise<string>;
   resumeThread(threadId: string): Promise<string>;
-  runTurn(input: { text: string } | { toolOutput: ToolOutput }): Promise<TurnResult>;
+  runTurn(input: { text: string } | { toolOutput: ToolOutput }, signal?: AbortSignal): Promise<TurnResult>;
+  isAlive?(): boolean;
   setRuntimeConfig?(patch: { model?: string | null; effort?: string | null; serviceTier?: string | null; sandbox?: CodexSandboxMode }): void;
   close(): Promise<void>;
 }
@@ -73,12 +73,10 @@ export interface HcomClient {
   listParticipants(): Promise<ActiveParticipant[]>;
   getStoppedWorker(name: string): Promise<StoppedParticipant | undefined>;
   settleWorker(name: string, timeoutMs?: number, engine?: AiEngine): Promise<boolean>;
-  clearBannerOverlay(name: string, initialTerm?: TerminalState): Promise<boolean>;
   readTerminal(name: string): Promise<TerminalState>;
   injectInput?(name: string, text: string): Promise<void>;
   readTranscript?(name: string, last?: number): Promise<unknown>;
   listEvents?(last?: number): Promise<HcomEvent[]>;
-  clearJammedInput(name: string, requestId: number, initialTerm?: TerminalState): Promise<boolean>;
   send(sender: Participant, target: Participant, text: string): Promise<Receipt>;
   follow(afterId: number, onEvent: (event: HcomEvent) => void, onError: (error: Error) => void): () => Promise<void>;
 }
@@ -142,6 +140,7 @@ export interface UpdateCodexSettingsInput {
 }
 
 export interface ProjectEventDelta {
+  readonly project?: ProjectRecord;
   readonly codex?: CodexSessionRecord;
   readonly worker?: WorkerRecord;
   readonly request?: RequestRecord;
@@ -154,6 +153,7 @@ export interface EnrichedProjectEvent extends ProjectEventRecord {
 }
 
 export interface UpdateWorkerSettingsInput {
+  readonly name?: string;
   readonly aiEngine?: AiEngine;
   readonly model?: string | null;
   readonly reasoningEffort?: string | null;
@@ -186,7 +186,8 @@ interface ActiveRequestState {
   readonly requestId: string;
   round: number;
   readonly abortController: AbortController;
-  delegation?: PendingDelegation;
+  readonly delegatingWorkerIds: Set<string>;
+  delegations: PendingDelegation[];
   pendingQuestion?: PendingUserQuestion;
 }
 
@@ -234,58 +235,65 @@ interface ProjectRuntime {
   codexCwd?: string;
   codexEngine?: AiEngine;
   codexParticipant?: Participant;
+  codexParticipantVerifiedAt?: number;
   readonly launches: Map<string, WorkerLaunch>;
   readonly bindings: Map<string, WorkerBinding>;
   readonly events: HcomEvent[];
   readonly eventWaiters: Set<() => void>;
-  readonly warmUpPromises: Set<Promise<void>>;
   participantsCache?: { items: ActiveParticipant[]; cachedAt: number };
   eventError?: Error;
   stopFollow?: () => Promise<void>;
+  followReconnectTimer?: NodeJS.Timeout;
+  followFailures?: number;
   activeRequest?: ActiveRequestState;
   reconciled: boolean;
 }
 
-const delegateTools: DynamicTool[] = [
-  {
-    type: 'function',
-    name: 'list_workers',
-    description: '현재 프로젝트의 hcom_gui 관리 워커(Antigravity/Codex) 목록과 AI 종류·상태·모델·권한을 조회한다. 셸에서 agy/codex/hcom list를 직접 실행하지 말고 반드시 이 도구로 워커를 확인한다.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    type: 'function',
-    name: 'delegate_work',
-    description: '현재 프로젝트의 hcom_gui 관리 워커 한 명에게 hcom으로 작업을 위임하거나 검수 후 보완 재지시를 보낸다. 한 턴에는 한 워커에게 하나씩만 전달하며, 셸에서 agy/codex/hcom을 직접 호출하지 말고 반드시 이 도구를 사용한다.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workerId: { type: 'string', description: '위임할 현재 프로젝트 소속 워커 ID' },
-        task: { type: 'string', description: '워커에게 전달할 작업 또는 보완 재지시 내용' },
-      },
-      required: ['workerId', 'task'],
-      additionalProperties: false,
+function buildDelegateTools(workers: readonly WorkerRecord[]): DynamicTool[] {
+  const roster = workers.length > 0
+    ? workers.map(w => `${w.name}(workerId=${w.workerId}, AI=${w.aiEngine}${w.model ? `, model=${w.model}` : ''})`).join(', ')
+    : '없음';
+  return [
+    {
+      type: 'function',
+      name: 'list_workers',
+      description: `현재 프로젝트의 워커(Antigravity/Codex) 목록과 실시간 상태를 조회한다. 등록된 워커: [${roster}]. 워커 위임은 선택 사항이며 오케스트레이터가 직접 모든 작업을 완수할 수 있다.`,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
-  },
-  {
-    type: 'function',
-    name: 'ask_user',
-    description: '원격 저장소 유무 확인, 요구사항·설계 선택, 권한 판단 등 사용자 확인이 필요할 때 일반 텍스트로 턴을 끝내지 말고 반드시 이 도구를 호출해 질문을 표시하고 답변을 대기한다. 사용자가 답변하면 같은 요청에서 이어서 진행한다.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        question: { type: 'string', description: '사용자에게 확인할 구체적 질문' },
-        options: {
-          type: 'array',
-          items: { type: 'string' },
-          description: '선택지가 있을 때 제시할 짧은 후보 목록(선택)',
+    {
+      type: 'function',
+      name: 'delegate_work',
+      description: `현재 프로젝트 워커에게 hcom으로 작업을 위임한다(선택 사항). 오케스트레이터가 직접 처리할 수 있는 일은 위임 없이 완수해도 되며, 병렬 분업이나 다른 AI 활용이 유리하다고 판단할 때만 자율적으로 사용한다. 서로 다른 워커에게 병렬 호출이 가능하고 정지(stopped) 워커도 호출 시 자동 시작된다. 등록된 워커: [${roster}] (최신 목록은 list_workers로 확인 가능).`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          workerId: { type: 'string', description: '위임할 현재 프로젝트 소속 워커 ID' },
+          task: { type: 'string', description: '워커에게 전달할 작업 내용' },
         },
+        required: ['workerId', 'task'],
+        additionalProperties: false,
       },
-      required: ['question'],
-      additionalProperties: false,
     },
-  },
-];
+    {
+      type: 'function',
+      name: 'ask_user',
+      description: '요구사항이나 설계 선택 등 사용자의 명시적 판단이 꼭 필요할 때 질문을 표시하고 답변을 기다린다. 답변이 도착하면 같은 요청에서 이어서 진행한다.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: '사용자에게 확인할 구체적 질문' },
+          options: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '선택지가 있을 때 제시할 짧은 후보 목록(선택)',
+          },
+        },
+        required: ['question'],
+        additionalProperties: false,
+      },
+    },
+  ];
+}
 
 function mapHcomWorkerStatus(status: string): WorkerSessionStatus {
   if (status === 'blocked') return 'needs_attention';
@@ -376,6 +384,130 @@ export class ProjectManager {
     return this.getProjectSnapshot(projectId);
   }
 
+  renameProject(projectId: string, name: string): ProjectSnapshot {
+    const updated = this.store.updateProject(projectId, { name });
+    this.emitEvent(projectId, 'project.renamed', { name: updated.name });
+    return this.getProjectSnapshot(projectId);
+  }
+
+  async assignProjectFolder(projectId: string, folderPath: string): Promise<ProjectSnapshot> {
+    const project = this.requireProject(projectId);
+    if (
+      this.store.hasActiveRequest(projectId)
+      || this.store.hasActiveDelegation(projectId)
+      || this.store.listWorkers(projectId).some(w => w.status === 'working' || w.status === 'starting')
+    ) {
+      throw new Error('진행 중인 작업이 끝난 뒤 작업 폴더를 변경할 수 있습니다.');
+    }
+
+    const info = this.git.resolveProject(folderPath);
+    const gitSnap = this.git.readSnapshot(info.rootPath);
+    const sameFolder = normalizePathKey(project.rootPath) === normalizePathKey(info.rootPath);
+    if (sameFolder) {
+      this.store.updateProject(projectId, {
+        rootPath: info.rootPath,
+        gitCommonDir: info.gitCommonDirKey,
+        gitCommonDirRaw: info.gitCommonDir,
+      });
+      this.store.updateHandoff(projectId, {
+        branchStatus: gitSnap.branchStatus,
+        commitStatus: gitSnap.commitStatus,
+      });
+      this.emitEvent(projectId, 'handoff.updated', { rootPath: info.rootPath });
+      return this.getProjectSnapshot(projectId);
+    }
+
+    const dupByCommon = info.gitCommonDirKey ? this.store.findProjectByCommonDir(info.gitCommonDirKey) : undefined;
+    const dupByRoot = this.store.findProjectByRootPath(info.rootPath);
+    const conflict = dupByCommon && dupByCommon.projectId !== projectId
+      ? dupByCommon
+      : (dupByRoot && dupByRoot.projectId !== projectId ? dupByRoot : undefined);
+    if (conflict) {
+      throw new Error(`이미 같은 프로젝트 폴더가 등록되어 있습니다 (${conflict.name}, projectId=${conflict.projectId}).`);
+    }
+
+    const runtime = this.runtimes.get(projectId);
+    if (runtime) {
+      for (const worker of this.store.listWorkers(projectId)) {
+        if (worker.status === 'ready' || worker.status === 'needs_attention' || worker.hcomName) {
+          await this.stopWorker(projectId, worker.workerId).catch(() => {});
+        }
+      }
+      await this.detachProject(projectId);
+    }
+
+    this.store.updateProject(projectId, {
+      rootPath: info.rootPath,
+      gitCommonDir: info.gitCommonDirKey,
+      gitCommonDirRaw: info.gitCommonDir,
+      resetSessionsForFolder: true,
+    });
+    this.store.updateHandoff(projectId, {
+      branchStatus: gitSnap.branchStatus,
+      commitStatus: gitSnap.commitStatus,
+    });
+    this.emitEvent(projectId, 'project.folder_assigned', { rootPath: info.rootPath });
+    this.emitEvent(projectId, 'handoff.updated', { rootPath: info.rootPath });
+    return this.getProjectSnapshot(projectId);
+  }
+
+  async resetProjectSession(projectId: string): Promise<ProjectSnapshot> {
+    this.requireProject(projectId);
+    if (this.store.hasActiveRequest(projectId) || this.store.hasActiveDelegation(projectId)) {
+      throw new Error('진행 중인 작업이 끝난 뒤 새 대화를 시작할 수 있습니다.');
+    }
+    const runtime = this.runtimes.get(projectId);
+    if (runtime) {
+      if (runtime.codex) {
+        await runtime.codex.close().catch(() => {});
+        runtime.codex = undefined;
+        runtime.codexCwd = undefined;
+        runtime.codexEngine = undefined;
+      }
+      if (runtime.codexParticipant) {
+        await runtime.hcom.stopCodex(runtime.codexParticipant).catch(() => {});
+        runtime.codexParticipant = undefined;
+        runtime.codexParticipantVerifiedAt = undefined;
+      }
+    }
+    this.store.resetCodexSessionThread(projectId);
+    this.tokenUsageByProject.delete(projectId);
+    this.emitEvent(projectId, 'codex.session_reset', { projectId });
+    return this.getProjectSnapshot(projectId);
+  }
+
+  async deleteProject(projectId: string): Promise<{ deletedProjectId: string; nextSelectedProjectId: string | null }> {
+    this.requireProject(projectId);
+    if (
+      this.store.hasActiveRequest(projectId)
+      || this.store.hasActiveDelegation(projectId)
+      || this.store.listWorkers(projectId).some(w => w.status === 'working' || w.status === 'starting')
+    ) {
+      throw new Error('진행 중인 작업이 끝난 뒤 프로젝트를 삭제할 수 있습니다.');
+    }
+    const runtime = this.runtimes.get(projectId);
+    if (runtime) {
+      for (const worker of this.store.listWorkers(projectId)) {
+        if (worker.status === 'ready' || worker.status === 'needs_attention' || worker.hcomName) {
+          await this.stopWorker(projectId, worker.workerId).catch(() => {});
+        }
+      }
+      if (runtime.codexParticipant) {
+        await runtime.hcom.stopCodex(runtime.codexParticipant).catch(() => {});
+        runtime.codexParticipant = undefined;
+      }
+      await this.detachProject(projectId);
+    }
+    for (const key of [...this.requestProgress.keys()]) {
+      if (key.startsWith(`${projectId}:`)) this.requestProgress.delete(key);
+    }
+    for (const key of [...this.workerProgress.keys()]) {
+      if (key.startsWith(`${projectId}:`)) this.workerProgress.delete(key);
+    }
+    this.tokenUsageByProject.delete(projectId);
+    return this.store.deleteProject(projectId);
+  }
+
   listProjects(): ProjectSnapshot[] {
     const selectedId = this.store.getSelectedProjectId();
     return this.store.listProjects().map(project => ({
@@ -448,6 +580,7 @@ export class ProjectManager {
 
   private buildEventDelta(projectId: string, kind: string, payload: Record<string, unknown>): ProjectEventDelta | undefined {
     const delta: {
+      project?: ProjectRecord;
       codex?: CodexSessionRecord;
       worker?: WorkerRecord;
       request?: RequestRecord;
@@ -458,6 +591,10 @@ export class ProjectManager {
     const requestId = typeof payload.requestId === 'string' ? payload.requestId : undefined;
     const workerId = typeof payload.workerId === 'string' ? payload.workerId : undefined;
 
+    if (kind.startsWith('project.')) {
+      const project = this.store.getProject(projectId);
+      if (project) delta.project = project;
+    }
     if (kind.startsWith('request.') && requestId) {
       const req = this.store.getRequest(projectId, requestId);
       if (req) {
@@ -471,11 +608,11 @@ export class ProjectManager {
       const worker = this.store.getWorker(projectId, workerId);
       if (worker) delta.worker = worker;
     }
-    if (kind.startsWith('codex.') || kind === 'project.stopped') {
+    if (kind.startsWith('codex.') || kind === 'project.stopped' || kind === 'project.folder_assigned') {
       const codex = this.store.getCodexSession(projectId);
       if (codex) delta.codex = codex;
     }
-    if (kind === 'handoff.updated') {
+    if (kind === 'handoff.updated' || kind === 'project.folder_assigned') {
       const handoff = this.store.getHandoff(projectId);
       if (handoff) delta.handoff = handoff;
     }
@@ -498,6 +635,10 @@ export class ProjectManager {
     if (!list) {
       list = [];
       this.requestProgress.set(key, list);
+      if (this.requestProgress.size > 30) {
+        const oldestKey = this.requestProgress.keys().next().value;
+        if (oldestKey && oldestKey !== key) this.requestProgress.delete(oldestKey);
+      }
     }
     const last = list.at(-1);
     if (mergeSameKind && last && last.source === entry.source && last.kind === entry.kind) {
@@ -518,6 +659,10 @@ export class ProjectManager {
     const prevAt = this.lastLiveEmitAt.get(throttleKey) ?? 0;
     if (mergeSameKind && now - prevAt < 80) return;
     this.lastLiveEmitAt.set(throttleKey, now);
+    if (this.lastLiveEmitAt.size > 60) {
+      const oldestThrottle = this.lastLiveEmitAt.keys().next().value;
+      if (oldestThrottle && oldestThrottle !== throttleKey) this.lastLiveEmitAt.delete(oldestThrottle);
+    }
     const currentEntry = list.at(-1)!;
     const liveEvent: LiveProgressEvent = {
       projectId,
@@ -731,12 +876,19 @@ export class ProjectManager {
   }
 
   private snapshotRequestProgress(projectId: string, requestId: string): ProgressLogEntry[] {
-    const mem = this.requestProgress.get(`${projectId}:${requestId}`);
+    const key = `${projectId}:${requestId}`;
+    const mem = this.requestProgress.get(key);
     if (!mem || mem.length === 0) return this.store.getRequest(projectId, requestId)?.progressSummary ?? [];
-    return mem.slice(-40).map(entry => ({
+    const snapshot = mem.slice(-40).map(entry => ({
       ...entry,
       ...(entry.detail && entry.detail.length > 1500 ? { detail: `${entry.detail.slice(0, 1500)}…` } : {}),
     }));
+    this.lastLiveEmitAt.delete(`req:${key}`);
+    if (this.requestProgress.size > 40) {
+      const oldestKey = this.requestProgress.keys().next().value;
+      if (oldestKey && oldestKey !== key) this.requestProgress.delete(oldestKey);
+    }
+    return snapshot;
   }
 
   async switchOrchestratorEngine(projectId: string, nextEngine: AiEngine): Promise<CodexSessionRecord> {
@@ -760,6 +912,7 @@ export class ProjectManager {
       if (runtime?.codexParticipant) {
         await runtime.hcom.stopCodex(runtime.codexParticipant).catch(() => {});
         runtime.codexParticipant = undefined;
+        runtime.codexParticipantVerifiedAt = undefined;
       }
       const outgoingLastSeen = this.latestCompletedOrchestratorRequestId(projectId);
       const updated = this.store.updateCodexSession(projectId, {
@@ -809,13 +962,18 @@ export class ProjectManager {
   async updateWorkerSettings(projectId: string, workerId: string, input: UpdateWorkerSettingsInput): Promise<WorkerRecord> {
     this.requireProject(projectId);
     const before = this.assertWorkerBelongsToProject(projectId, workerId);
+    const nextName = input.name !== undefined ? input.name.trim() : undefined;
+    if (input.name !== undefined && !nextName) {
+      throw new Error('워커 이름이 비어 있습니다.');
+    }
     const engineChanging = input.aiEngine !== undefined && input.aiEngine !== before.aiEngine;
     if (engineChanging) {
       const runtime = this.runtimes.get(projectId);
       const activeReq = runtime?.activeRequest;
       const activeTargetsThisWorker = Boolean(
         activeReq && (
-          activeReq.delegation?.worker.workerId === workerId
+          activeReq.delegations.some(d => d.worker.workerId === workerId)
+          || activeReq.delegatingWorkerIds.has(workerId)
           || this.store.getRequest(projectId, activeReq.requestId)?.targetWorkerId === workerId
         ),
       );
@@ -827,6 +985,7 @@ export class ProjectManager {
         await this.stopWorker(projectId, workerId);
       }
       const switched = this.store.updateWorker(projectId, workerId, {
+        ...(nextName !== undefined ? { name: nextName } : {}),
         aiEngine: input.aiEngine,
         ...(input.model !== undefined ? { model: input.model?.trim() || null } : {}),
         ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort?.trim() || null } : {}),
@@ -834,6 +993,7 @@ export class ProjectManager {
       });
       this.emitEvent(projectId, 'worker.settings_updated', {
         workerId,
+        name: switched.name,
         aiEngine: switched.aiEngine,
         model: switched.model,
         reasoningEffort: switched.reasoningEffort,
@@ -846,6 +1006,7 @@ export class ProjectManager {
     }
 
     const updated = this.store.updateWorker(projectId, workerId, {
+      ...(nextName !== undefined ? { name: nextName } : {}),
       ...(input.model !== undefined ? { model: input.model?.trim() || null } : {}),
       ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort?.trim() || null } : {}),
       ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
@@ -856,6 +1017,7 @@ export class ProjectManager {
     }
     this.emitEvent(projectId, 'worker.settings_updated', {
       workerId,
+      name: updated.name,
       aiEngine: updated.aiEngine,
       model: updated.model,
       reasoningEffort: updated.reasoningEffort,
@@ -1061,6 +1223,7 @@ export class ProjectManager {
       worker = this.store.updateWorker(projectId, workerId, { status: 'starting', lastError: null });
       this.emitEvent(projectId, 'worker.status', { workerId, status: 'starting' });
       let launch: WorkerLaunch | undefined;
+      let launchedFresh = false;
       try {
         const settingsPath = this.workerSettingsPathFor(projectId, worker);
         if (worker.aiEngine === 'agy') {
@@ -1080,30 +1243,39 @@ export class ProjectManager {
         };
         if (worker.conversationId && worker.hcomName) {
           this.assertConversationUnowned(projectId, workerId, worker.conversationId);
-          const stopped = await runtime.hcom.getStoppedWorker(worker.hcomName);
-          if (!stopped || stopped.sessionId !== worker.conversationId) {
-            throw new Error(`중지된 워커의 저장된 대화 ID를 확인할 수 없습니다 (${worker.hcomName}).`);
+          const stopped = await runtime.hcom.getStoppedWorker(worker.hcomName).catch(() => undefined);
+          if (stopped && stopped.sessionId === worker.conversationId) {
+            const binding: WorkerBinding = {
+              projectId,
+              name: worker.hcomName,
+              sessionId: worker.conversationId,
+              status: 'stopped',
+              tool: stopped.tool,
+              directory: stopped.directory,
+              hooksBound: true,
+              processBound: true,
+              evidence: 'hcom-managed-binding',
+            };
+            try {
+              launch = await runtime.hcom.resumeWorker(binding, launchOpts);
+            } catch {
+              // 저장된 중지 세션 재개가 불가하면 새 워커 세션으로 깔끔히 폴백해 영구 고착을 막는다.
+              launch = await runtime.hcom.launchWorker(launchOpts);
+              launchedFresh = true;
+            }
+          } else {
+            launch = await runtime.hcom.launchWorker(launchOpts);
+            launchedFresh = true;
           }
-          const binding: WorkerBinding = {
-            projectId,
-            name: worker.hcomName,
-            sessionId: worker.conversationId,
-            status: 'stopped',
-            tool: stopped.tool,
-            directory: stopped.directory,
-            hooksBound: true,
-            processBound: true,
-            evidence: 'hcom-managed-binding',
-          };
-          launch = await runtime.hcom.resumeWorker(binding, launchOpts);
         } else {
           launch = await runtime.hcom.launchWorker(launchOpts);
+          launchedFresh = true;
         }
         runtime.launches.set(workerId, launch);
         await this.prepareWorkerLaunch(runtime.hcom, launch, worker.aiEngine);
       } catch (error) {
         if (launch) {
-          await runtime.hcom.stopLaunch(launch, worker.conversationId ?? undefined, worker.cwd).catch(() => {});
+          await runtime.hcom.stopLaunch(launch, launchedFresh ? undefined : (worker.conversationId ?? undefined), worker.cwd).catch(() => {});
           runtime.launches.delete(workerId);
         }
         const message = error instanceof Error ? error.message : String(error);
@@ -1114,9 +1286,9 @@ export class ProjectManager {
       }
 
       const active = (await runtime.hcom.listParticipants()).find(item => item.name === launch.name);
-      let conversationId = worker.conversationId;
+      let conversationId = launchedFresh ? null : worker.conversationId;
       if (active?.hooksBound && active.sessionId) {
-        if (worker.conversationId && active.sessionId !== worker.conversationId) {
+        if (!launchedFresh && worker.conversationId && active.sessionId !== worker.conversationId) {
           const reason = '재개된 워커의 대화 ID가 저장된 ID와 다릅니다.';
           this.store.updateWorker(projectId, workerId, { status: 'needs_attention', lastError: reason });
           throw new Error(reason);
@@ -1157,7 +1329,12 @@ export class ProjectManager {
       const launch = runtime.launches.get(workerId);
 
       if (binding) {
-        await runtime.hcom.stopWorker(binding);
+        try {
+          await runtime.hcom.stopWorker(binding);
+        } catch (stopErr) {
+          const stillActive = (await runtime.hcom.listParticipants().catch(() => [])).some(p => p.name === binding.name);
+          if (stillActive) throw stopErr;
+        }
       } else if (worker.hcomName && worker.conversationId) {
         const current = await runtime.hcom.probeWorker(worker.hcomName, worker.cwd).catch(() => undefined);
         if (current) await runtime.hcom.stopWorker(current);
@@ -1174,7 +1351,11 @@ export class ProjectManager {
       const activeReq = runtime.activeRequest;
       if (activeReq) {
         const reqRecord = this.store.getRequest(projectId, activeReq.requestId);
-        if (activeReq.delegation?.worker.workerId === workerId || reqRecord?.targetWorkerId === workerId) {
+        if (
+          activeReq.delegations.some(d => d.worker.workerId === workerId)
+          || activeReq.delegatingWorkerIds.has(workerId)
+          || reqRecord?.targetWorkerId === workerId
+        ) {
           activeReq.abortController.abort();
         }
       }
@@ -1447,13 +1628,20 @@ export class ProjectManager {
     const completed = await this.locks.run(`request:${projectId}`, async () => {
       let runtime: ProjectRuntime | undefined;
       try {
+        const abortController = new AbortController();
+        if (this.store.getRequest(projectId, requestId)?.status === 'cancelled') {
+          throw new RequestCancelledError();
+        }
         runtime = await this.ensureRuntime(projectId);
+        runtime.activeRequest = { requestId, round: 1, abortController, delegations: [], delegatingWorkerIds: new Set() };
         const worker = this.assertWorkerBelongsToProject(projectId, workerId);
         const beforeWorkStats = captureWorkingTreeStats(worker.cwd);
         const readyWorker = await this.ensureWorkerLiveForSend(projectId, runtime, worker);
+        if (abortController.signal.aborted || this.store.getRequest(projectId, requestId)?.status === 'cancelled') {
+          throw new RequestCancelledError();
+        }
         if (!readyWorker.hcomName) throw new Error('워커가 hcom에 등록되지 않았습니다.');
 
-        const sender = await this.ensureCodexParticipant(projectId, runtime);
         const target: Participant = {
           projectId,
           name: readyWorker.hcomName,
@@ -1461,12 +1649,9 @@ export class ProjectManager {
           tool: readyWorker.aiEngine,
           status: readyWorker.status,
         };
-        const abortController = new AbortController();
-        runtime.activeRequest = { requestId, round: 1, abortController };
 
         this.store.updateWorker(projectId, workerId, { status: 'working', lastError: null });
-        const wireTask = this.formatDelegationWireTask(prompt, sender.name);
-        const receipt = await runtime.hcom.send(sender, target, wireTask);
+        const { sender, receipt } = await this.sendTaskWithRetry(projectId, runtime, target, prompt);
         const delegation = this.store.createDelegation({
           projectId,
           requestId,
@@ -1540,46 +1725,62 @@ export class ProjectManager {
         return req;
       }
       const delegations = this.store.listDelegations(projectId, requestId);
-      const latest = delegations.at(-1);
-      if (!latest) return req;
-
+      if (delegations.length === 0) return req;
+      const latestRound = Math.max(...delegations.map(d => d.round));
+      const roundDels = delegations.filter(d => d.round === latestRound && !d.reviewedAt);
       // 이미 검수 완료된 회신이면 중복 실행하지 않는다.
-      if (latest.reviewedAt) return this.store.getRequest(projectId, requestId)!;
+      if (roundDels.length === 0) return this.store.getRequest(projectId, requestId)!;
 
       const runtime = await this.ensureRuntime(projectId, true);
-      const worker = this.store.getWorker(projectId, latest.workerId);
-      if (!worker || !worker.hcomName) {
-        return this.store.updateRequest(projectId, requestId, {
-          status: 'needs_verification',
-          error: '재접속 복구 중 대상 워커의 hcom 참가자 정보를 찾지 못했습니다.',
-        });
+      const sentDels = roundDels.filter(d => d.status === 'sent' && d.requestEventId !== null);
+      const repliedDels = roundDels.filter(d => d.status === 'replied' && d.replyEventId !== null);
+
+      // 이미 같은 라운드의 모든 회신이 저장되었으나 검수 턴이 끝나지 않은 경우 바로 검수 턴으로 이어간다.
+      if (sentDels.length === 0 && repliedDels.length > 0) {
+        const replyItems: Array<{ workerName: string; round: number; summaryText: string }> = [];
+        for (const del of repliedDels) {
+          const worker = this.store.getWorker(projectId, del.workerId);
+          if (!worker) {
+            return this.store.updateRequest(projectId, requestId, {
+              status: 'needs_verification',
+              error: '재접속 복구 중 대상 워커 정보를 찾지 못했습니다.',
+            });
+          }
+          const summary = del.summaryText ?? summarizeWorkerReplyForCodex(del.replyText ?? '');
+          replyItems.push({ workerName: worker.name, round: del.round, summaryText: summary });
+        }
+        const reviewInput = this.buildBatchReviewTurnInput(replyItems);
+        return this.runCodexRequestLoop(projectId, requestId, reviewInput, repliedDels);
       }
 
-      // 이미 회신이 저장되었으나 검수 턴이 끝나지 않은 경우 바로 검수 턴으로 이어간다.
-      if (latest.status === 'replied' && latest.replyEventId !== null) {
-        const summary = latest.summaryText ?? summarizeWorkerReplyForCodex(latest.replyText ?? '');
-        const reviewInput = this.buildReviewTurnInput(worker.name, latest.round, summary);
-        return this.runCodexRequestLoop(projectId, requestId, reviewInput, latest);
-      }
-
-      // 워커 회신 대기 중(sent)에 백엔드가 재시작된 경우 같은 요청을 이어서 대기한다.
-      if (latest.status === 'sent' && latest.requestEventId !== null) {
-        const sender = await this.ensureCodexParticipant(projectId, runtime);
-        const target: Participant = {
-          projectId,
-          name: worker.hcomName,
-          sessionId: worker.conversationId ?? '',
-          tool: worker.aiEngine,
-          status: worker.status,
-        };
-        const pending: PendingDelegation = {
-          delegation: latest,
-          worker,
-          target,
-          receipt: { eventId: latest.requestEventId, deliveredTo: [worker.hcomName] },
-          toolName: 'delegate_work',
-        };
-        return this.runCodexRequestLoop(projectId, requestId, undefined, undefined, pending);
+      // 워커 회신 대기 중(sent)에 백엔드가 재시작된 경우 같은 라운드의 모든 미완료 위임을 병렬로 이어서 대기한다.
+      if (sentDels.length > 0) {
+        await this.ensureCodexParticipant(projectId, runtime);
+        const pendings: PendingDelegation[] = [];
+        for (const del of sentDels) {
+          const worker = this.store.getWorker(projectId, del.workerId);
+          if (!worker || !worker.hcomName) {
+            return this.store.updateRequest(projectId, requestId, {
+              status: 'needs_verification',
+              error: '재접속 복구 중 대상 워커의 hcom 참가자 정보를 찾지 못했습니다.',
+            });
+          }
+          const target: Participant = {
+            projectId,
+            name: worker.hcomName,
+            sessionId: worker.conversationId ?? '',
+            tool: worker.aiEngine,
+            status: worker.status,
+          };
+          pendings.push({
+            delegation: del,
+            worker,
+            target,
+            receipt: { eventId: del.requestEventId!, deliveredTo: [worker.hcomName] },
+            toolName: 'delegate_work',
+          });
+        }
+        return this.runCodexRequestLoop(projectId, requestId, undefined, repliedDels, pendings);
       }
       return req;
     });
@@ -1599,15 +1800,7 @@ export class ProjectManager {
 
   private formatDelegationWireTask(task: string, senderName: string): string {
     if (/--intent\s+inform/i.test(task)) return task;
-    return [
-      task,
-      '',
-      `[hcom 회신 규칙] 작업 완료 후 단순 접수(ack)가 아닌 최종 결과를 반드시 hcom send @${senderName} --intent inform --reply-to <요청ID> 형식으로 회신하세요.`,
-      '회신은 아래 3항목 중심으로 간결하게 작성하세요:',
-      '- 결과: 핵심 수행 내용',
-      '- 변경 파일: 수정·생성한 파일 목록 (없으면 없음)',
-      '- 테스트 요약: 실행한 검증과 결과 (없으면 미실행)',
-    ].join('\n');
+    return `${task}\n\n[hcom 회신] 완료 후 결과를 hcom send "@${senderName}" --intent inform --reply-to <요청ID> 형식으로 회신하세요.`;
   }
 
   private buildReviewTurnInput(workerName: string, round: number, summaryText: string): { toolOutput: ToolOutput } {
@@ -1619,7 +1812,32 @@ export class ProjectManager {
     };
   }
 
+  private buildBatchReviewTurnInput(
+    replies: ReadonlyArray<{ workerName: string; round: number; summaryText: string }>,
+  ): { toolOutput: ToolOutput } {
+    if (replies.length === 1) {
+      const only = replies[0]!;
+      return this.buildReviewTurnInput(only.workerName, only.round, only.summaryText);
+    }
+    const body = replies
+      .map(item => `[워커(${item.workerName}, ${item.round}차) 회신]\n${item.summaryText}`)
+      .join('\n\n---\n\n');
+    return {
+      toolOutput: {
+        name: 'delegate_work',
+        output: body,
+      },
+    };
+  }
+
   private handleRequestFailure(projectId: string, requestId: string, error: unknown, fallbackWorkerId?: string): RequestRecord {
+    const runtime = this.runtimes.get(projectId);
+    if (runtime?.codex && runtime.codex.isAlive?.() === false) {
+      runtime.codex = undefined;
+      runtime.codexCwd = undefined;
+      runtime.codexEngine = undefined;
+    }
+
     const existing = this.store.getRequest(projectId, requestId);
     if (existing?.status === 'cancelled' || error instanceof RequestCancelledError) {
       const cancelled = this.store.updateRequest(projectId, requestId, {
@@ -1628,8 +1846,13 @@ export class ProjectManager {
         pendingQuestionOptions: [],
         error: '사용자 요청에 의해 취소되었습니다.',
       });
-      this.store.updateCodexSession(projectId, { status: 'ready', lastError: null });
-      if (fallbackWorkerId) this.store.updateWorker(projectId, fallbackWorkerId, { status: 'ready', lastError: null });
+      this.store.updateCodexSession(projectId, { status: runtime?.codex ? 'ready' : 'stopped', lastError: null });
+      if (fallbackWorkerId) {
+        const curW = this.store.getWorker(projectId, fallbackWorkerId);
+        if (curW && curW.status !== 'stopped' && curW.status !== 'disconnected' && curW.status !== 'error') {
+          this.store.updateWorker(projectId, fallbackWorkerId, { status: 'ready', lastError: null });
+        }
+      }
       return cancelled;
     }
 
@@ -1645,10 +1868,18 @@ export class ProjectManager {
       if (del.status === 'sent' || del.status === 'replied') {
         const delStatus = status === 'timed_out' ? 'timed_out' : status === 'needs_attention' ? 'needs_attention' : 'failed';
         this.store.updateDelegation(projectId, del.delegationId, { status: delStatus });
+        const curWorker = this.store.getWorker(projectId, del.workerId);
+        const keepDeadStatus = curWorker && (curWorker.status === 'stopped' || curWorker.status === 'disconnected' || curWorker.status === 'error');
+        const nextWorkerStatus: WorkerSessionStatus = status === 'needs_attention'
+          ? 'needs_attention'
+          : keepDeadStatus
+            ? curWorker.status
+            : 'ready';
         this.store.updateWorker(projectId, del.workerId, {
-          status: status === 'needs_attention' ? 'needs_attention' : 'ready',
+          status: nextWorkerStatus,
           lastError: message,
         });
+        this.emitEvent(projectId, 'worker.status', { workerId: del.workerId, status: nextWorkerStatus, lastError: message });
       }
     }
     const updated = this.store.updateRequest(projectId, requestId, {
@@ -1674,8 +1905,8 @@ export class ProjectManager {
     projectId: string,
     requestId: string,
     initialInput?: { text: string } | { toolOutput: ToolOutput },
-    reviewingDelegation?: DelegationRecord,
-    resumedPending?: PendingDelegation,
+    reviewingDelegations?: DelegationRecord | DelegationRecord[],
+    resumedPendings?: PendingDelegation | PendingDelegation[],
   ): Promise<RequestRecord> {
     let runtime: ProjectRuntime | undefined;
     let active: ActiveRequestState | undefined;
@@ -1686,29 +1917,45 @@ export class ProjectManager {
     const beforeWorkStats = captureWorkingTreeStats(projectRootCwd);
 
     let nextInput = initialInput;
-    let pendingReviewDelegation = reviewingDelegation;
-    let lastWorkerReplyText: string | null = reviewingDelegation?.replyText ?? null;
+    const initialReviewList = Array.isArray(reviewingDelegations)
+      ? reviewingDelegations
+      : (reviewingDelegations ? [reviewingDelegations] : []);
+    const initialResumedList = Array.isArray(resumedPendings)
+      ? resumedPendings
+      : (resumedPendings ? [resumedPendings] : []);
+    let pendingReviewDelegations: DelegationRecord[] = initialResumedList.length === 0 ? [...initialReviewList] : [];
+    let preRepliedForResumedRound: DelegationRecord[] = initialResumedList.length > 0 ? [...initialReviewList] : [];
+    let lastWorkerReplyText: string | null = initialReviewList.at(-1)?.replyText ?? null;
 
     try {
+      if (this.store.getRequest(projectId, requestId)?.status === 'cancelled') {
+        throw new RequestCancelledError();
+      }
       runtime = await this.ensureRuntime(projectId);
-      const codex = await this.ensureCodexSession(projectId);
       active = {
         requestId,
         round: currentReq.round,
         abortController,
-        delegation: resumedPending,
+        delegatingWorkerIds: new Set(),
+        delegations: initialResumedList,
       };
       runtime.activeRequest = active;
-      this.warmUpStoppedWorkers(projectId, runtime);
+      let codex = await this.ensureCodexSession(projectId);
+      if (abortController.signal.aborted || this.store.getRequest(projectId, requestId)?.status === 'cancelled') {
+        throw new RequestCancelledError();
+      }
       while (true) {
         if (abortController.signal.aborted || this.store.getRequest(projectId, requestId)?.status === 'cancelled') {
           throw new RequestCancelledError();
         }
 
         // 1. 대기 중인 워커 위임이 없으면 Codex 턴(판단 또는 검수)을 실행한다.
-        if (!active.delegation) {
+        if (active.delegations.length === 0) {
           if (!nextInput) {
             throw new Error('Codex 다음 턴 입력을 구성할 수 없습니다.');
+          }
+          if (codex.isAlive?.() === false) {
+            codex = await this.ensureCodexSession(projectId);
           }
           const isReview = 'toolOutput' in nextInput;
           this.store.updateRequest(projectId, requestId, {
@@ -1721,9 +1968,9 @@ export class ProjectManager {
             this.emitEvent(projectId, 'request.codex_running', { requestId, round: active.round });
           }
 
-          active.delegation = undefined;
+          active.delegations = [];
           active.pendingQuestion = undefined;
-          const turn = await codex.runTurn(nextInput);
+          const turn = await codex.runTurn(nextInput, abortController.signal);
 
           // Antigravity 오케스트레이터는 첫 턴의 init/result에서 실제 conversation_id가 확정된다.
           // 또한 현재 턴이 AI에 정상 전달되었으므로 이 엔진의 마지막 확인 요청 ID와 맥락 인계 완료 상태를 갱신한다.
@@ -1747,15 +1994,18 @@ export class ProjectManager {
 
           // codex.runTurn 내부 onToolCall 콜백이 active 상태를 갱신하므로 명시적으로 다시 읽는다.
           const asked = active.pendingQuestion as PendingUserQuestion | undefined;
-          const delegated = active.delegation as PendingDelegation | undefined;
-          const turnSucceededForTool = turn.status === 'completed' || (turn.status === 'needs_final_answer' && Boolean(delegated || asked));
+          const delegatedList = [...active.delegations];
+          const turnSucceededForTool = turn.status === 'completed' || (turn.status === 'needs_final_answer' && Boolean(delegatedList.length > 0 || asked));
 
-          if (pendingReviewDelegation) {
-            this.store.updateDelegation(projectId, pendingReviewDelegation.delegationId, {
-              status: turnSucceededForTool ? 'reviewed' : 'failed',
-              reviewedAt: new Date().toISOString(),
-            });
-            pendingReviewDelegation = undefined;
+          if (pendingReviewDelegations.length > 0) {
+            const reviewedAt = new Date().toISOString();
+            for (const reviewedDel of pendingReviewDelegations) {
+              this.store.updateDelegation(projectId, reviewedDel.delegationId, {
+                status: turnSucceededForTool ? 'reviewed' : 'failed',
+                reviewedAt,
+              });
+            }
+            pendingReviewDelegations = [];
           }
 
           // 1-A. 사용자 판단 필요(ask_user) => 질문 저장 후 대기 상태로 일시 정지 (토큰 소모 0)
@@ -1781,7 +2031,7 @@ export class ProjectManager {
           }
 
           // 1-B. 추가 위임이 없으면 Codex가 직접 답변했거나 검수를 통과한 최종 완료
-          if (!delegated) {
+          if (delegatedList.length === 0) {
             const finalStatus: RequestRecord['status'] = turn.status === 'completed'
               ? 'completed'
               : turn.status === 'needs_final_answer'
@@ -1839,68 +2089,183 @@ export class ProjectManager {
             return record;
           }
 
-          if (delegated.delegation.round > maxRounds) {
+          const batchRound = Math.max(...delegatedList.map(d => d.delegation.round));
+          if (batchRound > maxRounds) {
             throw new Error(`최대 위임 라운드(${maxRounds}회)를 초과했습니다.`);
           }
           this.store.updateRequest(projectId, requestId, {
             codexTurnId: this.store.getRequest(projectId, requestId)?.codexTurnId ?? turn.turnId,
-            round: delegated.delegation.round,
+            round: batchRound,
           });
         }
 
-        // 2. 워커 작업 대기 단계 (대기 중 Codex 턴 없음 → 토큰 소모 0)
-        const pending = active.delegation as PendingDelegation;
-        active.round = pending.delegation.round;
+        // 2. 워커 작업 병렬 대기 단계 (대기 중 Codex 턴 없음 → 토큰 소모 0)
+        const pendings = [...active.delegations];
+        active.round = Math.max(active.round, ...pendings.map(p => p.delegation.round));
         this.store.updateRequest(projectId, requestId, { status: 'worker_working', round: active.round });
         this.store.updateCodexSession(projectId, { status: 'ready', lastError: null });
-        this.emitEvent(projectId, 'request.worker_working', {
-          requestId,
-          round: active.round,
-          workerId: pending.worker.workerId,
-          workerName: pending.worker.name,
-          requestEventId: pending.receipt.eventId,
-        });
+        for (const pending of pendings) {
+          this.emitEvent(projectId, 'request.worker_working', {
+            requestId,
+            round: active.round,
+            workerId: pending.worker.workerId,
+            workerName: pending.worker.name,
+            requestEventId: pending.receipt.eventId,
+          });
+        }
 
         const sender = await this.ensureCodexParticipant(projectId, runtime);
-        const reply = await this.waitForWorkerReply(
-          projectId,
-          runtime,
-          sender,
-          pending.target,
-          pending.receipt.eventId,
-          abortController.signal,
-          { requestId, workerId: pending.worker.workerId, workerName: pending.worker.name },
-        );
-        const replyText = String(reply.data.text).trim();
-        const summaryText = summarizeWorkerReplyForCodex(replyText);
+        type BatchItemResult =
+          | {
+            kind: 'replied';
+            claimed: boolean;
+            pending: PendingDelegation;
+            replyText: string;
+            summaryText: string;
+            delegation: DelegationRecord;
+          }
+          | {
+            kind: 'failed';
+            pending: PendingDelegation;
+            isTimeout: boolean;
+            errorMessage: string;
+            delegation: DelegationRecord;
+          };
 
-        // 같은 회신 이벤트가 중복 도착하거나 재접속 재생돼도 검수/재지시는 한 번만 실행한다.
-        const claimed = this.store.claimDelegationReply(projectId, pending.delegation.delegationId, reply.id, replyText, summaryText);
-        if (!claimed.claimed) {
-          active.delegation = undefined;
+        const settled = await Promise.allSettled(pendings.map(async (pending): Promise<BatchItemResult> => {
+          try {
+            const reply = await this.waitForWorkerReply(
+              projectId,
+              runtime!,
+              sender,
+              pending.target,
+              pending.receipt.eventId,
+              abortController.signal,
+              { requestId, workerId: pending.worker.workerId, workerName: pending.worker.name },
+            );
+            const replyText = String(reply.data.text).trim();
+            const summaryText = summarizeWorkerReplyForCodex(replyText);
+
+            // 같은 회신 이벤트가 중복 도착하거나 재접속 재생돼도 검수/재지시는 한 번만 실행한다.
+            const claimed = this.store.claimDelegationReply(projectId, pending.delegation.delegationId, reply.id, replyText, summaryText);
+            if (!claimed.claimed) {
+              return { kind: 'replied', claimed: false, pending, replyText, summaryText, delegation: claimed.delegation };
+            }
+
+            const binding = await this.bindAfterReply(projectId, pending.worker.workerId, pending.worker, runtime!);
+            this.store.updateWorker(projectId, pending.worker.workerId, { status: 'ready', lastError: null });
+            this.emitEvent(projectId, 'worker.status', { workerId: pending.worker.workerId, status: 'ready' });
+            this.emitEvent(projectId, 'request.worker_working', {
+              requestId,
+              round: active!.round,
+              workerId: pending.worker.workerId,
+              workerName: pending.worker.name,
+              replyEventId: reply.id,
+              replyText,
+              summaryText,
+              conversationId: binding.sessionId,
+            });
+            return { kind: 'replied', claimed: true, pending, replyText, summaryText, delegation: claimed.delegation };
+          } catch (workerErr) {
+            if (workerErr instanceof RequestCancelledError || abortController.signal.aborted) {
+              throw workerErr;
+            }
+            const isTimeout = workerErr instanceof WorkerTimeoutError;
+            const errorMessage = workerErr instanceof Error ? workerErr.message : String(workerErr);
+            const updatedDel = this.store.updateDelegation(projectId, pending.delegation.delegationId, {
+              status: isTimeout ? 'timed_out' : 'failed',
+            });
+            const curWorker = this.store.getWorker(projectId, pending.worker.workerId);
+            const keepDead = curWorker && (curWorker.status === 'stopped' || curWorker.status === 'disconnected' || curWorker.status === 'error');
+            const nextWorkerStatus: WorkerSessionStatus = keepDead ? curWorker.status : 'ready';
+            this.store.updateWorker(projectId, pending.worker.workerId, { status: nextWorkerStatus, lastError: errorMessage });
+            this.emitEvent(projectId, 'worker.status', { workerId: pending.worker.workerId, status: nextWorkerStatus, lastError: errorMessage });
+            this.emitEvent(projectId, 'request.worker_working', {
+              requestId,
+              round: active!.round,
+              workerId: pending.worker.workerId,
+              workerName: pending.worker.name,
+              error: errorMessage,
+            });
+            return { kind: 'failed', pending, isTimeout, errorMessage, delegation: updatedDel };
+          }
+        }));
+
+        if (abortController.signal.aborted || settled.some(item => item.status === 'rejected')) {
+          abortController.abort();
+          const firstRejected = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+          throw firstRejected?.reason ?? new RequestCancelledError();
+        }
+
+        const batchResults = settled
+          .filter((item): item is PromiseFulfilledResult<BatchItemResult> => item.status === 'fulfilled')
+          .map(item => item.value);
+
+        const claimedReplies = batchResults.filter(
+          (r): r is Extract<BatchItemResult, { kind: 'replied' }> => r.kind === 'replied' && r.claimed,
+        );
+        const failedDelegations = batchResults.filter(
+          (r): r is Extract<BatchItemResult, { kind: 'failed' }> => r.kind === 'failed',
+        );
+        const preReplied = preRepliedForResumedRound;
+        preRepliedForResumedRound = [];
+        if (claimedReplies.length === 0 && failedDelegations.length === 0 && preReplied.length === 0) {
+          active.delegations = [];
           return this.store.getRequest(projectId, requestId)!;
         }
 
-        const binding = await this.bindAfterReply(projectId, pending.worker.workerId, pending.worker, runtime);
-        this.store.updateWorker(projectId, pending.worker.workerId, { status: 'ready', lastError: null });
+        const reviewReplyItems = [
+          ...preReplied.map(del => ({
+            workerName: this.store.getWorker(projectId, del.workerId)?.name ?? '워커',
+            round: del.round,
+            summaryText: del.summaryText ?? summarizeWorkerReplyForCodex(del.replyText ?? ''),
+            replyText: del.replyText ?? del.summaryText ?? '',
+            delegation: del,
+            markReviewed: true,
+          })),
+          ...claimedReplies.map(r => ({
+            workerName: r.pending.worker.name,
+            round: active!.round,
+            summaryText: r.summaryText,
+            replyText: r.replyText,
+            delegation: r.delegation,
+            markReviewed: true,
+          })),
+          ...failedDelegations.map(f => {
+            const label = f.isTimeout ? '시간 초과' : '실패';
+            const notice = `[워커 실행 ${label}: ${f.errorMessage}]\n이 워커가 응답하지 못했습니다. 오케스트레이터가 직접 작업을 완수하거나 필요 시 다른 워커에 위임해 주세요.`;
+            return {
+              workerName: f.pending.worker.name,
+              round: active!.round,
+              summaryText: notice,
+              replyText: notice,
+              delegation: f.delegation,
+              markReviewed: false,
+            };
+          }),
+        ];
+
         this.store.updateRequest(projectId, requestId, { status: 'codex_reviewing', round: active.round });
         this.emitEvent(projectId, 'request.codex_reviewing', {
           requestId,
           round: active.round,
-          workerId: pending.worker.workerId,
-          workerName: pending.worker.name,
-          replyEventId: reply.id,
-          replyText,
-          summaryText,
-          conversationId: binding.sessionId,
+          workerCount: reviewReplyItems.length,
         });
-
-        lastWorkerReplyText = replyText;
-        pendingReviewDelegation = claimed.delegation;
-        nextInput = this.buildReviewTurnInput(pending.worker.name, active.round, summaryText);
-        active.delegation = undefined;
+        lastWorkerReplyText = reviewReplyItems
+          .map(r => (reviewReplyItems.length > 1 ? `[${r.workerName}]\n${r.replyText}` : r.replyText))
+          .join('\n\n');
+        pendingReviewDelegations = reviewReplyItems.filter(r => r.markReviewed).map(r => r.delegation);
+        nextInput = this.buildBatchReviewTurnInput(
+          reviewReplyItems.map(r => ({
+            workerName: r.workerName,
+            round: r.round,
+            summaryText: r.summaryText,
+          })),
+        );
+        active.delegations = [];
       }
     } catch (error) {
+      abortController.abort();
       const updated = this.handleRequestFailure(projectId, requestId, error);
       if (error instanceof RequestCancelledError || error instanceof WorkerTimeoutError) {
         return updated;
@@ -1915,12 +2280,15 @@ export class ProjectManager {
     const runtime = this.runtimes.get(projectId);
     if (!runtime) return;
     this.runtimes.delete(projectId);
+    if (runtime.followReconnectTimer) {
+      clearTimeout(runtime.followReconnectTimer);
+      runtime.followReconnectTimer = undefined;
+    }
     const stopFollow = runtime.stopFollow;
     runtime.stopFollow = undefined;
     await Promise.allSettled([
       stopFollow ? stopFollow() : Promise.resolve(),
       runtime.codex ? runtime.codex.close() : Promise.resolve(),
-      ...runtime.warmUpPromises,
     ]);
   }
 
@@ -1936,12 +2304,15 @@ export class ProjectManager {
     const runtime = this.runtimes.get(projectId) ?? (this.store.getProject(projectId) ? await this.ensureRuntime(projectId, true) : undefined);
     if (!runtime) return;
     const errors: unknown[] = [];
+    if (runtime.followReconnectTimer) {
+      clearTimeout(runtime.followReconnectTimer);
+      runtime.followReconnectTimer = undefined;
+    }
     const stopFollow = runtime.stopFollow;
     runtime.stopFollow = undefined;
     for (const settled of await Promise.allSettled([
       stopFollow ? stopFollow() : Promise.resolve(),
       runtime.codex ? runtime.codex.close() : Promise.resolve(),
-      ...runtime.warmUpPromises,
     ])) {
       if (settled.status === 'rejected') errors.push(settled.reason);
     }
@@ -2060,7 +2431,6 @@ export class ProjectManager {
         bindings: new Map(),
         events: [],
         eventWaiters: new Set(),
-        warmUpPromises: new Set(),
         reconciled: false,
       };
       this.runtimes.set(projectId, runtime);
@@ -2071,6 +2441,10 @@ export class ProjectManager {
   }
 
   private startFollowLoop(projectId: string, runtime: ProjectRuntime): void {
+    if (runtime.followReconnectTimer) {
+      clearTimeout(runtime.followReconnectTimer);
+      runtime.followReconnectTimer = undefined;
+    }
     const savedCursor = this.store.getCursor(projectId)?.lastEventId ?? 0;
     const pendingSentIds = this.store.listDelegations(projectId)
       .filter(d => d.status === 'sent' && d.requestEventId !== null)
@@ -2083,19 +2457,50 @@ export class ProjectManager {
     runtime.stopFollow = runtime.hcom.follow(
       cursor,
       event => {
+        runtime.followFailures = 0;
+        runtime.eventError = undefined;
         if (seenEventIds.has(event.id)) return;
         seenEventIds.add(event.id);
+        if (seenEventIds.size > 1000) {
+          const oldest = seenEventIds.values().next().value;
+          if (typeof oldest === 'number') seenEventIds.delete(oldest);
+        }
         runtime.events.push(event);
+        if (runtime.events.length > 500) {
+          runtime.events.splice(0, runtime.events.length - 500);
+        }
         this.store.updateCursor(projectId, event.id);
         this.handleHcomEvent(projectId, runtime, event);
         this.notifyEventWaiters(runtime);
       },
       error => {
-        runtime.eventError = error;
-        this.notifyEventWaiters(runtime);
         if (/DB가 교체/.test(error.message)) {
+          runtime.eventError = error;
+          this.notifyEventWaiters(runtime);
           this.store.markDbReset(projectId);
           this.emitEvent(projectId, 'hcom.db_reset', { error: error.message });
+          return;
+        }
+        // 런타임이 살아 있는 동안 일시 단절은 최대 3회까지 자동 재구독하고, 연속 실패 시에만 오류를 전파한다.
+        const failures = (runtime.followFailures ?? 0) + 1;
+        runtime.followFailures = failures;
+        if (failures >= 3) {
+          runtime.eventError = error;
+          this.notifyEventWaiters(runtime);
+        }
+        if (this.runtimes.get(projectId) === runtime && !runtime.followReconnectTimer) {
+          const delayMs = Math.min(2000, 400 * failures);
+          runtime.followReconnectTimer = setTimeout(() => {
+            runtime.followReconnectTimer = undefined;
+            if (this.runtimes.get(projectId) !== runtime) return;
+            try {
+              this.startFollowLoop(projectId, runtime);
+            } catch (reconnectErr) {
+              runtime.eventError = reconnectErr instanceof Error ? reconnectErr : new Error(String(reconnectErr));
+              this.notifyEventWaiters(runtime);
+            }
+          }, delayMs);
+          runtime.followReconnectTimer.unref();
         }
       },
     );
@@ -2136,11 +2541,18 @@ export class ProjectManager {
     }
     if (event.type !== 'status' || !event.instance) return;
     runtime.participantsCache = undefined;
+    const rawStatus = typeof event.data.status === 'string' ? event.data.status : '';
+    if (runtime.codexParticipant && event.instance === runtime.codexParticipant.name && (rawStatus === 'inactive' || rawStatus === 'stopped')) {
+      runtime.codexParticipant = undefined;
+      runtime.codexParticipantVerifiedAt = undefined;
+    }
     const worker = this.store.findWorkerByHcomName(projectId, event.instance);
     if (!worker) return;
-    const rawStatus = typeof event.data.status === 'string' ? event.data.status : '';
     if (!rawStatus) return;
     const mapped = mapHcomWorkerStatus(rawStatus);
+    const resolvedStatus = mapped === 'ready' && this.isWorkerLocallyWorking(projectId, worker.workerId)
+      ? 'working'
+      : mapped;
     const session = typeof event.data.session === 'string' && event.data.session ? event.data.session : undefined;
     if (session) {
       const owner = this.store.findWorkerByConversationId(session);
@@ -2164,9 +2576,9 @@ export class ProjectManager {
     }
 
     const updated = this.store.updateWorker(projectId, worker.workerId, {
-      status: mapped,
+      status: resolvedStatus,
       ...(session && !worker.conversationId ? { conversationId: session } : {}),
-      lastError: mapped === 'needs_attention' ? String(detail || context || 'blocked') : null,
+      lastError: resolvedStatus === 'needs_attention' ? String(detail || context || 'blocked') : null,
     });
     if (updated.status !== worker.status || updated.conversationId !== worker.conversationId) {
       this.emitEvent(projectId, 'worker.status', {
@@ -2212,16 +2624,6 @@ export class ProjectManager {
             lastError: '재연결 중 워커 세션 또는 작업 경로 불일치가 감지되었습니다.',
           });
         }
-      } else if (worker.conversationId) {
-        const stopped = await runtime.hcom.getStoppedWorker(worker.hcomName);
-        if (stopped && stopped.sessionId === worker.conversationId) {
-          this.store.updateWorker(projectId, worker.workerId, { status: 'stopped', lastError: null });
-        } else {
-          this.store.updateWorker(projectId, worker.workerId, {
-            status: 'disconnected',
-            lastError: '저장된 워커 세션을 hcom에서 찾지 못했습니다.',
-          });
-        }
       } else {
         this.store.updateWorker(projectId, worker.workerId, { status: 'stopped', lastError: null });
       }
@@ -2246,6 +2648,14 @@ export class ProjectManager {
     runtime.reconciled = true;
   }
 
+  private isWorkerLocallyWorking(projectId: string, workerId: string): boolean {
+    if (this.store.hasActiveDelegation(projectId, workerId)) return true;
+    const activeReqId = this.runtimes.get(projectId)?.activeRequest?.requestId;
+    if (!activeReqId) return false;
+    const req = this.store.getRequest(projectId, activeReqId);
+    return Boolean(req && req.mode === 'direct_worker' && req.targetWorkerId === workerId && req.status === 'worker_working');
+  }
+
   private async syncStatusesFromHcom(projectId: string, runtime: ProjectRuntime): Promise<void> {
     const active = await runtime.hcom.listParticipants().catch(() => undefined);
     if (!active) return;
@@ -2253,7 +2663,11 @@ export class ProjectManager {
       if (!worker.hcomName) continue;
       const found = active.find(item => item.name === worker.hcomName);
       if (found) {
-        this.store.updateWorker(projectId, worker.workerId, { status: mapHcomWorkerStatus(found.status) });
+        const mapped = mapHcomWorkerStatus(found.status);
+        const nextStatus = mapped === 'ready' && this.isWorkerLocallyWorking(projectId, worker.workerId)
+          ? 'working'
+          : mapped;
+        this.store.updateWorker(projectId, worker.workerId, { status: nextStatus });
       } else if (worker.status === 'ready' || worker.status === 'working') {
         this.store.updateWorker(projectId, worker.workerId, { status: 'stopped' });
       }
@@ -2265,8 +2679,16 @@ export class ProjectManager {
       const project = this.requireProject(projectId);
       const runtime = await this.ensureRuntime(projectId);
       const codexRec = this.store.getCodexSession(projectId)!;
+      if (runtime.codex && runtime.codex.isAlive?.() === false) {
+        await runtime.codex.close().catch(() => {});
+        runtime.codex = undefined;
+        runtime.codexCwd = undefined;
+        runtime.codexEngine = undefined;
+      }
       if (runtime.codex && runtime.codexEngine === codexRec.aiEngine) {
-        await this.ensureCodexParticipant(projectId, runtime);
+        if (codexRec.threadId && !isPendingAgyThreadId(codexRec.threadId)) {
+          await this.ensureCodexParticipant(projectId, runtime, { allowStartSession: false }).catch(() => undefined);
+        }
         return runtime.codex;
       }
       if (runtime.codex && runtime.codexEngine !== codexRec.aiEngine) {
@@ -2277,46 +2699,109 @@ export class ProjectManager {
       }
 
       this.store.updateCodexSession(projectId, { status: 'starting', lastError: null });
+      let client: CodexClient | undefined;
       try {
-        const client = await this.connectCodexForCwd(project, runtime, codexRec.cwd);
+        client = await this.connectCodexForCwd(project, runtime, codexRec.cwd);
         let threadId: string;
         if (codexRec.threadId && !isPendingAgyThreadId(codexRec.threadId)) {
-          threadId = await client.resumeThread(codexRec.threadId);
+          try {
+            threadId = await client.resumeThread(codexRec.threadId);
+          } catch (resumeErr) {
+            const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+            if (/not found|does not exist|no such thread|unknown thread/i.test(msg)) {
+              // 이전 스레드가 삭제/만료된 경우 새 스레드로 자동 복구한다.
+              threadId = await client.startThread();
+            } else {
+              throw resumeErr;
+            }
+          }
         } else {
           threadId = await client.startThread();
         }
-        const participant = await runtime.hcom.startCodex(threadId);
+        // hcom 참가자 등록이 일시 실패해도 오케스트레이터 단독 작업은 중단하지 않는다(위임 시 재시도).
+        const participant = await runtime.hcom.startCodex(threadId).catch(() => undefined);
         runtime.codex = client;
         runtime.codexCwd = codexRec.cwd;
         runtime.codexEngine = codexRec.aiEngine;
         runtime.codexParticipant = participant;
+        runtime.codexParticipantVerifiedAt = participant ? Date.now() : undefined;
         this.store.updateCodexSession(projectId, {
           threadId,
-          hcomName: participant.name,
+          ...(participant ? { hcomName: participant.name } : {}),
           status: 'ready',
           lastError: null,
         });
-        this.emitEvent(projectId, 'codex.started', { aiEngine: codexRec.aiEngine, threadId, hcomName: participant.name, cwd: codexRec.cwd });
+        this.emitEvent(projectId, 'codex.started', { aiEngine: codexRec.aiEngine, threadId, hcomName: participant?.name ?? null, cwd: codexRec.cwd });
         return client;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        if (client) {
+          await client.close().catch(() => {});
+        }
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const message = /already has an active writer/i.test(rawMessage)
+          ? `다른 hcom_gui 또는 Codex 세션이 이 스레드를 점유 중입니다. 중복 실행된 앱/세션을 종료한 뒤 다시 시도해 주세요. (${rawMessage})`
+          : rawMessage;
         this.store.updateCodexSession(projectId, { status: 'error', lastError: message });
-        throw error;
+        throw message !== rawMessage ? new Error(message) : error;
       }
     });
   }
 
-  private async ensureCodexParticipant(projectId: string, runtime: ProjectRuntime): Promise<Participant> {
-    if (runtime.codexParticipant) return runtime.codexParticipant;
+  private async ensureCodexParticipant(
+    projectId: string,
+    runtime: ProjectRuntime,
+    options?: { allowStartSession?: boolean },
+  ): Promise<Participant> {
+    if (runtime.codexParticipant) {
+      const stale = !runtime.codexParticipantVerifiedAt || Date.now() - runtime.codexParticipantVerifiedAt > 30_000;
+      if (!stale) return runtime.codexParticipant;
+      const active = await runtime.hcom.listParticipants().catch(() => undefined);
+      if (!active || active.some(p => p.name === runtime.codexParticipant!.name)) {
+        runtime.codexParticipantVerifiedAt = Date.now();
+        return runtime.codexParticipant;
+      }
+      runtime.codexParticipant = undefined;
+      runtime.codexParticipantVerifiedAt = undefined;
+    }
     const codexRec = this.store.getCodexSession(projectId)!;
     if (!codexRec.threadId) {
+      if (options?.allowStartSession === false) {
+        throw new Error('오케스트레이터 스레드 ID가 없어 hcom 참가자를 등록할 수 없습니다.');
+      }
       await this.ensureCodexSession(projectId);
       return runtime.codexParticipant!;
     }
     const participant = await runtime.hcom.startCodex(codexRec.threadId);
     runtime.codexParticipant = participant;
+    runtime.codexParticipantVerifiedAt = Date.now();
     this.store.updateCodexSession(projectId, { hcomName: participant.name });
     return participant;
+  }
+
+  private async sendTaskWithRetry(
+    projectId: string,
+    runtime: ProjectRuntime,
+    target: Participant,
+    task: string,
+  ): Promise<{ sender: Participant; receipt: Receipt }> {
+    let sender = await this.ensureCodexParticipant(projectId, runtime);
+    try {
+      const wireTask = this.formatDelegationWireTask(task, sender.name);
+      const receipt = await runtime.hcom.send(sender, target, wireTask);
+      return { sender, receipt };
+    } catch (firstErr) {
+      // hcom 유휴 정리(inactive_cleanup) 등으로 오케스트레이터 참가자가 만료된 경우 1회 재등록 후 재시도
+      runtime.codexParticipant = undefined;
+      runtime.codexParticipantVerifiedAt = undefined;
+      try {
+        sender = await this.ensureCodexParticipant(projectId, runtime);
+        const wireTask = this.formatDelegationWireTask(task, sender.name);
+        const receipt = await runtime.hcom.send(sender, target, wireTask);
+        return { sender, receipt };
+      } catch {
+        throw firstErr;
+      }
+    }
   }
 
   private workerSettingsPathFor(projectId: string, worker: WorkerRecord): string {
@@ -2417,23 +2902,51 @@ export class ProjectManager {
     if (!active) return;
 
     if (method === 'turn/started') {
+      return;
+    }
+
+    if (method === 'turn/plan/updated') {
+      const explanation = typeof params.explanation === 'string' ? params.explanation.trim() : '';
+      const plan = Array.isArray(params.plan) ? params.plan : [];
+      const inProgress = plan.find(
+        (step): step is Record<string, unknown> => Boolean(step && typeof step === 'object' && (step as Record<string, unknown>).status === 'inProgress'),
+      );
+      const stepText = typeof inProgress?.step === 'string' ? inProgress.step.trim() : '';
+      const summary = (stepText || explanation).replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!summary) return;
       this.pushRequestProgress(projectId, active.requestId, {
         ts: now,
         source: 'codex',
-        kind: 'status',
-        summary: 'Codex 요청 분석 시작',
+        kind: 'reasoning',
+        summary,
+        ...(explanation ? { detail: explanation } : {}),
       });
       return;
     }
 
     if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
       const delta = typeof params.delta === 'string' ? params.delta : '';
-      if (!delta) return;
+      const cleaned = delta.replace(/\s+/g, ' ').trim();
+      if (!cleaned) return;
       this.pushRequestProgress(projectId, active.requestId, {
         ts: now,
         source: 'codex',
         kind: 'reasoning',
-        summary: delta.replace(/\s+/g, ' ').trim().slice(0, 120) || '추론 중...',
+        summary: cleaned.slice(0, 120),
+        detail: delta,
+      }, true);
+      return;
+    }
+
+    if (method === 'item/agentMessage/delta') {
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      const line = delta.split('\n').map(s => s.trim()).filter(Boolean).at(-1) ?? '';
+      if (!line) return;
+      this.pushRequestProgress(projectId, active.requestId, {
+        ts: now,
+        source: 'codex',
+        kind: 'answer_streaming',
+        summary: line.slice(0, 120),
         detail: delta,
       }, true);
       return;
@@ -2442,11 +2955,13 @@ export class ProjectManager {
     if (method === 'item/commandExecution/outputDelta') {
       const delta = typeof params.delta === 'string' ? params.delta : '';
       if (!delta) return;
+      const line = delta.split('\n').map(s => s.trim()).filter(Boolean).at(-1);
+      if (!line) return;
       this.pushRequestProgress(projectId, active.requestId, {
         ts: now,
         source: 'codex',
         kind: 'command_output',
-        summary: delta.split('\n').map(s => s.trim()).filter(Boolean).at(-1)?.slice(0, 120) || '명령 출력 수신 중...',
+        summary: line.slice(0, 120),
         detail: delta,
       }, true);
       return;
@@ -2459,14 +2974,7 @@ export class ProjectManager {
       if (!item) return;
       const itemType = typeof item.type === 'string' ? item.type : '';
       if (itemType === 'reasoning') {
-        if (method === 'item/started') {
-          this.pushRequestProgress(projectId, active.requestId, {
-            ts: now,
-            source: 'codex',
-            kind: 'reasoning',
-            summary: 'Codex 추론 중...',
-          });
-        } else {
+        if (method === 'item/completed') {
           const summaryArr = Array.isArray(item.summary) ? item.summary.filter((s): s is string => typeof s === 'string') : [];
           const text = summaryArr.join('\n').trim() || (typeof item.text === 'string' ? item.text.trim() : '');
           if (text) {
@@ -2490,30 +2998,28 @@ export class ProjectManager {
             detail: text,
           });
         }
-      } else if (itemType === 'agentMessage' && item.phase === 'final_answer' && method === 'item/started') {
-        this.pushRequestProgress(projectId, active.requestId, {
-          ts: now,
-          source: 'codex',
-          kind: 'answer_streaming',
-          summary: '최종 답변 작성 중...',
-        });
       } else if (itemType === 'commandExecution') {
-        const cmd = typeof item.command === 'string' ? item.command : '';
+        const cmd = typeof item.command === 'string' ? item.command.trim() : '';
         const out = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput.slice(0, 1500) : '';
+        if (!cmd && !out) return;
         this.pushRequestProgress(projectId, active.requestId, {
           ts: now,
           source: 'codex',
           kind: method === 'item/started' ? 'command_start' : 'command_done',
-          summary: `${method === 'item/started' ? '명령 실행 중' : '명령 완료'}: ${cmd.slice(0, 100) || '(shell)'}`,
+          summary: cmd ? `$ ${cmd.slice(0, 118)}` : '(shell)',
           detail: out ? `$ ${cmd}\n${out}` : `$ ${cmd}`,
         });
       } else if (itemType === 'fileChange') {
+        const changes = item.changes;
+        const firstPath = Array.isArray(changes)
+          ? changes.map(c => (c && typeof c === 'object' && typeof (c as Record<string, unknown>).path === 'string' ? (c as Record<string, unknown>).path as string : '')).find(Boolean)
+          : (typeof changes === 'string' ? changes : '');
         this.pushRequestProgress(projectId, active.requestId, {
           ts: now,
           source: 'codex',
           kind: 'file_change',
-          summary: method === 'item/started' ? '파일 변경 준비 중...' : '파일 변경 적용 완료',
-          detail: JSON.stringify(item.changes ?? item).slice(0, 1200),
+          summary: firstPath ? firstPath.slice(0, 120) : 'fileChange',
+          detail: JSON.stringify(changes ?? item).slice(0, 1200),
         });
       } else if (itemType === 'dynamicToolCall' || itemType === 'mcpToolCall') {
         const toolName = typeof item.tool === 'string' ? item.tool : (typeof item.name === 'string' ? item.name : itemType);
@@ -2521,7 +3027,7 @@ export class ProjectManager {
           ts: now,
           source: 'codex',
           kind: 'tool',
-          summary: `${method === 'item/started' ? '도구 호출 중' : '도구 완료'}: ${toolName}`,
+          summary: toolName,
         });
       }
     }
@@ -2530,6 +3036,7 @@ export class ProjectManager {
   private async connectCodexForCwd(project: ProjectRecord, runtime: ProjectRuntime, cwd: string): Promise<CodexClient> {
     const codexRec = this.store.getCodexSession(project.projectId);
     const engine: AiEngine = codexRec?.aiEngine ?? 'codex';
+    const tools = buildDelegateTools(this.store.listWorkers(project.projectId));
     if (engine === 'agy') {
       const orchSettingsPath = join(project.hcomDir, 'agy-orchestrator-settings.json');
       const permMode: WorkerPermissionMode = codexRec?.sandboxMode === 'read-only'
@@ -2545,7 +3052,7 @@ export class ProjectManager {
         sandbox: codexRec?.sandboxMode ?? this.options.codexSandbox ?? 'danger-full-access',
         env: this.options.env ?? process.env,
         hcomDir: project.hcomDir,
-        dynamicTools: delegateTools,
+        dynamicTools: tools,
         onToolCall: params => this.handleCodexToolCall(project.projectId, runtime, params),
         onProgress: event => this.handleCodexProgress(project.projectId, runtime, event),
       });
@@ -2559,7 +3066,7 @@ export class ProjectManager {
       sandbox: codexRec?.sandboxMode ?? this.options.codexSandbox ?? 'danger-full-access',
       env: this.options.env ?? process.env,
       hcomDir: project.hcomDir,
-      dynamicTools: delegateTools,
+      dynamicTools: tools,
       onToolCall: params => this.handleCodexToolCall(project.projectId, runtime, params),
       onProgress: event => this.handleCodexProgress(project.projectId, runtime, event),
     });
@@ -2685,41 +3192,26 @@ export class ProjectManager {
     return [...fallback.values()].slice(0, 40);
   }
 
-  private warmUpStoppedWorkers(projectId: string, runtime: ProjectRuntime): void {
-    const candidates = this.store.listWorkers(projectId).filter(
-      worker => worker.status === 'stopped' || worker.status === 'disconnected' || worker.status === 'error',
-    );
-    if (candidates.length === 0) return;
-    for (const worker of candidates) {
-      const p = this.startWorker(projectId, worker.workerId)
-        .then(() => {})
-        .catch(() => {})
-        .finally(() => {
-          runtime.warmUpPromises.delete(p);
-        });
-      runtime.warmUpPromises.add(p);
-    }
-  }
-
   private async ensureWorkerLiveForSend(
     projectId: string,
     runtime: ProjectRuntime,
     worker: WorkerRecord,
   ): Promise<WorkerRecord> {
-    if (!worker.hcomName || (worker.status !== 'ready' && worker.status !== 'working')) {
-      return this.startWorker(projectId, worker.workerId);
+    const latest = this.store.getWorker(projectId, worker.workerId) ?? worker;
+    if (!latest.hcomName || (latest.status !== 'ready' && latest.status !== 'working')) {
+      return this.startWorker(projectId, latest.workerId);
     }
     const active = await runtime.hcom.listParticipants().catch(() => undefined);
-    if (active && !active.some(p => p.name === worker.hcomName)) {
-      const stopped = await runtime.hcom.getStoppedWorker(worker.hcomName).catch(() => undefined);
+    if (active && !active.some(p => p.name === latest.hcomName)) {
+      const stopped = await runtime.hcom.getStoppedWorker(latest.hcomName).catch(() => undefined);
       if (stopped) {
-        runtime.bindings.delete(worker.workerId);
-        runtime.launches.delete(worker.workerId);
-        this.store.updateWorker(projectId, worker.workerId, { status: 'stopped' });
-        return this.startWorker(projectId, worker.workerId);
+        runtime.bindings.delete(latest.workerId);
+        runtime.launches.delete(latest.workerId);
+        this.store.updateWorker(projectId, latest.workerId, { status: 'stopped' });
+        return this.startWorker(projectId, latest.workerId);
       }
     }
-    return worker;
+    return latest;
   }
 
   private async handleCodexToolCall(projectId: string, runtime: ProjectRuntime, params: Record<string, unknown>): Promise<ToolResult> {
@@ -2753,7 +3245,7 @@ export class ProjectManager {
       if (!active || !question) {
         return { success: false, contentItems: [{ type: 'inputText', text: '질문 내용(question)이 필요합니다.' }] };
       }
-      if (active.delegation || active.pendingQuestion) {
+      if (active.delegations.length > 0 || active.delegatingWorkerIds.size > 0 || active.pendingQuestion) {
         return { success: false, contentItems: [{ type: 'inputText', text: '한 턴에는 위임 또는 사용자 질문 중 하나만 요청할 수 있습니다.' }] };
       }
       active.pendingQuestion = { question, options };
@@ -2774,8 +3266,11 @@ export class ProjectManager {
       if (!active || !callId || !workerId || !task) {
         return { success: false, contentItems: [{ type: 'inputText', text: '유효하지 않은 위임 요청 인자입니다.' }] };
       }
-      if (active.delegation || active.pendingQuestion) {
-        return { success: false, contentItems: [{ type: 'inputText', text: '한 턴에는 한 워커에게 하나의 작업만 위임할 수 있습니다. 회신을 검수한 뒤 다음 라운드에서 재지시하세요.' }] };
+      if (active.pendingQuestion) {
+        return { success: false, contentItems: [{ type: 'inputText', text: '한 턴에는 위임 또는 사용자 질문 중 하나만 요청할 수 있습니다.' }] };
+      }
+      if (active.delegatingWorkerIds.has(workerId) || active.delegations.some(d => d.worker.workerId === workerId)) {
+        return { success: false, contentItems: [{ type: 'inputText', text: '한 턴에 같은 워커에게는 하나의 작업만 위임할 수 있습니다. 회신을 검수한 뒤 다음 라운드에서 재지시하세요.' }] };
       }
       const nextRound = active.round + 1;
       const maxRounds = this.options.maxDelegationRounds ?? 8;
@@ -2792,36 +3287,64 @@ export class ProjectManager {
         return { success: false, contentItems: [{ type: 'inputText', text: reason }] };
       }
 
-      const readyWorker = await this.ensureWorkerLiveForSend(projectId, runtime, worker);
-      if (!readyWorker.hcomName) {
-        return { success: false, contentItems: [{ type: 'inputText', text: '워커가 아직 hcom에 등록되지 않았습니다.' }] };
-      }
+      active.delegatingWorkerIds.add(workerId);
+      try {
+        let readyWorker: WorkerRecord;
+        try {
+          readyWorker = await this.ensureWorkerLiveForSend(projectId, runtime, worker);
+        } catch (startErr) {
+          const msg = startErr instanceof Error ? startErr.message : String(startErr);
+          return {
+            success: false,
+            contentItems: [{ type: 'inputText', text: `워커(${worker.name}) 시작 실패: ${msg}. 오케스트레이터가 직접 처리하거나 다른 워커에 위임할 수 있습니다.` }],
+          };
+        }
+        if (!readyWorker.hcomName) {
+          return { success: false, contentItems: [{ type: 'inputText', text: '워커가 아직 hcom에 등록되지 않았습니다.' }] };
+        }
 
-      const sender = await this.ensureCodexParticipant(projectId, runtime);
-      const target: Participant = {
-        projectId,
-        name: readyWorker.hcomName,
-        sessionId: readyWorker.conversationId ?? '',
-        tool: readyWorker.aiEngine,
-        status: readyWorker.status,
-      };
-      this.store.updateWorker(projectId, readyWorker.workerId, { status: 'working', lastError: null });
-      const wireTask = this.formatDelegationWireTask(task, sender.name);
-      const receipt = await runtime.hcom.send(sender, target, wireTask);
-      const delegation = this.store.createDelegation({
-        projectId,
-        requestId: active.requestId,
-        workerId: readyWorker.workerId,
-        round: nextRound,
-        toolCallId: callId,
-        requestEventId: receipt.eventId,
-        prompt: task,
-      });
-      active.delegation = { delegation, worker: readyWorker, target, receipt, toolName: tool };
-      return {
-        success: true,
-        contentItems: [{ type: 'inputText', text: `위임 완료 (${readyWorker.name}, ${nextRound}차, #${receipt.eventId})` }],
-      };
+        const target: Participant = {
+          projectId,
+          name: readyWorker.hcomName,
+          sessionId: readyWorker.conversationId ?? '',
+          tool: readyWorker.aiEngine,
+          status: readyWorker.status,
+        };
+        this.store.updateWorker(projectId, readyWorker.workerId, { status: 'working', lastError: null });
+        let receipt: Receipt;
+        try {
+          const sent = await this.sendTaskWithRetry(projectId, runtime, target, task);
+          receipt = sent.receipt;
+        } catch (sendError) {
+          const msg = sendError instanceof Error ? sendError.message : String(sendError);
+          this.store.updateWorker(projectId, readyWorker.workerId, { status: 'ready', lastError: msg });
+          this.emitEvent(projectId, 'worker.status', { workerId: readyWorker.workerId, status: 'ready', lastError: msg });
+          return { success: false, contentItems: [{ type: 'inputText', text: `워커 전달 실패: ${msg}` }] };
+        }
+        const delegation = this.store.createDelegation({
+          projectId,
+          requestId: active.requestId,
+          workerId: readyWorker.workerId,
+          round: nextRound,
+          toolCallId: callId,
+          requestEventId: receipt.eventId,
+          prompt: task,
+        });
+        active.delegations.push({ delegation, worker: readyWorker, target, receipt, toolName: tool });
+        this.emitEvent(projectId, 'request.worker_working', {
+          requestId: active.requestId,
+          round: nextRound,
+          workerId: readyWorker.workerId,
+          workerName: readyWorker.name,
+          requestEventId: receipt.eventId,
+        });
+        return {
+          success: true,
+          contentItems: [{ type: 'inputText', text: `위임 완료 (${readyWorker.name}, ${nextRound}차, #${receipt.eventId})` }],
+        };
+      } finally {
+        active.delegatingWorkerIds.delete(workerId);
+      }
     }
 
     return { success: false, contentItems: [{ type: 'inputText', text: `지원하지 않는 도구입니다: ${String(params.tool)}` }] };
@@ -2831,16 +3354,35 @@ export class ProjectManager {
     if (launch.readiness === 'needs_attention') {
       throw new Error(`워커 실행에 로컬 확인이 필요합니다 (${launch.name})`);
     }
-    if (await hcom.settleWorker(launch.name, undefined, engine)) return;
+    // hcom --headless --json --go 가 이미 ready 를 반환한 경우 추가 PTY 폴링 없이 즉시 완료한다.
     if (launch.readiness === 'ready') return;
-    const term = await hcom.readTerminal(launch.name).catch(() => undefined);
-    if (term?.ready) return;
+    if (await hcom.settleWorker(launch.name, undefined, engine)) return;
+    const active = (await hcom.listParticipants().catch(() => [])).find(item => item.name === launch.name);
+    if (active && active.processBound && (active.status === 'listening' || active.status === 'active')) {
+      return;
+    }
     throw new Error(`워커 입력 준비 시간 초과 (${launch.name})`);
   }
 
   private async bindAfterReply(projectId: string, workerId: string, worker: WorkerRecord, runtime: ProjectRuntime): Promise<WorkerBinding> {
     const hcomName = worker.hcomName!;
-    const current = await runtime.hcom.probeWorker(hcomName, worker.cwd);
+    let current: WorkerBinding;
+    try {
+      current = await runtime.hcom.probeWorker(hcomName, worker.cwd);
+    } catch {
+      // 이미 회신이 도착한 뒤 워커가 일시 종료/유휴 전환된 경우에도 회신 결과를 버리지 않는다.
+      return runtime.bindings.get(workerId) ?? {
+        projectId,
+        name: hcomName,
+        sessionId: worker.conversationId ?? '',
+        status: worker.status,
+        tool: worker.aiEngine,
+        directory: worker.cwd,
+        hooksBound: true,
+        processBound: true,
+        evidence: 'hcom-managed-binding',
+      };
+    }
     if (worker.conversationId && current.sessionId !== worker.conversationId) {
       this.store.updateWorker(projectId, workerId, {
         status: 'needs_attention',
@@ -2864,14 +3406,15 @@ export class ProjectManager {
     requestContext?: { requestId: string; workerId: string; workerName: string },
   ): Promise<HcomEvent> {
     const timeoutMs = this.options.replyTimeoutMs ?? 180_000;
+    const maxTotalMs = Math.max(timeoutMs * 4, timeoutMs);
     const approvalDebounceMs = this.options.approvalDebounceMs ?? 2500;
     const basePollMs = this.options.pollIntervalMs ?? 2500;
     const startedAt = Date.now();
-    const deadline = startedAt + timeoutMs;
-    let jammedSince: number | undefined;
+    const hardDeadline = startedAt + maxTotalMs;
+    let deadline = startedAt + timeoutMs;
+    let lastWorkerEventId = requestEventId;
     let blockedSince: number | undefined;
-    let nextTermCheckAt = startedAt + 6000;
-    let termBackoffMs = 4000;
+    let nextLivenessCheckAt = startedAt + 10_000;
     const autoApprovedKeys = new Set<string>();
 
     // 요청 전송 이전부터 이미 이전 승인 프롬프트에 막혀 있던 워커인지 초기 1회 확인
@@ -2891,11 +3434,31 @@ export class ProjectManager {
       if (found) {
         if (requestContext) {
           const req = this.store.getRequest(projectId, requestContext.requestId);
-          if (req?.status === 'waiting_approval') {
+          if (req?.status === 'waiting_approval' && req.pendingApproval?.workerId === requestContext.workerId) {
             this.store.updateRequest(projectId, requestContext.requestId, { status: 'worker_working', pendingApproval: null });
           }
         }
         return found;
+      }
+
+      // 워커에서 새 활동 이벤트가 들어오면 유휴 타임아웃을 연장한다(최대 hardDeadline 이내).
+      const latestWorkerEv = runtime.events.findLast(
+        event => event.id > lastWorkerEventId && event.instance === target.name,
+      );
+      if (latestWorkerEv) {
+        lastWorkerEventId = latestWorkerEv.id;
+        const evStatus = typeof latestWorkerEv.data.status === 'string' ? latestWorkerEv.data.status : '';
+        const evAction = typeof latestWorkerEv.data.action === 'string' ? latestWorkerEv.data.action : '';
+        if (
+          (latestWorkerEv.type === 'status' && (evStatus === 'stopped' || evStatus === 'inactive'))
+          || (latestWorkerEv.type === 'life' && evAction === 'stopped')
+        ) {
+          if (requestContext) {
+            this.store.updateWorker(projectId, requestContext.workerId, { status: 'stopped' });
+          }
+          throw new Error(`워커(${target.name}) 프로세스가 종료되어 회신할 수 없습니다. 워커를 다시 시작한 뒤 재시도해 주세요.`);
+        }
+        deadline = Math.min(hardDeadline, Math.max(deadline, Date.now() + timeoutMs));
       }
 
       const status = runtime.events.findLast(event => event.id > requestEventId && event.type === 'status' && event.instance === target.name);
@@ -2970,7 +3533,7 @@ export class ProjectManager {
         blockedSince = undefined;
         if (requestContext) {
           const req = this.store.getRequest(projectId, requestContext.requestId);
-          if (req?.status === 'waiting_approval') {
+          if (req?.status === 'waiting_approval' && req.pendingApproval?.workerId === requestContext.workerId) {
             this.store.updateRequest(projectId, requestContext.requestId, {
               status: 'worker_working',
               pendingApproval: null,
@@ -2979,10 +3542,10 @@ export class ProjectManager {
         }
       }
 
-      const started = runtime.events.some(event => event.id > requestEventId && event.type === 'status' && event.instance === target.name && event.data.status === 'active');
       const now = Date.now();
-      if (!started && now >= nextTermCheckAt) {
-        // 대기 중 워커 프로세스가 종료(process_exit)됐으면 3분 타임아웃까지 기다리지 않고 즉시 실패 처리한다.
+      // 주기적으로 워커 프로세스 생존만 수동 확인해 중도 크래시 시 3분 대기를 방지한다(임의 키 입력 주입 금지).
+      if (now >= nextLivenessCheckAt) {
+        nextLivenessCheckAt = now + 10_000;
         const liveParts = await runtime.hcom.listParticipants().catch(() => undefined);
         if (liveParts && !liveParts.some(p => p.name === target.name)) {
           const stopped = await runtime.hcom.getStoppedWorker(target.name).catch(() => undefined);
@@ -2993,27 +3556,6 @@ export class ProjectManager {
             throw new Error(`워커(${target.name}) 프로세스가 종료되어 회신할 수 없습니다. 워커를 다시 시작한 뒤 재시도해 주세요.`);
           }
         }
-        const term = await runtime.hcom.readTerminal(target.name).catch(() => undefined);
-        if (term) {
-          const bannerCleared = target.tool === 'codex'
-            ? false
-            : await runtime.hcom.clearBannerOverlay(target.name, term).catch(() => false);
-          if (bannerCleared) {
-            jammedSince = undefined;
-          } else if (isJammedTerminal(term, requestEventId)) {
-            jammedSince ??= now;
-            if (now - jammedSince >= 4000) {
-              await runtime.hcom.clearJammedInput(target.name, requestEventId, term).catch(() => false);
-              jammedSince = undefined;
-            }
-          } else {
-            jammedSince = undefined;
-          }
-        } else {
-          jammedSince = undefined;
-        }
-        nextTermCheckAt = now + termBackoffMs;
-        termBackoffMs = Math.min(15_000, termBackoffMs * 2);
       }
 
       const waitBudget = Math.min(

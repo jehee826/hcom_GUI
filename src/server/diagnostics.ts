@@ -101,16 +101,20 @@ async function probeBinaryAsync(path: string | null): Promise<CliCheck> {
   try {
     const { stdout } = await execFileAsync(path, ['--version'], {
       encoding: 'utf8',
-      timeout: 4000,
+      timeout: 12_000,
       windowsHide: true,
     });
     return { ok: true, path, version: stdout.trim().split(/\r?\n/)[0]?.trim() || 'ok' };
   } catch (error) {
+    const errObj = error as { killed?: boolean; signal?: string; message?: string };
+    const timedOut = Boolean(errObj?.killed);
     return {
       ok: false,
       path,
       version: null,
-      error: error instanceof Error ? error.message : String(error),
+      error: timedOut
+        ? 'CLI 버전 응답 시간이 초과되었습니다 (12초).'
+        : (error instanceof Error ? error.message : String(error)),
     };
   }
 }
@@ -218,7 +222,9 @@ export function createDiagnosticsLoader(codexCommand?: string, ttlMs = 60_000): 
     if (!inflight) {
       inflight = runCliDiagnosticsAsync(codexCommand)
         .then(data => {
-          cache = { data, expiresAt: Date.now() + ttlMs };
+          const hasTransientFailure = [data.codex, data.hcom, data.agy].some(c => c.path !== null && !c.ok);
+          const effectiveTtl = hasTransientFailure ? Math.min(ttlMs, 10_000) : ttlMs;
+          cache = { data, expiresAt: Date.now() + effectiveTtl };
           return data;
         })
         .finally(() => { inflight = undefined; });

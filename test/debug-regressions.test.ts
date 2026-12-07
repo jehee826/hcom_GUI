@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { HcomAdapter, type Runner } from '../src/hcom/index.ts';
+import { captureWorkingTreeStats, computeWorkingTreeDelta, readFileDiffPreview } from '../src/projects/git.ts';
+import { ProjectManager } from '../src/runtime/index.ts';
+import { startGuiServer } from '../src/server/index.ts';
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
+}
+
+test('전역 SSE /api/events 는 쿼리 토큰으로 200 연결되고 잘못된 토큰은 401 거부한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-gui-sse-auth-'));
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  git(root, 'init', '-b', 'main', repoDir);
+
+  const manager = new ProjectManager({ dataDir, codexCommand: 'codex' });
+  const srv = await startGuiServer({ manager, appVersion: '1.1.0', port: 0, token: 'secret-token-123' });
+  try {
+    // 잘못된 토큰은 401
+    const badRes = await fetch(`${srv.baseUrl}/api/events?token=wrong-token`);
+    assert.equal(badRes.status, 401);
+
+    // 정상 토큰으로 전역 SSE 연결 시 200 text/event-stream 수신 및 project.event 브로드캐스트 확인
+    const ctrl = new AbortController();
+    const okRes = await fetch(`${srv.baseUrl}/api/events?token=secret-token-123`, { signal: ctrl.signal });
+    assert.equal(okRes.status, 200);
+    assert.match(okRes.headers.get('content-type') ?? '', /text\/event-stream/i);
+
+    const reader = okRes.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // 프로젝트 등록 이벤트를 발생시켜 전역 SSE로 전달되는지 확인
+    manager.registerProject(repoDir, { name: 'sse-test' });
+    let chunkText = '';
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !chunkText.includes('event: project.event')) {
+      const { value, done } = await Promise.race([
+        reader.read(),
+        new Promise<{ value: undefined; done: true }>(r => setTimeout(() => r({ value: undefined, done: true }), 1500)),
+      ]);
+      if (value) chunkText += decoder.decode(value, { stream: true });
+      if (done) break;
+    }
+    ctrl.abort();
+    assert.match(chunkText, /event: project\.event/);
+    assert.match(chunkText, /project\.registered/);
+  } finally {
+    await srv.close();
+    await manager.detachAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Git 한글 파일명 변경 통계와 diff 미리보기 및 바이너리 차단이 정확히 동작한다', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-gui-git-unicode-'));
+  try {
+    const repo = join(root, 'repo');
+    git(root, 'init', '-b', 'main', repo);
+    git(repo, 'config', 'user.email', 'test@example.com');
+    git(repo, 'config', 'user.name', 'Tester');
+
+    writeFileSync(join(repo, '한글테스트.txt'), '첫째 줄\n', 'utf8');
+    writeFileSync(join(repo, 'sample.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-m', 'init unicode & bin');
+
+    const before = captureWorkingTreeStats(repo);
+    assert.ok(before !== null);
+
+    // 한글 파일 수정 + 새 한글 untracked 파일 생성 + 바이너리 파일 수정
+    writeFileSync(join(repo, '한글테스트.txt'), '첫째 줄\n둘째 줄 추가\n', 'utf8');
+    writeFileSync(join(repo, '신규한글파일.md'), '# 제목\n본문\n', 'utf8');
+    writeFileSync(join(repo, 'sample.bin'), Buffer.from([0x00, 0x01, 0x02, 0x03, 0xfe]));
+    writeFileSync(join(repo, 'untracked.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+
+    const after = captureWorkingTreeStats(repo);
+    assert.ok(after !== null);
+    assert.ok(after.has('한글테스트.txt'), `한글 경로가 옥탈 이스케이프 없이 그대로 키로 잡혀야 함: ${[...after.keys()].join(', ')}`);
+    assert.ok(after.has('신규한글파일.md'), `untracked 한글 경로도 잡혀야 함: ${[...after.keys()].join(', ')}`);
+
+    const delta = computeWorkingTreeDelta(before, after);
+    const modifiedKorean = delta.find(d => d.path === '한글테스트.txt');
+    assert.ok(modifiedKorean);
+    assert.equal(modifiedKorean.status, 'modified');
+    assert.equal(modifiedKorean.additions, 1);
+
+    const addedKorean = delta.find(d => d.path === '신규한글파일.md');
+    assert.ok(addedKorean);
+    assert.equal(addedKorean.status, 'added');
+
+    const koreanDiff = readFileDiffPreview(repo, '한글테스트.txt');
+    assert.match(koreanDiff.diff, /둘째 줄 추가/);
+
+    const untrackedDiff = readFileDiffPreview(repo, '신규한글파일.md');
+    assert.match(untrackedDiff.diff, /# 제목/);
+
+    const trackedBinDiff = readFileDiffPreview(repo, 'sample.bin');
+    assert.match(trackedBinDiff.diff, /Binary files/);
+
+    const untrackedBinDiff = readFileDiffPreview(repo, 'untracked.bin');
+    assert.match(untrackedBinDiff.diff, /바이너리 파일/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HcomAdapter listActive 는 잘못된 JSON 출력 시 명확한 한국어 오류를 던진다', async () => {
+  const runner: Runner = async args => {
+    if (args[0] === 'list') return { code: 0, stderr: '', stdout: 'not-valid-json{{{' };
+    return { code: 0, stderr: '', stdout: 'Relay: not configured\n' };
+  };
+  const adapter = new HcomAdapter({ projectId: 'p1', cwd: 'C:\\proj', hcomDir: 'C:\\hcom' }, runner);
+  await adapter.initialize();
+  await assert.rejects(adapter.listParticipants(), /참가자 목록 JSON/);
+});
+
+test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 루프 없이 안전하게 렌더링한다', () => {
+  const appJs = readFileSync(join(process.cwd(), 'dist', 'web', 'app.js'), 'utf8');
+  const css = readFileSync(join(process.cwd(), 'src', 'web', 'styles.css'), 'utf8');
+  const html = readFileSync(join(process.cwd(), 'src', 'web', 'index.html'), 'utf8');
+
+  // CSS 복원 및 레이아웃 방어 규칙 검증
+  assert.ok(css.includes('.md-h1'), '.md-h1 스타일이 존재해야 합니다.');
+  assert.ok(css.includes('.md-h2'), '.md-h2 스타일이 존재해야 합니다.');
+  assert.ok(css.includes('.md-h3'), '.md-h3 스타일이 존재해야 합니다.');
+  assert.ok(css.includes('.input-row .btn'), '.input-row .btn 줄바꿈 방지 스타일이 존재해야 합니다.');
+  assert.ok(css.includes('html.theme-switching'), '테마 전환 잔상 방지 스타일이 존재해야 합니다.');
+
+  // DOM ID 일치 검증
+  const appTs = readFileSync(join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8');
+  const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
+  const dynamicIds = new Set([...appTs.matchAll(/\.id\s*=\s*'([^']+)'/g)].map(m => m[1]));
+  const elRefs = [...new Set([...appTs.matchAll(/\bel<[^>]+>\('([^']+)'\)|document\.getElementById\('([^']+)'\)/g)].map(m => m[1] || m[2]))];
+  const missingIds = elRefs.filter(id => !htmlIds.has(id) && !dynamicIds.has(id));
+  assert.deepEqual(missingIds, []);
+
+  // dist/web/app.js 에서 appendInlineMarkdown + renderMarkdownSafe 함수만 추출해 경량 DOM 스텁에서 실행
+  const startIdx = appJs.indexOf('function appendInlineMarkdown(');
+  const endIdx = appJs.indexOf('function renderDiagnostics(');
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'dist/web/app.js 에서 마크다운 렌더러를 찾을 수 있어야 합니다.');
+  const snippet = appJs.slice(startIdx, endIdx);
+
+  interface StubNode {
+    tag: string;
+    className: string;
+    textContent: string;
+    children: StubNode[];
+    attrs: Record<string, string>;
+    append: (...items: Array<StubNode | string>) => void;
+    appendChild: (item: StubNode) => StubNode;
+    setAttribute: (k: string, v: string) => void;
+    addEventListener: () => void;
+  }
+  const makeNode = (tag: string, text = ''): StubNode => {
+    const node: StubNode = {
+      tag,
+      className: '',
+      textContent: text,
+      children: [],
+      attrs: {},
+      append(...items) {
+        for (const it of items) {
+          this.children.push(typeof it === 'string' ? makeNode('#text', it) : it);
+        }
+      },
+      appendChild(item) {
+        this.children.push(item);
+        return item;
+      },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      addEventListener() {},
+    };
+    return node;
+  };
+  const sandbox = {
+    document: {
+      createElement: (tag: string) => makeNode(tag),
+      createTextNode: (t: string) => makeNode('#text', t),
+    },
+    createCopyIconButton: () => makeNode('button', 'copy'),
+    navigator: { clipboard: { writeText: async () => {} } },
+  };
+  const fn = vm.runInNewContext(`${snippet}\nrenderMarkdownSafe;`, sandbox, { timeout: 1000 }) as (s: string) => StubNode;
+
+  // 과거 무한 루프를 유발하던 입력들: 공백·속성이 붙은 코드펜스, 내용 없는 `### `, 닫히지 않은 코드펜스
+  const adversarial = [
+    '# 제목 1',
+    '## 제목 2',
+    '### 제목 3',
+    '### ',
+    '```ts title="example.ts"',
+    'const x = 1;',
+    '```',
+    '| A | B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '```python unclosed fence',
+    'print(42)',
+  ].join('\n');
+
+  const rendered = fn(adversarial);
+  const allClasses: string[] = [];
+  const walk = (n: StubNode): void => {
+    if (n.className) allClasses.push(n.className);
+    for (const c of n.children) walk(c);
+  };
+  walk(rendered);
+
+  assert.ok(allClasses.some(c => c.includes('md-h1')), 'md-h1 클래스가 생성되어야 합니다.');
+  assert.ok(allClasses.some(c => c.includes('md-h2')), 'md-h2 클래스가 생성되어야 합니다.');
+  assert.ok(allClasses.some(c => c.includes('md-h3')), 'md-h3 클래스가 생성되어야 합니다.');
+  assert.ok(allClasses.some(c => c.includes('md-code-card')), '속성이 붙은 코드펜스도 코드 블록으로 렌더링되어야 합니다.');
+  assert.ok(allClasses.some(c => c.includes('md-table')), '마크다운 테이블이 렌더링되어야 합니다.');
+});
