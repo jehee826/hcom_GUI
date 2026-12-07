@@ -2,12 +2,11 @@ import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { EnrichedProjectEvent, ProjectManager } from '../runtime/index.ts';
 import type { AiEngine, StoredCodexSandboxMode, WorkerPermissionMode } from '../store/index.ts';
-import { createDiagnosticsLoader, deriveRoleCapabilities, resolveExecutableAsync, type CliDiagnostics } from './diagnostics.ts';
+import { createDiagnosticsLoader, deriveRoleCapabilities, type CliDiagnostics } from './diagnostics.ts';
 import { createModelCatalogLoader, type ModelCatalog } from './models.ts';
 import { buildProvidersFromCodexSnapshot, createUsageLoader, type CodexRateLimitsSnapshot, type LoadedUsageData, type ProviderUsageSnapshot, type UsageSnapshot } from './usage.ts';
 
@@ -31,7 +30,7 @@ export interface GuiServerHandle {
   close(): Promise<void>;
 }
 
-async function launchExternalProjectApp(folderPath: string, target: 'folder' | 'vscode'): Promise<void> {
+async function launchExternalProjectApp(folderPath: string, target: 'folder'): Promise<void> {
   if (target === 'folder') {
     const cmd = process.platform === 'win32'
       ? 'explorer.exe'
@@ -48,35 +47,6 @@ async function launchExternalProjectApp(folderPath: string, target: 'folder' | '
     });
     return;
   }
-
-  const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
-  const candidates = process.platform === 'win32'
-    ? [
-      join(localAppData, 'Programs', 'Microsoft VS Code', 'Code.exe'),
-      join(localAppData, 'Programs', 'Microsoft VS Code', 'bin', 'code.cmd'),
-      'C:\\Program Files\\Microsoft VS Code\\Code.exe',
-      'C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd',
-    ]
-    : ['/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code'];
-  const codeBin = await resolveExecutableAsync(undefined, process.platform === 'win32' ? 'code.cmd' : 'code', candidates)
-    ?? await resolveExecutableAsync(undefined, 'code', candidates);
-  if (!codeBin) {
-    throw new Error('VS Code(code) 실행 파일을 찾을 수 없습니다.');
-  }
-  const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(codeBin);
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(codeBin, [folderPath], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      ...(useShell ? { shell: true } : {}),
-    });
-    child.once('error', err => reject(err));
-    child.once('spawn', () => {
-      child.unref();
-      resolve();
-    });
-  });
 }
 
 function safeTokenEqual(provided: string | undefined, expected: string): boolean {
@@ -164,7 +134,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
     const headerToken = req.header('x-hcom-token')
       ?? (req.header('authorization')?.startsWith('Bearer ') ? req.header('authorization')!.slice(7) : undefined);
-    const isSse = req.method === 'GET' && /^\/projects\/[^/]+\/events$/.test(req.path);
+    const isSse = req.method === 'GET' && (req.path === '/events' || /^\/projects\/[^/]+\/events$/.test(req.path));
     const supplied = headerToken ?? (isSse ? queryString(req.query.token) : undefined);
     if (!safeTokenEqual(supplied, token)) {
       res.status(401).json({ error: '인증 토큰이 유효하지 않습니다.' });
@@ -329,6 +299,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
+
   app.post('/api/projects', (req, res) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
@@ -345,6 +316,57 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
+  app.patch('/api/projects/:projectId', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const name = typeof body.name === 'string' ? body.name.trim() : undefined;
+      const folderPath = typeof body.folderPath === 'string' ? body.folderPath.trim() : undefined;
+      if (body.name !== undefined && !name) {
+        res.status(400).json({ error: '프로젝트 이름이 비어 있습니다.' });
+        return;
+      }
+      if (body.folderPath !== undefined && !folderPath) {
+        res.status(400).json({ error: '프로젝트 폴더 경로가 필요합니다.' });
+        return;
+      }
+      if (name === undefined && folderPath === undefined) {
+        res.status(400).json({ error: '변경할 프로젝트 이름 또는 폴더 경로가 필요합니다.' });
+        return;
+      }
+      let snapshot = manager.getProjectSnapshot(projectId);
+      if (name !== undefined) {
+        snapshot = manager.renameProject(projectId, name);
+      }
+      if (folderPath !== undefined) {
+        snapshot = await manager.assignProjectFolder(projectId, folderPath);
+      }
+      res.json({ snapshot });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+  app.delete('/api/projects/:projectId', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const result = await manager.deleteProject(projectId);
+      res.json({ ok: true, deletedProjectId: result.deletedProjectId, selectedProjectId: result.nextSelectedProjectId });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.post('/api/projects/:projectId/reset-session', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const snapshot = await manager.resetProjectSession(projectId);
+      res.json({ snapshot });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+
   app.post('/api/projects/:projectId/select', (req, res) => {
     try {
       const snapshot = manager.selectProject(paramString(req.params.projectId));
@@ -353,6 +375,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       sendError(res, error);
     }
   });
+
 
   app.get('/api/projects/:projectId', async (req, res) => {
     try {
@@ -455,6 +478,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
+
   app.post('/api/projects/:projectId/stop', async (req, res) => {
     try {
       const projectId = paramString(req.params.projectId);
@@ -516,7 +540,13 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         res.status(400).json({ error: '유효하지 않은 워커 권한 모드입니다.' });
         return;
       }
+      const rawName = typeof body.name === 'string' ? body.name.trim() : undefined;
+      if (body.name !== undefined && !rawName) {
+        res.status(400).json({ error: '워커 이름이 비어 있습니다.' });
+        return;
+      }
       const worker = await manager.updateWorkerSettings(projectId, workerId, {
+        ...(rawName !== undefined ? { name: rawName } : {}),
         ...(rawEngine ? { aiEngine: rawEngine as AiEngine } : {}),
         ...(body.model === null || typeof body.model === 'string' ? { model: body.model } : {}),
         ...(body.reasoningEffort === null || typeof body.reasoningEffort === 'string' ? { reasoningEffort: body.reasoningEffort } : {}),
@@ -624,6 +654,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       sendError(res, error);
     }
   });
+
 
   app.post('/api/projects/:projectId/requests', (req, res) => {
     try {
@@ -751,9 +782,9 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       const projectId = paramString(req.params.projectId);
       const snap = manager.getProjectSnapshot(projectId);
       const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
-      const target = body.target === 'vscode' ? 'vscode' : body.target === 'folder' ? 'folder' : undefined;
+      const target = body.target === 'folder' ? 'folder' : undefined;
       if (!target) {
-        res.status(400).json({ error: 'target은 folder 또는 vscode여야 합니다.' });
+        res.status(400).json({ error: 'target은 folder여야 합니다.' });
         return;
       }
       await launchExternalProjectApp(snap.project.rootPath, target);
@@ -809,7 +840,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 
       let lastSent = afterSeq;
       const writeEvent = (event: EnrichedProjectEvent): void => {
-        if (event.projectId !== projectId || event.seq <= lastSent) return;
+        if (res.writableEnded || event.projectId !== projectId || event.seq <= lastSent) return;
         lastSent = event.seq;
         res.write(`id: ${event.seq}\nevent: ${event.kind}\ndata: ${JSON.stringify(event)}\n\n`);
       };
@@ -858,6 +889,9 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     const srv = app.listen(options.port ?? 0, '127.0.0.1', () => resolve(srv));
     srv.once('error', reject);
   });
+  // 클라이언트(브라우저·undici) keep-alive 풀보다 서버 타임아웃을 넉넉히 두어 5초 유휴 직후 ECONNRESET 경합을 방지한다.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   const address = server.address() as AddressInfo;
   const port = address.port;
