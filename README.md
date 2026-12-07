@@ -54,8 +54,8 @@ npm run dev:web
 
 ### 릴리즈 방식
 
-- `main`은 기본 브랜치이며, 개발은 `feat/...`, `fix/...` 브랜치에서 진행합니다.
+- `develop`은 기본 통합 브랜치이며, 개발은 `feat/...`, `fix/...` 브랜치에서 진행합니다.
 - 버전 확정 시 `V1.0.0`, `V1.1.0`, `V1.2.0` 형식의 버전 브랜치를 만들고 릴리즈 후에도 보존합니다.
-- 버전 브랜치가 `main`에 병합되면 [GitHub Actions](.github/workflows/release.yml)가 테스트·Windows 빌드를 실행하고 설치 파일과 체크섬을 게시합니다.
+- `V*` 버전 브랜치가 원격에 최초 생성되면 [GitHub Actions](.github/workflows/release.yml)가 테스트·Windows 빌드를 실행하고 설치 파일과 체크섬을 게시합니다.
 
 </details>
