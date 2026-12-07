@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -122,7 +123,6 @@ test('HcomAdapter listActive 는 잘못된 JSON 출력 시 명확한 한국어 �
 });
 
 test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 루프 없이 안전하게 렌더링한다', () => {
-  const appJs = readFileSync(join(process.cwd(), 'dist', 'web', 'app.js'), 'utf8');
   const css = readFileSync(join(process.cwd(), 'src', 'web', 'styles.css'), 'utf8');
   const html = readFileSync(join(process.cwd(), 'src', 'web', 'index.html'), 'utf8');
 
@@ -141,11 +141,11 @@ test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 
   const missingIds = elRefs.filter(id => !htmlIds.has(id) && !dynamicIds.has(id));
   assert.deepEqual(missingIds, []);
 
-  // dist/web/app.js 에서 appendInlineMarkdown + renderMarkdownSafe 함수만 추출해 경량 DOM 스텁에서 실행
-  const startIdx = appJs.indexOf('function appendInlineMarkdown(');
-  const endIdx = appJs.indexOf('function renderDiagnostics(');
-  assert.ok(startIdx >= 0 && endIdx > startIdx, 'dist/web/app.js 에서 마크다운 렌더러를 찾을 수 있어야 합니다.');
-  const snippet = appJs.slice(startIdx, endIdx);
+  // dist/ 빌드 유무와 무관하게 src/web/app.ts 에서 마크다운 렌더러를 추출해 경량 DOM 스텁에서 실행
+  const startIdx = appTs.indexOf('function appendInlineMarkdown(');
+  const endIdx = appTs.indexOf('function renderDiagnostics(');
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'src/web/app.ts 에서 마크다운 렌더러를 찾을 수 있어야 합니다.');
+  const snippet = stripTypeScriptTypes(appTs.slice(startIdx, endIdx), { mode: 'strip' });
 
   interface StubNode {
     tag: string;
