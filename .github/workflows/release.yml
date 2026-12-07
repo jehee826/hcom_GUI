@@ -1,30 +1,29 @@
 name: Windows 릴리즈
 
 on:
-  pull_request:
-    branches: [main]
-    types: [closed]
+  push:
+    branches: ['V*']
   workflow_dispatch:
     inputs:
       version_branch:
-        description: 게시할 버전 브랜치 이름 (예 V1.0.0)
+        description: 게시할 버전 브랜치 이름 (예 V1.2.0)
         required: true
         type: string
 
 permissions: {}
 
 concurrency:
-  group: windows-release-${{ github.event.pull_request.head.ref || inputs.version_branch }}
+  group: windows-release-${{ github.event_name == 'push' && github.ref_name || inputs.version_branch }}
   cancel-in-progress: false
 
 jobs:
   build:
     name: Windows x64 빌드
     if: >-
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.merged &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       startsWith(github.event.pull_request.head.ref, 'V')) ||
+      (github.event_name == 'push' &&
+       github.event.created == true &&
+       github.event.deleted == false &&
+       startsWith(github.ref, 'refs/heads/V')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: windows-2025
     timeout-minutes: 25
@@ -36,28 +35,33 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: ${{ github.event_name == 'push' && github.event.after || github.sha }}
           persist-credentials: false
       - name: 버전과 릴리즈 노트 확인
         id: version
         shell: pwsh
         env:
-          VERSION_BRANCH: ${{ github.event.pull_request.head.ref || inputs.version_branch }}
+          EVENT_NAME: ${{ github.event_name }}
+          VERSION_BRANCH: ${{ github.event_name == 'push' && github.ref_name || inputs.version_branch }}
         run: |
-          if ($env:VERSION_BRANCH -cmatch '^V(1\.(?:0|[1-9][0-9]*)\.0)$') {
+          if ($env:VERSION_BRANCH -cmatch '^V((?:0|[1-9][0-9]*)\.[0-9]\.(?:0|[1-9][0-9]*))$') {
             $version = $Matches[1]
           } else {
-            throw '릴리즈 브랜치는 V1.0.0, V1.1.0 형식이어야 합니다.'
+            throw '릴리즈 브랜치는 V1.2.0, V1.2.1 형식이어야 합니다.'
           }
           $package = Get-Content -Raw package.json | ConvertFrom-Json
           $lock = Get-Content -Raw package-lock.json | ConvertFrom-Json -AsHashtable
           if ($package.version -ne $version -or $lock.version -ne $version -or $lock.packages[''].version -ne $version) {
             throw '버전 브랜치와 package.json, package-lock.json의 버전이 일치해야 합니다.'
           }
-          $notes = Get-Content -Raw -Encoding utf8 ".github/release-notes/$version.md"
-          if ($notes -cnotmatch '(?m)^## 추가기능\r?\n(?:\r?\n)?- .+' -or
-              $notes -cnotmatch '(?m)^## 버그픽스\r?\n(?:\r?\n)?- .+') {
-            throw '릴리즈 노트에 추가기능과 버그픽스 제목 및 점 목록을 작성해야 합니다.'
+          $notesPath = ".github/release-notes/$version.md"
+          if (-not (Test-Path -LiteralPath $notesPath)) {
+            throw "릴리즈 노트 파일이 없습니다: $notesPath"
+          }
+          $notes = Get-Content -Raw -Encoding utf8 $notesPath
+          $hasStructuredSection = $notes -cmatch '(?m)^## (?:추가 ?기능|개선 사항|버그 ?(?:수정|픽스))\r?\n(?:\r?\n)?- .+'
+          if (-not $hasStructuredSection) {
+            throw '릴리즈 노트에 한국어 섹션 제목(추가 기능/개선 사항/버그 수정)과 점 목록을 작성해야 합니다.'
           }
           $commit = git rev-parse HEAD
           "version=$version" >> $env:GITHUB_OUTPUT
@@ -113,19 +117,32 @@ jobs:
           tag="v$VERSION"
           installer="hcom_gui-$VERSION-x64-setup.exe"
           sha256sum --check --strict SHA256SUMS.txt
+          expected_installer_sha="$(awk '{print $1}' SHA256SUMS.txt)"
+          expected_sums_sha="$(sha256sum SHA256SUMS.txt | awk '{print $1}')"
 
-          if existing_commit=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2>/dev/null); then
-            if [[ "$existing_commit" != "$COMMIT" ]]; then
-              echo "::error::이미 있는 $tag 태그가 다른 커밋을 가리킵니다."
+          tag_rc=0
+          tag_out="$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2>&1)" || tag_rc=$?
+          if [[ "$tag_rc" -eq 0 ]]; then
+            if [[ "$tag_out" != "$COMMIT" ]]; then
+              echo "::error::이미 있는 $tag 태그가 다른 커밋을 가리킵니다 ($tag_out != $COMMIT)."
               exit 1
             fi
+          elif [[ "$tag_out" != *"404"* && "$tag_out" != *"Not Found"* && "$tag_out" != *"No commit found"* ]]; then
+            echo "::error::기존 태그 조회 실패: $tag_out"
+            exit 1
           fi
 
-          if gh release view "$tag" --json isDraft,targetCommitish,assets > existing.json 2>/dev/null; then
+          rel_rc=0
+          gh release view "$tag" --json isDraft,targetCommitish,assets > existing.json 2> existing.err || rel_rc=$?
+          rel_err="$(cat existing.err)"
+          if [[ "$rel_rc" -eq 0 ]]; then
             if [[ "$(jq -r .isDraft existing.json)" == false ]]; then
-              jq -e --arg installer "$installer" '
-                ([.assets[].name] | index($installer)) != null and
-                ([.assets[].name] | index("SHA256SUMS.txt")) != null
+              jq -e \
+                --arg installer "$installer" \
+                --arg isha "sha256:$expected_installer_sha" \
+                --arg ssha "sha256:$expected_sums_sha" '
+                ([.assets[] | select(.name == $installer and (.digest == $isha or .digest == null))] | length) == 1 and
+                ([.assets[] | select(.name == "SHA256SUMS.txt" and (.digest == $ssha or .digest == null))] | length) == 1
               ' existing.json > /dev/null
               exit 0
             fi
@@ -133,10 +150,23 @@ jobs:
               echo "::error::기존 릴리즈 초안의 대상 커밋이 일치하지 않습니다."
               exit 1
             fi
-            gh release edit "$tag" --notes-file notes.md
+            gh release edit "$tag" --title "hcom_gui v$VERSION" --notes-file notes.md
             gh release upload "$tag" "$installer" SHA256SUMS.txt --clobber
-          else
+          elif [[ "$rel_err" == *"release not found"* || "$rel_err" == *"Not Found"* || "$rel_err" == *"404"* ]]; then
             gh release create "$tag" "$installer" SHA256SUMS.txt \
-              --target "$COMMIT" --title "hcom_gui $VERSION" --notes-file notes.md --draft
+              --target "$COMMIT" --title "hcom_gui v$VERSION" --notes-file notes.md --draft
+          else
+            echo "::error::기존 릴리즈 조회 실패: $rel_err"
+            exit 1
           fi
+
+          gh release view "$tag" --json assets > uploaded.json
+          jq -e \
+            --arg installer "$installer" \
+            --arg isha "sha256:$expected_installer_sha" \
+            --arg ssha "sha256:$expected_sums_sha" '
+            ([.assets[] | select(.name == $installer and (.digest == $isha or .digest == null))] | length) == 1 and
+            ([.assets[] | select(.name == "SHA256SUMS.txt" and (.digest == $ssha or .digest == null))] | length) == 1
+          ' uploaded.json > /dev/null
+
           gh release edit "$tag" --draft=false
