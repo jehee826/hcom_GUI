@@ -64,11 +64,9 @@ function makeNoopHcom(
     },
     async getStoppedWorker() { return undefined; },
     async settleWorker() { return true; },
-    async clearBannerOverlay() { return false; },
     async readTerminal(): Promise<TerminalState> {
       return { ready: true, promptEmpty: true, inputText: '', lines: ['>'] };
     },
-    async clearJammedInput() { return false; },
     async send(sender, target, text) {
       const eventId = overrides.onSend
         ? overrides.onSend(sender, target, text, ev => listener?.(ev))
@@ -205,8 +203,8 @@ test('없는 워커나 다른 프로젝트 워커로의 메시지 전송은 접�
   }
 });
 
-test('정상 전송 경로는 불필요한 입력 복구를 호출하지 않고 settleWorker는 읽은 화면을 clearBannerOverlay에 재사용한다', async () => {
-  // 1. settleWorker 중복 readTerminal 제거 확인 (배너 없는 정상 화면에서 term 조회 1회/틱, inject 0회)
+test('정상 전송 경로와 settleWorker는 불필요한 PTY 키 주입 없이 1회 확인으로 동작한다', async () => {
+  // 1. settleWorker: 정상 화면에서 term 조회 1회, inject 0회로 즉시 통과
   const calls: string[][] = [];
   const adapter = new HcomAdapter({ projectId: 'p1', cwd: 'C:\\proj', hcomDir: 'C:\\hcom' }, async (args): Promise<CommandResult> => {
     calls.push(args);
@@ -225,11 +223,10 @@ test('정상 전송 경로는 불필요한 입력 복구를 호출하지 않고 
   assert.equal(settled, true);
   const termReads = calls.filter(c => c[0] === 'term' && c[1] === 'w1' && c[2] === '--json');
   const injects = calls.filter(c => c[0] === 'term' && c[1] === 'inject');
-  // 3회 연속 안정 확인 동안 clearBannerOverlay가 같은 term을 재사용하므로 정확히 3회만 조회한다 (기존 6회 -> 3회).
-  assert.equal(termReads.length, 3);
+  assert.equal(termReads.length, 1);
   assert.equal(injects.length, 0);
 
-  // 2. 정상 sendDirectWorkerMessage 경로는 readTerminal/clearBannerOverlay/clearJammedInput/injectInput을 호출하지 않는다.
+  // 2. 정상 sendDirectWorkerMessage 경로는 readTerminal/injectInput을 호출하지 않는다.
   const root = mkdtempSync(join(tmpdir(), 'hcom-neon-normal-send-'));
   const dataDir = join(root, 'data');
   const folder = join(root, 'proj');
@@ -248,8 +245,7 @@ test('정상 전송 경로는 불필요한 입력 복구를 호출하지 않고 
     }),
     createHcom: scope => makeNoopHcom(scope, {
       async readTerminal() { termCalls++; return { ready: true, promptEmpty: true, inputText: '', lines: ['>'] }; },
-      async clearBannerOverlay() { recoveryCalls++; return false; },
-      async clearJammedInput() { recoveryCalls++; return false; },
+      async injectInput() { recoveryCalls++; },
       onSend(sender, target, _text, emit) {
         const reqId = 42;
         setTimeout(() => {

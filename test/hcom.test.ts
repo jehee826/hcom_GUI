@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { HcomAdapter, isJammedTerminal, isWorkerReply, parseFollowLine, type HcomEvent, type Participant, type Runner } from '../src/hcom/index.ts';
+import { HcomAdapter, isWorkerReply, parseFollowLine, type HcomEvent, type Participant, type Runner } from '../src/hcom/index.ts';
 
 const codex: Participant = { projectId: 'a', name: 'codex', sessionId: 'thread', tool: 'adhoc', status: 'active' };
 const worker: Participant = { projectId: 'a', name: 'worker', sessionId: 'conversation', tool: 'agy', status: 'active' };
@@ -186,133 +186,83 @@ test('바인딩 전 시작이 막힌 워커도 원래 실행 기록으로 정리
   await adapter.stopLaunch(pending);
 });
 
-test('시작 배너 잔상이 입력칸에 겹친 경우에만 ESC와 재그리기를 전송한다', async () => {
+test('settleWorker는 키 주입 없이 hcom 상태 또는 터미널 준비를 수동 확인한다', async () => {
   const calls: string[][] = [];
-  let state: 'banner' | 'residual' | 'hcom' | 'draft' = 'banner';
-  const runner: Runner = async args => {
-    calls.push(args);
-    if (args[0] === 'term' && args[1] === 'worker') {
-      const payload = state === 'banner'
-        ? { ready: true, prompt_empty: false, input_text: '──────', lines: ['esc to dismiss', '>──────'] }
-        : state === 'residual'
-          ? { ready: true, prompt_empty: false, input_text: 'for shortcuts', lines: ['> for shortcuts'] }
-          : state === 'hcom'
-            ? { ready: true, prompt_empty: false, input_text: '<hcom>[request #1]', lines: ['esc to dismiss', '><hcom>[request #1]'] }
-            : { ready: true, prompt_empty: false, input_text: 'user draft', lines: ['esc to dismiss', '> user draft'] };
-      return { code: 0, stderr: '', stdout: JSON.stringify(payload) };
-    }
-    return { code: 0, stderr: '', stdout: 'Relay: not configured\n' };
-  };
-  const adapter = new HcomAdapter({ projectId: 'a', cwd: 'C:\\project', hcomDir: 'C:\\isolated' }, runner);
-  await adapter.initialize();
-  assert.equal(await adapter.clearBannerOverlay('worker'), true);
-  state = 'residual';
-  assert.equal(await adapter.clearBannerOverlay('worker'), true);
-  state = 'hcom';
-  assert.equal(await adapter.clearBannerOverlay('worker'), false);
-  state = 'draft';
-  assert.equal(await adapter.clearBannerOverlay('worker'), false);
-  assert.deepEqual(calls.filter(args => args[1] === 'inject').map(args => args[3]), ['\x1b', ' \x08', ' \x08']);
-});
-
-test('settleWorker는 초기 터미널 미준비 상태를 기다린 뒤 배너를 해제하고 안정화한다', async () => {
   let step = 0;
   const runner: Runner = async args => {
+    calls.push(args);
     if (args[0] === 'term' && args[1] === 'worker') {
       step++;
       if (step === 1) return { code: 1, stderr: "Error: 'worker' is headless, so it has no terminal screen", stdout: '' };
-      if (step === 2) return { code: 0, stderr: '', stdout: JSON.stringify({ ready: true, prompt_empty: false, input_text: 'for shortcuts', lines: ['(Google AI Pro)', 'esc to dismiss', '> for shortcuts'] }) };
       return { code: 0, stderr: '', stdout: JSON.stringify({ ready: true, prompt_empty: true, input_text: '', lines: ['(Google AI Pro)', '>'] }) };
+    }
+    if (args[0] === 'list' && args[1] === '--json') {
+      return { code: 0, stderr: '', stdout: JSON.stringify(step >= 2 ? [{ name: 'worker', base_name: 'worker', tool: 'agy', status: 'listening', process_bound: true }] : []) };
     }
     return { code: 0, stderr: '', stdout: 'Relay: not configured\n' };
   };
   const adapter = new HcomAdapter({ projectId: 'a', cwd: 'C:\\project', hcomDir: 'C:\\isolated' }, runner);
   await adapter.initialize();
-  assert.equal(await adapter.settleWorker('worker', 10_000), true);
-  assert.ok(step >= 5);
+  assert.equal(await adapter.settleWorker('worker', 5_000), true);
+  assert.equal(calls.filter(args => args[0] === 'term' && args[1] === 'inject').length, 0);
   assert.equal(await adapter.settleWorker('worker', 0), false);
 });
 
-test('settleWorker는 Ink 프레임에서 Ctrl+L 재정렬 후 입력 에코를 검증한다', async () => {
+test('settleWorker는 headless 워커가 hcom listening 상태이면 터미널 화면 없이도 즉시 준비 완료로 인정한다', async () => {
   const calls: string[][] = [];
-  let inputText = '';
   const runner: Runner = async args => {
     calls.push(args);
-    if (args[0] === 'term' && args[1] === 'inject' && args[2] === 'worker') {
-      if (args[3] === 'x') inputText = 'x';
-      if (args[3] === '\x15') inputText = '';
-      return { code: 0, stderr: '', stdout: '' };
-    }
     if (args[0] === 'term' && args[1] === 'worker') {
+      return { code: 1, stderr: "Error: 'worker' is headless, so it has no terminal screen", stdout: '' };
+    }
+    if (args[0] === 'list' && args[1] === '--json') {
       return {
         code: 0,
         stderr: '',
-        stdout: JSON.stringify({
-          ready: inputText === '',
-          prompt_empty: inputText === '',
-          input_text: inputText,
-          lines: ['(Google AI Pro)', '────────', `>${inputText ? ` ${inputText}` : ''}`, '────────', '? for shortcuts'],
-        }),
+        stdout: JSON.stringify([{ name: 'worker', base_name: 'worker', tool: 'codex', status: 'listening', process_bound: true }]),
       };
     }
     return { code: 0, stderr: '', stdout: 'Relay: not configured\n' };
   };
   const adapter = new HcomAdapter({ projectId: 'a', cwd: 'C:\\project', hcomDir: 'C:\\isolated' }, runner);
   await adapter.initialize();
-  assert.equal(await adapter.settleWorker('worker', 10_000), true);
-  const injected = calls.filter(args => args[0] === 'term' && args[1] === 'inject').map(args => args[3]);
-  assert.deepEqual(injected, ['\x0c', 'x', '\x15']);
-});
-
-test('isJammedTerminal과 clearJammedInput은 미제출 hcom 입력만 Ctrl+U/Ctrl+L로 정리한다', async () => {
-  assert.equal(isJammedTerminal({ ready: false, promptEmpty: false, inputText: '<hcom>[request #6] beta -> milo</hcom>', lines: ['>', '? for shortcuts'] }, 6), true);
-  assert.equal(isJammedTerminal({ ready: false, promptEmpty: null, inputText: null, lines: ['───', '> <hcom>[request #6]', 'milo</hcom>', '───'] }, 6), true);
-  assert.equal(isJammedTerminal({ ready: true, promptEmpty: true, inputText: '', lines: ['  <hcom>[request #6] laza -> bira</hcom>', '────', '? for shortcuts'] }, 6), false);
-  assert.equal(isJammedTerminal({ ready: false, promptEmpty: false, inputText: '<hcom>[request #6]', lines: ['>'] }, 8), false);
-  assert.equal(isJammedTerminal({ ready: false, promptEmpty: false, inputText: '<hcom>[request #6]', lines: ['● Running', 'esc to cancel'] }, 6), false);
-  assert.equal(isJammedTerminal({ ready: false, promptEmpty: false, inputText: 'draft', lines: ['> <hcom>[request #6]', '> draft'] }, 6), false);
-  const repeated = '  worker</hcom><hcom>[request #6] codex -> worker</hcom>';
-  const wrapped = [repeated, '────', '? for shortcuts', ...Array<string>(24).fill('')];
-  assert.equal(isJammedTerminal({ ready: true, promptEmpty: false, inputText: '<hcom>[request #1]', lines: wrapped, cursorRow: 0 }, 6), true);
-  assert.equal(isJammedTerminal({ ready: true, promptEmpty: true, inputText: '', lines: [repeated, ...wrapped] }, 6), true);
-
-  const calls: string[][] = [];
-  let jammed: 'input' | 'frame' | 'resumed' | 'idle' = 'input';
-  const runner: Runner = async args => {
-    calls.push(args);
-    if (args[0] === 'term' && args[1] === 'worker') {
-      return {
-        code: 0,
-        stderr: '',
-        stdout: jammed === 'input'
-          ? JSON.stringify({ ready: false, prompt_empty: false, input_text: '<hcom>[request #6]</hcom>', lines: ['<hcom>[request #6]</hcom>'] })
-          : jammed === 'frame'
-            ? JSON.stringify({ ready: true, prompt_empty: true, input_text: '', lines: ['<hcom>[request #6] a -> b</hcom><hcom>[request #6] a -> b</hcom>', '────', '>', '────', '? for shortcuts'] })
-            : jammed === 'resumed'
-              ? JSON.stringify({ ready: true, prompt_empty: false, input_text: '<hcom>[request #1]', cursor: [2, 31], lines: ['> <hcom>[request #1]', '● Ran 2 commands', '  <hcom>[request #6] a -> b</hcom>', '────'] })
-              : JSON.stringify({ ready: true, prompt_empty: true, input_text: '', lines: ['> <hcom>[request #1]', '>', 'esc to cancel'] }),
-      };
-    }
-    return { code: 0, stderr: '', stdout: 'Relay: not configured\n' };
-  };
-  const adapter = new HcomAdapter({ projectId: 'a', cwd: 'C:\\project', hcomDir: 'C:\\isolated' }, runner);
-  await adapter.initialize();
-  assert.equal(await adapter.clearJammedInput('worker', 6), true);
-  assert.deepEqual(calls[2], ['term', 'inject', 'worker', '\x15\x0c']);
-  jammed = 'frame';
-  assert.equal(await adapter.clearJammedInput('worker', 6), true);
-  assert.deepEqual(calls[4], ['term', 'inject', 'worker', '\x0c']);
-  jammed = 'resumed';
-  assert.equal(await adapter.clearJammedInput('worker', 6), true);
-  assert.deepEqual(calls[6], ['term', 'inject', 'worker', '\x0c']);
-  jammed = 'idle';
-  assert.equal(await adapter.clearJammedInput('worker', 6), false);
-  assert.equal(calls.length, 8);
+  assert.equal(await adapter.settleWorker('worker', 5_000, 'codex'), true);
+  assert.equal(calls.filter(args => args[0] === 'term' && args[1] === 'inject').length, 0);
 });
 
 test('정확한 회신만 결과로 인정하고 ACK와 다른 이벤트를 거부한다', () => {
   const event: HcomEvent = { projectId: 'a', id: 8, type: 'message', data: { from: 'worker', sender_kind: 'instance', scope: 'mentions', delivered_to: ['codex'], reply_to: '7', intent: 'inform', text: '완료' } };
   assert.equal(isWorkerReply(event, 'a', codex, worker, 7), true);
+  assert.equal(
+    isWorkerReply(
+      { ...event, data: { ...event.data, scope: 'broadcast', delivered_to: ['codex', 'other-worker'] } },
+      'a',
+      codex,
+      worker,
+      7,
+    ),
+    true,
+  );
+  assert.equal(
+    isWorkerReply(
+      { ...event, data: { ...event.data, reply_to: undefined, intent: undefined, scope: 'broadcast', delivered_to: ['codex', 'other-worker'] } },
+      'a',
+      codex,
+      worker,
+      7,
+    ),
+    true,
+  );
+  assert.equal(
+    isWorkerReply(
+      { ...event, data: { ...event.data, reply_to: '#7' } },
+      'a',
+      codex,
+      worker,
+      7,
+    ),
+    true,
+  );
   assert.equal(isWorkerReply({ ...event, data: { ...event.data, intent: 'ack' } }, 'a', codex, worker, 7), false);
   assert.equal(isWorkerReply(event, 'b', codex, worker, 7), false);
   assert.equal(isWorkerReply(event, 'a', codex, worker, 6), false);
@@ -348,50 +298,6 @@ test('다른 worktree 경로로 워커를 시작·재개할 때 --dir 인자와 
     args: ['r', 'worker', '--headless', '--json', '--go', '--dir', 'C:\\project-wt', '--', '--settings', 'C:\\isolated\\agy.json'],
     cwd: 'C:\\project-wt',
   });
-});
-
-test('settleWorker 에코 프로브가 일반 사용자 입력을 덮어쓰지 않고 재시도 전 입력을 정리한다', async () => {
-  const injected: string[] = [];
-  let mode: 'foreign' | 'retry' = 'foreign';
-  let attempt = 0;
-  let inputText = '';
-  const runner: Runner = async args => {
-    if (args[0] === 'term' && args[1] === 'inject' && args[2] === 'worker') {
-      injected.push(args[3]!);
-      if (mode === 'retry') {
-        if (args[3] === 'x') {
-          attempt++;
-          inputText = attempt >= 2 ? 'x' : '';
-        } else if (args[3] === '\x15') {
-          inputText = '';
-        }
-      }
-      return { code: 0, stderr: '', stdout: '' };
-    }
-    if (args[0] === 'term' && args[1] === 'worker') {
-      const text = mode === 'foreign' && injected.includes('x') ? 'user draft' : inputText;
-      return {
-        code: 0,
-        stderr: '',
-        stdout: JSON.stringify({
-          ready: text === '',
-          prompt_empty: text === '',
-          input_text: text,
-          lines: ['(Google AI Pro)', '────────', `>${text ? ` ${text}` : ''}`, '────────', '? for shortcuts'],
-        }),
-      };
-    }
-    return { code: 0, stderr: '', stdout: 'Relay: not configured\n' };
-  };
-  const adapter = new HcomAdapter({ projectId: 'a', cwd: 'C:\\project', hcomDir: 'C:\\isolated' }, runner);
-  await adapter.initialize();
-  assert.equal(await adapter.settleWorker('worker', 3000), false);
-  assert.equal(injected.includes('\x15'), false);
-
-  injected.length = 0;
-  mode = 'retry';
-  assert.equal(await adapter.settleWorker('worker', 12_000), true);
-  assert.deepEqual(injected, ['\x0c', 'x', '\x15', '\x0c', 'x', '\x15']);
 });
 
 test('settleWorker는 워크스페이스 신뢰 프롬프트 감지 시 타임아웃을 기다리지 않고 즉시 실패한다', async () => {

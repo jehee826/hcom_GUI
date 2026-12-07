@@ -72,9 +72,7 @@ function makeFakeHcom(scope: ProjectScope): HcomClient {
     },
     async getStoppedWorker(): Promise<StoppedParticipant | undefined> { return undefined; },
     async settleWorker() { return true; },
-    async clearBannerOverlay() { return false; },
     async readTerminal(): Promise<TerminalState> { return { ready: true, promptEmpty: true, inputText: '', lines: ['>'] }; },
-    async clearJammedInput() { return false; },
     async send(sender: Participant, target: Participant, text: string): Promise<Receipt> {
       const eventId = seq++;
       emit({ projectId: scope.projectId, id: eventId, type: 'message', instance: sender.name, data: { from: sender.name, sender_kind: 'instance', intent: 'request', delivered_to: [target.name], text } });

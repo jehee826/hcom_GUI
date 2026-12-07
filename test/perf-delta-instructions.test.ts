@@ -78,9 +78,7 @@ test('최근 이력 페이지네이션, 비동기 진단 캐시, SSE delta, 사�
       return { projectId: scope.projectId, name: 'varo', tool: 'antigravity', sessionId: 'conv-varo', directory: scope.cwd };
     },
     async settleWorker() { return true; },
-    async clearBannerOverlay() { return false; },
     async readTerminal(): Promise<TerminalState> { return { ready: true, promptEmpty: true, inputText: '', lines: ['>'] }; },
-    async clearJammedInput() { return false; },
     async send(sender, target, text): Promise<Receipt> {
       const eventId = nextEventId++;
       emitHcom({ projectId: scope.projectId, id: eventId, type: 'message', data: { from: sender.name, sender_kind: 'instance', intent: 'request', delivered_to: [target.name], text } });

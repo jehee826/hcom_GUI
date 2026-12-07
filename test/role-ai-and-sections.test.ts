@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { extractAgyToolCall } from '../src/agy/index.ts';
+import { extractAgyToolCall, extractAgyToolCalls } from '../src/agy/index.ts';
 import { HcomAdapter, type CommandResult, type HcomEvent, type Participant, type ProjectScope, type TerminalState, type WorkerBinding } from '../src/hcom/index.ts';
 import { ProjectManager, type CodexClient, type HcomClient } from '../src/runtime/index.ts';
 import { startGuiServer } from '../src/server/index.ts';
@@ -93,11 +93,9 @@ function makeMultiEngineHcom(scope: ProjectScope): {
       return { projectId: scope.projectId, name: s.name, tool: s.tool, sessionId: s.sessionId, directory: s.cwd };
     },
     async settleWorker() { return true; },
-    async clearBannerOverlay() { return false; },
     async readTerminal(): Promise<TerminalState> {
       return { ready: true, promptEmpty: true, inputText: '', lines: ['>'] };
     },
-    async clearJammedInput() { return false; },
     async send(sender, target, text) {
       const eventId = ++seq;
       const replyId = ++seq;
@@ -438,6 +436,22 @@ test('extractAgyToolCall과 HcomAdapter codex 워커 실행/검증 인자가 정
   assert.equal(parsed.commentary, '워커 목록을 확인하겠습니다.');
   assert.equal(extractAgyToolCall('일반 답변입니다.'), null);
 
+  // 병렬 호출: 다중 hcom_tool_call 블록 및 JSON 배열 파싱 검증
+  const multiBlocks = extractAgyToolCalls(
+    '두 워커에 병렬 위임합니다.\n```hcom_tool_call\n{"name":"delegate_work","arguments":{"workerId":"w1","task":"A"}}\n```\n```hcom_tool_call\n{"name":"delegate_work","arguments":{"workerId":"w2","task":"B"}}\n```',
+  );
+  assert.equal(multiBlocks.calls.length, 2);
+  assert.equal(multiBlocks.calls[0]?.arguments.workerId, 'w1');
+  assert.equal(multiBlocks.calls[1]?.arguments.workerId, 'w2');
+  assert.equal(multiBlocks.commentary, '두 워커에 병렬 위임합니다.');
+
+  const arrayBlock = extractAgyToolCalls(
+    '배열 병렬 위임\n```hcom_tool_call\n[{"name":"delegate_work","arguments":{"workerId":"w1","task":"X"}},{"name":"delegate_work","arguments":{"workerId":"w2","task":"Y"}}]\n```',
+  );
+  assert.equal(arrayBlock.calls.length, 2);
+  assert.equal(arrayBlock.calls[0]?.arguments.task, 'X');
+  assert.equal(arrayBlock.calls[1]?.arguments.task, 'Y');
+
   const calls: string[][] = [];
   const runner = async (args: string[]): Promise<CommandResult> => {
     calls.push(args);
@@ -504,7 +518,25 @@ test('UI에서 우측 하단 hcom 활동 영역이 제거되고 설정·섹션·
   assert.equal(html.includes('id="openRegisterBtn"'), false);
   assert.equal(html.includes('id="headerBranchBadge"'), true);
   assert.equal(html.includes('id="openFolderBtn"'), true);
-  assert.equal(html.includes('id="openVscodeBtn"'), true);
+  assert.equal(html.includes('id="openVscodeBtn"'), false);
+  assert.equal(html.includes('id="renameProjectBtn"'), true);
+  assert.equal(html.includes('id="resetSessionBtn"'), true);
+  assert.equal(html.includes('id="addWorkerCwdInput"'), false);
+  assert.equal(html.includes('id="renameModal"'), true);
+  assert.equal(html.includes('id="assignFolderModal"'), true);
+  assert.equal(html.includes('id="ledHoverTooltip"'), true);
+  assert.equal(appTs.includes('workerLedClass'), true);
+  assert.equal(appTs.includes('workerLedTooltipText'), true);
+  assert.equal(appTs.includes('workerStatusLabel'), false);
+  assert.equal(appTs.includes('statusDotClass'), false);
+  assert.equal(appTs.includes('expandedDelegations'), false);
+  assert.equal(appTs.includes('buildInlineDelegationsElement'), true);
+  assert.equal(css.includes('.inline-delegation-card'), true);
+  assert.equal(appTs.includes('접수 중'), false);
+  assert.equal(css.includes('.worker-led.led-on'), true);
+  assert.equal(css.includes('.worker-led.led-working'), true);
+  assert.equal(css.includes('.worker-led.led-off'), true);
+  assert.equal(css.includes('position: fixed;'), true);
   assert.equal(html.includes('id="scrollToBottomBtn"'), true);
   assert.equal(html.includes('id="orchEnginePickerBtn"'), true);
   assert.equal(html.includes('id="fileDiffModal"'), true);
@@ -682,8 +714,91 @@ test('종료된 요청에 남은 잔류 위임과 워커 정지 이후에도 AI 
   }
 });
 
-test('오케스트레이터에 명령을 보내면 정지 상태인 프로젝트의 모든 워커가 자동으로 함께 켜진다', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'hcom-v110-autostart-workers-'));
+test('오케스트레이터 자율성: 워커를 강제로 켜지 않고도 혼자 완수하며, dynamicTools로 워커 존재를 인지하고 위임 실패 시 직접 마무리한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-v120-orch-autonomy-'));
+  const dataDir = join(root, 'data');
+  const dir = join(root, 'proj');
+  mkdirSync(dir, { recursive: true });
+
+  let seenDynamicTools: Array<{ name: string; description: string }> = [];
+  let delegateFailureNotice = '';
+  let failWorkerLaunch = false;
+
+  const manager = new ProjectManager({
+    dataDir,
+    codexCommand: 'mock-codex',
+    createCodex: async opts => {
+      seenDynamicTools = (opts.dynamicTools ?? []).map(t => ({ name: t.name, description: t.description }));
+      return {
+        async startThread() { return 'th-auto-1'; },
+        async resumeThread(id) { return id; },
+        async runTurn(input) {
+          if ('text' in input && input.text.includes('위임 시도')) {
+            const workersRes = await opts.onToolCall!({ callId: 'c-list', tool: 'list_workers', arguments: {} });
+            const workers = JSON.parse(workersRes.contentItems[0]!.text) as Array<{ workerId: string }>;
+            const delRes = await opts.onToolCall!({
+              callId: 'c-del-fail',
+              tool: 'delegate_work',
+              arguments: { workerId: workers[0]!.workerId, task: '실패할 위임' },
+            });
+            assert.equal(delRes.success, false);
+            delegateFailureNotice = delRes.contentItems[0]!.text;
+            return { threadId: 'th-auto-1', turnId: 't-2', status: 'completed', finalText: '워커 시작 실패로 오케스트레이터가 직접 완료했습니다.' };
+          }
+          return { threadId: 'th-auto-1', turnId: 't-1', status: 'completed', finalText: '오케스트레이터 단독 완료' };
+        },
+        async close() {},
+      };
+    },
+    createHcom: scope => {
+      const base = makeMultiEngineHcom(scope).client;
+      const origLaunch = base.launchWorker.bind(base);
+      base.launchWorker = async opts => {
+        if (failWorkerLaunch) throw new Error('모의 워커 실행 실패');
+        return origLaunch(opts);
+      };
+      return base;
+    },
+  });
+
+  try {
+    const snap = manager.registerProject(dir, { name: 'AutonomyProj', defaultWorkerName: 'UI워커' });
+    const pid = snap.project.projectId;
+    const w2 = await manager.addWorker(pid, { requestKey: 'add-w2', name: '보조 워커', aiEngine: 'codex', start: false });
+
+    assert.equal(manager.store.listWorkers(pid).length, 2);
+    assert.ok(manager.store.listWorkers(pid).every(w => w.status === 'stopped'));
+
+    // 1. 오케스트레이터 단독 작업 완수 + 정지된 워커를 강제로 켜지 않음
+    const res = await manager.submitRequest(pid, 'req-solo-1', '간단한 수정 혼자 해줘');
+    assert.equal(res.status, 'completed');
+    assert.equal(res.finalText, '오케스트레이터 단독 완료');
+
+    // 워커 목록을 dynamicTools에서 기본 인지해야 함
+    const delegateTool = seenDynamicTools.find(t => t.name === 'delegate_work');
+    assert.ok(delegateTool);
+    assert.match(delegateTool.description, /UI워커/);
+    assert.match(delegateTool.description, /보조 워커/);
+
+    // 워커는 강제 기동되지 않고 stopped 상태 유지
+    const workersAfter = manager.store.listWorkers(pid);
+    assert.equal(workersAfter.find(w => w.workerId === snap.workers[0]!.workerId)?.status, 'stopped');
+    assert.equal(workersAfter.find(w => w.workerId === w2.workerId)?.status, 'stopped');
+
+    // 2. 오케스트레이터가 위임을 시도했으나 워커 시작이 실패해도 요청 전체가 터지지 않고 직접 완수 가능
+    failWorkerLaunch = true;
+    const res2 = await manager.submitRequest(pid, 'req-solo-fallback-2', '위임 시도 후 폴백');
+    assert.equal(res2.status, 'completed');
+    assert.match(delegateFailureNotice, /시작 실패/);
+    assert.match(res2.finalText ?? '', /직접 완료/);
+  } finally {
+    await manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('오케스트레이터 단독 완수: hcom startCodex가 실패해도 오케스트레이터 세션은 단독 작업을 정상 완료한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-v120-orch-no-hcom-participant-'));
   const dataDir = join(root, 'data');
   const dir = join(root, 'proj');
   mkdirSync(dir, { recursive: true });
@@ -692,37 +807,27 @@ test('오케스트레이터에 명령을 보내면 정지 상태인 프로젝트
     dataDir,
     codexCommand: 'mock-codex',
     createCodex: async () => ({
-      async startThread() { return 'th-auto-1'; },
+      async startThread() { return 'th-solo-only'; },
       async resumeThread(id) { return id; },
-      async runTurn() { return { threadId: 'th-auto-1', turnId: 't-1', status: 'completed', finalText: '확인했습니다.' }; },
+      async runTurn() { return { threadId: 'th-solo-only', turnId: 't-solo', status: 'completed', finalText: 'hcom 참가자 없이도 단독 완료' }; },
       async close() {},
     }),
-    createHcom: scope => makeMultiEngineHcom(scope).client,
+    createHcom: scope => {
+      const base = makeMultiEngineHcom(scope).client;
+      base.startCodex = async () => { throw new Error('일시적 hcom start 실패'); };
+      return base;
+    },
   });
 
   try {
-    const snap = manager.registerProject(dir, { name: 'AutoStartProj' });
-    const pid = snap.project.projectId;
-    const w2 = await manager.addWorker(pid, { requestKey: 'add-w2', name: '보조 워커', aiEngine: 'codex', start: false });
-
-    assert.equal(manager.store.listWorkers(pid).length, 2);
-    assert.ok(manager.store.listWorkers(pid).every(w => w.status === 'stopped'));
-
-    const res = await manager.submitRequest(pid, 'req-auto-1', '작업 시작해줘');
+    const snap = manager.registerProject(dir, { name: 'SoloOnlyProj' });
+    const res = await manager.submitRequest(snap.project.projectId, 'req-solo-only', '단독 작업 1');
     assert.equal(res.status, 'completed');
-
-    // 백그라운드 워커 자동 시작 완료 대기
-    const deadline = Date.now() + 2000;
-    while (Date.now() < deadline) {
-      const workers = manager.store.listWorkers(pid);
-      if (workers.every(w => w.status === 'ready')) break;
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-
-    const workersAfter = manager.store.listWorkers(pid);
-    assert.equal(workersAfter.length, 2);
-    assert.equal(workersAfter.find(w => w.workerId === snap.workers[0]!.workerId)?.status, 'ready');
-    assert.equal(workersAfter.find(w => w.workerId === w2.workerId)?.status, 'ready');
+    assert.equal(res.finalText, 'hcom 참가자 없이도 단독 완료');
+    // 2번째 연속 요청(기존 세션 재사용 경로)도 hcom 실패에 막히지 않고 완료되어야 함
+    const res2 = await manager.submitRequest(snap.project.projectId, 'req-solo-only-2', '단독 작업 2');
+    assert.equal(res2.status, 'completed');
+    assert.equal(res2.finalText, 'hcom 참가자 없이도 단독 완료');
   } finally {
     await manager.shutdownAll();
     rmSync(root, { recursive: true, force: true });
@@ -797,15 +902,543 @@ test('작업 완료 시 변경 파일(+/-) 요약과 Diff 조회 API, 전역 SSE
     assert.match(sseText, /project\.event/);
     sseAbort.abort();
 
-    // Open validation: bad target -> 400
+    // Open validation: bad target / removed vscode target -> 400
     const badOpen = await fetch(`${handle.baseUrl}/api/projects/${pid}/open`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ target: 'unknown' }),
+      body: JSON.stringify({ target: 'vscode' }),
     });
     assert.equal(badOpen.status, 400);
   } finally {
     await handle.close();
+    await manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.2.0: 프로젝트·워커 이름 변경, 우클릭 작업 폴더 재할당, 3색 워커 LED 및 실 CLI 진행 문구가 동작한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-v120-features-'));
+  const dataDir = join(root, 'data');
+  const dirA = join(root, 'folder-a');
+  const dirB = join(root, 'folder-b');
+  mkdirSync(dirA, { recursive: true });
+  mkdirSync(dirB, { recursive: true });
+
+  const manager = new ProjectManager({
+    dataDir,
+    codexCommand: 'mock-codex',
+    createHcom: scope => makeMultiEngineHcom(scope).client,
+  });
+
+  const handle = await startGuiServer({
+    manager,
+    appVersion: '1.2.0',
+    token: 'tok-v120',
+  });
+  const headers = { 'content-type': 'application/json', 'x-hcom-token': 'tok-v120' };
+
+  try {
+    const snap = manager.registerProject(dirA, { name: 'InitialProj' });
+    const pid = snap.project.projectId;
+    const wid = snap.workers[0]!.workerId;
+
+    // 1. Rename project via PATCH /api/projects/:projectId
+    const renameProjRes = await fetch(`${handle.baseUrl}/api/projects/${pid}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ name: 'RenamedProj' }),
+    });
+    assert.equal(renameProjRes.status, 200);
+    const renameProjJson = await renameProjRes.json() as { snapshot: { project: { name: string; rootPath: string } } };
+    assert.equal(renameProjJson.snapshot.project.name, 'RenamedProj');
+
+    // 2. Rename worker via PATCH /api/projects/:projectId/workers/:workerId/settings
+    const renameWorkerRes = await fetch(`${handle.baseUrl}/api/projects/${pid}/workers/${wid}/settings`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ name: '리뷰 워커' }),
+    });
+    assert.equal(renameWorkerRes.status, 200);
+    const renameWorkerJson = await renameWorkerRes.json() as { worker: { name: string } };
+    assert.equal(renameWorkerJson.worker.name, '리뷰 워커');
+
+    // 3. Assign project working folder via PATCH /api/projects/:projectId { folderPath }
+    const assignRes = await fetch(`${handle.baseUrl}/api/projects/${pid}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ folderPath: dirB }),
+    });
+    assert.equal(assignRes.status, 200);
+    const assignJson = await assignRes.json() as { snapshot: { project: { rootPath: string }; codex: { cwd: string }; workers: Array<{ cwd: string; status: string }> } };
+    assert.equal(assignJson.snapshot.project.rootPath, dirB);
+    assert.equal(assignJson.snapshot.codex.cwd, dirB);
+    assert.equal(assignJson.snapshot.workers[0]?.cwd, dirB);
+
+    // 4. Assigning folder while worker is working must reject with 409
+    manager.store.updateWorker(pid, wid, { status: 'working' });
+    const blockedAssign = await fetch(`${handle.baseUrl}/api/projects/${pid}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ folderPath: dirA }),
+    });
+    assert.equal(blockedAssign.status, 409);
+
+    // 5. CLI progress must not emit synthetic 'Codex 요청 분석 시작' on turn/started
+    manager.store.updateWorker(pid, wid, { status: 'ready' });
+    manager.store.acceptRequest({ projectId: pid, requestId: 'req-cli-prog', prompt: 'hello' });
+    const fakeRuntime = {
+      projectId: pid,
+      hcom: makeMultiEngineHcom({ projectId: pid, hcomDir: snap.project.hcomDir, cwd: dirB }).client,
+      settingsPath: join(snap.project.hcomDir, 'agy.json'),
+      launches: new Map(),
+      bindings: new Map(),
+      events: [],
+      eventWaiters: new Set(),
+      reconciled: true,
+      activeRequest: { requestId: 'req-cli-prog', round: 0, abortController: new AbortController() },
+    };
+    const handleProgress = (manager as unknown as { handleCodexProgress: (p: string, r: unknown, ev: { method: string; params: Record<string, unknown> }) => void }).handleCodexProgress;
+    handleProgress.call(manager, pid, fakeRuntime, { method: 'turn/started', params: {} });
+    assert.equal(manager.getRequestProgress(pid, 'req-cli-prog').length, 0);
+
+    handleProgress.call(manager, pid, fakeRuntime, { method: 'item/reasoning/summaryTextDelta', params: { delta: 'Checking repository files' } });
+    const entries = manager.getRequestProgress(pid, 'req-cli-prog');
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]?.summary, 'Checking repository files');
+
+    // 6. Reset session clears threadId cleanly (blocked while active request exists)
+    manager.store.updateRequest(pid, 'req-cli-prog', { status: 'completed' });
+    manager.store.updateCodexSession(pid, { threadId: 'th-old-reset-test', status: 'ready' });
+    const resetRes = await fetch(`${handle.baseUrl}/api/projects/${pid}/reset-session`, {
+      method: 'POST',
+      headers,
+    });
+    assert.equal(resetRes.status, 200);
+    const resetJson = await resetRes.json() as { snapshot: { codex: { threadId: string | null; status: string } } };
+    assert.equal(resetJson.snapshot.codex.threadId, null);
+    assert.equal(resetJson.snapshot.codex.status, 'stopped');
+
+    // 7. Delete project removes from DB without touching local folder files
+    const delRes = await fetch(`${handle.baseUrl}/api/projects/${pid}`, {
+      method: 'DELETE',
+      headers,
+    });
+    assert.equal(delRes.status, 200);
+    const delJson = await delRes.json() as { ok: boolean; deletedProjectId: string; selectedProjectId: string | null };
+    assert.equal(delJson.ok, true);
+    assert.equal(delJson.deletedProjectId, pid);
+    assert.equal(manager.listProjects().length, 0);
+  } finally {
+    await handle.close();
+    await manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('안정성 복구: 죽은 CodexSession 자동 재연결, resumeThread 실패 시 close 누수 방지, 취소 시 즉시 턴 중단 및 락 해제가 동작한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-v120-stability-'));
+  const dataDir = join(root, 'data');
+  const dir = join(root, 'proj');
+  mkdirSync(dir, { recursive: true });
+
+  let connectCount = 0;
+  let closedCount = 0;
+  let mode: 'fail_dead' | 'active_writer' | 'hang_until_abort' | 'ok' = 'fail_dead';
+
+  const manager = new ProjectManager({
+    dataDir,
+    codexCommand: 'mock-codex',
+    createHcom: scope => makeMultiEngineHcom(scope).client,
+    createCodex: async () => {
+      connectCount++;
+      let alive = true;
+      return {
+        isAlive: () => alive,
+        startThread: async () => 'th-stab-1',
+        resumeThread: async id => {
+          if (mode === 'active_writer') {
+            throw new Error('App Server 오류: {"code":-32600,"message":"thread th-stab-1 already has an active writer"}');
+          }
+          return id;
+        },
+        runTurn: async (_input, signal) => {
+          if (mode === 'fail_dead') {
+            alive = false;
+            throw new Error('턴 응답 시간이 초과됐습니다. 접수 여부 확인이 필요합니다.');
+          }
+          if (mode === 'hang_until_abort') {
+            await new Promise<void>((_resolve, reject) => {
+              if (signal?.aborted) {
+                alive = false;
+                reject(new Error('사용자 요청에 의해 취소되었습니다.'));
+                return;
+              }
+              signal?.addEventListener('abort', () => {
+                alive = false;
+                reject(new Error('사용자 요청에 의해 취소되었습니다.'));
+              }, { once: true });
+            });
+          }
+          return { threadId: 'th-stab-1', turnId: `turn-${connectCount}`, status: 'completed', finalText: '정상 완료' };
+        },
+        close: async () => {
+          alive = false;
+          closedCount++;
+        },
+      };
+    },
+  });
+
+  try {
+    const snap = manager.registerProject(dir, { name: 'StabProj' });
+    const pid = snap.project.projectId;
+
+    // 1. 1차 요청에서 타임아웃으로 세션이 죽어도(alive=false), 다음 요청이 자동으로 새 세션을 연결해 성공한다.
+    await assert.rejects(() => manager.submitRequest(pid, 'req-dead-1', '1차 타임아웃'), /턴 응답 시간이 초과/);
+    assert.equal(connectCount, 1);
+
+    // 2. resumeThread에서 already has an active writer 발생 시 client.close() 호출 및 한글 안내 반환
+    mode = 'active_writer';
+    await assert.rejects(() => manager.submitRequest(pid, 'req-writer-2', '2차 writer 충돌'), /다른 hcom_gui 또는 Codex 세션이 이 스레드를 점유 중/);
+    assert.equal(connectCount, 2);
+    assert.equal(closedCount, 1);
+
+    // 3. 정상 모드로 전환 시 자동으로 새 세션 연결 후 성공
+    mode = 'ok';
+    const recovered = await manager.submitRequest(pid, 'req-ok-3', '3차 복구');
+    assert.equal(recovered.status, 'completed');
+    assert.equal(recovered.finalText, '정상 완료');
+    assert.equal(connectCount, 3);
+
+    // 4. 진행 중인 턴을 cancelRequest로 취소하면 AbortSignal로 즉시 중단되고 다음 요청이 락 없이 즉시 실행된다.
+    mode = 'hang_until_abort';
+    const hangingPromise = manager.submitRequest(pid, 'req-cancel-4', '4차 취소 테스트');
+    await new Promise(r => setTimeout(r, 30));
+    const cancelled = await manager.cancelRequest(pid, 'req-cancel-4');
+    assert.equal(cancelled.status, 'cancelled');
+    await hangingPromise.catch(() => {});
+
+    mode = 'ok';
+    const afterCancel = await manager.submitRequest(pid, 'req-after-cancel-5', '5차 취소 직후 요청');
+    assert.equal(afterCancel.status, 'completed');
+    assert.equal(afterCancel.finalText, '정상 완료');
+  } finally {
+    await manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('병렬 위임: 한 턴에 여러 워커에게 동시 delegate_work를 보내고 broadcast/reply_to 누락 회신까지 취합해 완료한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-v120-parallel-'));
+  const dataDir = join(root, 'data');
+  const dir = join(root, 'proj');
+  mkdirSync(dir, { recursive: true });
+
+  let emitHcomEvent: ((ev: { projectId: string; id: number; type: string; instance?: string; data: Record<string, unknown> }) => void) | undefined;
+  let nextEventId = 100;
+  let reviewOutputReceived = '';
+
+  const manager = new ProjectManager({
+    dataDir,
+    codexCommand: 'mock-codex',
+    replyTimeoutMs: 5000,
+    approvalDebounceMs: 15,
+    pollIntervalMs: 20,
+    createHcom: scope => {
+      const base = makeMultiEngineHcom(scope);
+      const client = base.client;
+      const origSend = client.send.bind(client);
+      const origFollow = client.follow.bind(client);
+      client.follow = (afterId, onEvent, onError) => {
+        emitHcomEvent = onEvent;
+        return origFollow(afterId, onEvent, onError);
+      };
+      client.send = async (sender, target, text) => {
+        const receipt = await origSend(sender, target, text);
+        const replyId = ++nextEventId;
+        setTimeout(() => {
+          if (text.includes('50*30')) {
+            // 정상 mentions + reply_to 회신
+            emitHcomEvent?.({
+              projectId: scope.projectId,
+              id: replyId,
+              type: 'message',
+              instance: target.name,
+              data: {
+                from: target.name,
+                sender_kind: 'instance',
+                scope: 'mentions',
+                delivered_to: [sender.name],
+                reply_to: String(receipt.eventId),
+                intent: 'inform',
+                text: '결과: 1500',
+              },
+            });
+          } else {
+            // PowerShell 스플래팅 broadcast + reply_to 누락 회신
+            emitHcomEvent?.({
+              projectId: scope.projectId,
+              id: replyId,
+              type: 'message',
+              instance: target.name,
+              data: {
+                from: target.name,
+                sender_kind: 'instance',
+                scope: 'broadcast',
+                delivered_to: [sender.name, 'other-worker'],
+                text: '결과: 1400',
+              },
+            });
+          }
+        }, 20);
+        return receipt;
+      };
+      return client;
+    },
+    createCodex: async opts => {
+      let turnNo = 0;
+      return {
+        isAlive: () => true,
+        startThread: async () => 'th-parallel-1',
+        resumeThread: async id => id,
+        runTurn: async input => {
+          turnNo++;
+          if (turnNo === 1) {
+            const workersRes = await opts.onToolCall!({ callId: 'c-list', tool: 'list_workers', arguments: {} });
+            const workers = JSON.parse(workersRes.contentItems[0]!.text) as Array<{ workerId: string; name: string }>;
+            assert.equal(workers.length, 2);
+            const [resA, resB] = await Promise.all([
+              opts.onToolCall!({ callId: 'c-del-1', tool: 'delegate_work', arguments: { workerId: workers[0]!.workerId, task: '50*30 계산' } }),
+              opts.onToolCall!({ callId: 'c-del-2', tool: 'delegate_work', arguments: { workerId: workers[1]!.workerId, task: '70*20 계산' } }),
+            ]);
+            assert.equal(resA.success, true);
+            assert.equal(resB.success, true);
+            return { threadId: 'th-parallel-1', turnId: 't-1', status: 'completed' };
+          }
+          if ('toolOutput' in input) {
+            reviewOutputReceived = input.toolOutput.output;
+          }
+          return { threadId: 'th-parallel-1', turnId: 't-2', status: 'completed', finalText: 'UI: 1500 / 백엔드: 1400' };
+        },
+        close: async () => {},
+      };
+    },
+  });
+
+  try {
+    const snap = manager.registerProject(dir, { name: 'ParallelProj', defaultWorkerName: 'UI' });
+    const pid = snap.project.projectId;
+    await manager.addWorker(pid, { name: '백엔드', requestKey: 'add-be-parallel', start: false });
+
+    const done = await manager.submitRequest(pid, 'req-parallel-1', 'UI 50*30, 백엔드 70*20 병렬 계산');
+    assert.equal(done.status, 'completed');
+    assert.equal(done.finalText, 'UI: 1500 / 백엔드: 1400');
+    assert.match(reviewOutputReceived, /1500/);
+    assert.match(reviewOutputReceived, /1400/);
+
+    const dels = manager.listDelegations(pid, 'req-parallel-1');
+    assert.equal(dels.length, 2);
+    assert.ok(dels.every(d => d.status === 'reviewed'));
+  } finally {
+    await manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('병렬 위임 엣지: 형제 워커 승인 상태 보호, request.codex_reviewing SSE 발행, 한 워커 실패 시 형제 보호·오케스트레이터 복구 및 명시 취소 즉시 중단', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-v120-parallel-edge-'));
+  const dataDir = join(root, 'data');
+  const dir = join(root, 'proj');
+  mkdirSync(dir, { recursive: true });
+
+  let emitHcomEvent: ((ev: { projectId: string; id: number; type: string; instance?: string; data: Record<string, unknown> }) => void) | undefined;
+  let nextEventId = 200;
+  let scenario: 'approval_isolation' | 'partial_fail_recovery' | 'explicit_cancel' = 'approval_isolation';
+  let workerBApprovalClearedPrematurely = false;
+  let codexReviewingEventCount = 0;
+  let lastReviewOutput = '';
+
+  const manager = new ProjectManager({
+    dataDir,
+    codexCommand: 'mock-codex',
+    replyTimeoutMs: 5000,
+    approvalDebounceMs: 15,
+    pollIntervalMs: 20,
+    createHcom: scope => {
+      const base = makeMultiEngineHcom(scope);
+      const client = base.client;
+      const origSend = client.send.bind(client);
+      const origFollow = client.follow.bind(client);
+      client.follow = (afterId, onEvent, onError) => {
+        emitHcomEvent = onEvent;
+        return origFollow(afterId, onEvent, onError);
+      };
+      client.send = async (sender, target, text) => {
+        const receipt = await origSend(sender, target, text);
+        if (scenario === 'approval_isolation') {
+          if (text.includes('TASK_A')) {
+            // 워커 A는 승인 대기 진입 후 잠시 뒤 승인 완료 및 회신
+            setTimeout(() => {
+              emitHcomEvent?.({
+                projectId: scope.projectId,
+                id: ++nextEventId,
+                type: 'status',
+                instance: target.name,
+                data: { status: 'blocked', context: 'approval', detail: '파일 쓰기 승인 필요' },
+              });
+            }, 15);
+            setTimeout(() => {
+              const reqNow = manager.store.getRequest(scope.projectId, 'req-edge-1');
+              if (reqNow?.status !== 'waiting_approval' || !reqNow.pendingApproval) {
+                workerBApprovalClearedPrematurely = true;
+              }
+              emitHcomEvent?.({
+                projectId: scope.projectId,
+                id: ++nextEventId,
+                type: 'message',
+                instance: target.name,
+                data: {
+                  from: target.name,
+                  sender_kind: 'instance',
+                  scope: 'mentions',
+                  delivered_to: [sender.name],
+                  reply_to: `#${receipt.eventId}`,
+                  intent: 'inform',
+                  text: 'A 완료',
+                },
+              });
+            }, 220);
+          } else {
+            // 워커 B는 워커 A가 waiting_approval 상태일 때 active 이벤트 및 회신을 보냄
+            setTimeout(() => {
+              emitHcomEvent?.({
+                projectId: scope.projectId,
+                id: ++nextEventId,
+                type: 'status',
+                instance: target.name,
+                data: { status: 'active', context: 'working' },
+              });
+            }, 90);
+            setTimeout(() => {
+              emitHcomEvent?.({
+                projectId: scope.projectId,
+                id: ++nextEventId,
+                type: 'message',
+                instance: target.name,
+                data: {
+                  from: target.name,
+                  sender_kind: 'instance',
+                  scope: 'mentions',
+                  delivered_to: [sender.name],
+                  reply_to: String(receipt.eventId),
+                  intent: 'inform',
+                  text: 'B 완료',
+                },
+              });
+            }, 140);
+          }
+        } else if (scenario === 'partial_fail_recovery') {
+          // 한 워커(A)가 종료되어도 형제 워커(B)는 정상 완료되고 오케스트레이터가 두 결과를 모두 받아 완수한다.
+          if (text.includes('TASK_A')) {
+            setTimeout(() => {
+              emitHcomEvent?.({
+                projectId: scope.projectId,
+                id: ++nextEventId,
+                type: 'life',
+                instance: target.name,
+                data: { action: 'stopped', reason: 'crash' },
+              });
+            }, 25);
+          } else {
+            setTimeout(() => {
+              emitHcomEvent?.({
+                projectId: scope.projectId,
+                id: ++nextEventId,
+                type: 'message',
+                instance: target.name,
+                data: {
+                  from: target.name,
+                  sender_kind: 'instance',
+                  scope: 'mentions',
+                  delivered_to: [sender.name],
+                  reply_to: String(receipt.eventId),
+                  intent: 'inform',
+                  text: 'B 정상 완료',
+                },
+              });
+            }, 70);
+          }
+        }
+        return receipt;
+      };
+      return client;
+    },
+    createCodex: async opts => {
+      let turnNo = 0;
+      return {
+        isAlive: () => true,
+        startThread: async () => 'th-edge-1',
+        resumeThread: async id => id,
+        runTurn: async input => {
+          turnNo++;
+          if ('toolOutput' in input) {
+            lastReviewOutput = input.toolOutput.output;
+            return { threadId: 'th-edge-1', turnId: `t-${turnNo}`, status: 'completed', finalText: '병렬 엣지 완료' };
+          }
+          const workersRes = await opts.onToolCall!({ callId: `c-list-${turnNo}`, tool: 'list_workers', arguments: {} });
+          const workers = JSON.parse(workersRes.contentItems[0]!.text) as Array<{ workerId: string }>;
+          await Promise.all([
+            opts.onToolCall!({ callId: `c-a-${turnNo}`, tool: 'delegate_work', arguments: { workerId: workers[0]!.workerId, task: 'TASK_A' } }),
+            opts.onToolCall!({ callId: `c-b-${turnNo}`, tool: 'delegate_work', arguments: { workerId: workers[1]!.workerId, task: 'TASK_B' } }),
+          ]);
+          return { threadId: 'th-edge-1', turnId: `t-${turnNo}`, status: 'completed' };
+        },
+        close: async () => {},
+      };
+    },
+  });
+
+  try {
+    const snap = manager.registerProject(dir, { name: 'ParallelEdge', defaultWorkerName: 'WorkerA' });
+    const pid = snap.project.projectId;
+    await manager.addWorker(pid, { name: 'WorkerB', requestKey: 'add-wb-edge', start: false });
+
+    const unsub = manager.subscribeEvents(ev => {
+      if (ev.projectId === pid && ev.kind === 'request.codex_reviewing') {
+        codexReviewingEventCount++;
+      }
+    });
+
+    try {
+      // 1. 승인 대기 보호 + #prefix reply_to + request.codex_reviewing SSE 검증
+      const done = await manager.submitRequest(pid, 'req-edge-1', '승인 격리 테스트');
+      assert.equal(done.status, 'completed');
+      assert.equal(workerBApprovalClearedPrematurely, false);
+      assert.equal(codexReviewingEventCount, 1);
+
+      // 2. 워커 A 크래시 시 형제 워커 B는 보호되고 오케스트레이터가 실패 통지 + B 회신을 함께 받아 완수
+      scenario = 'partial_fail_recovery';
+      const recovered = await manager.submitRequest(pid, 'req-edge-2', '부분 실패 복구 테스트');
+      assert.equal(recovered.status, 'completed');
+      assert.match(lastReviewOutput, /B 정상 완료/);
+      assert.match(lastReviewOutput, /워커 실행 실패/);
+      const dels2 = manager.listDelegations(pid, 'req-edge-2');
+      assert.ok(dels2.some(d => d.status === 'failed'));
+      assert.ok(dels2.some(d => d.status === 'reviewed'));
+
+      // 3. 명시적 사용자 취소는 병렬 대기 중인 모든 워커 대기를 즉시 중단
+      scenario = 'explicit_cancel';
+      const cancelStart = Date.now();
+      const cancelPromise = manager.submitRequest(pid, 'req-edge-3', '병렬 취소 테스트');
+      await new Promise(r => setTimeout(r, 60));
+      await manager.cancelRequest(pid, 'req-edge-3');
+      const cancelled = await cancelPromise;
+      assert.equal(cancelled.status, 'cancelled');
+      assert.ok(Date.now() - cancelStart < 2000);
+    } finally {
+      unsub();
+    }
+  } finally {
     await manager.shutdownAll();
     rmSync(root, { recursive: true, force: true });
   }
