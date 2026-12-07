@@ -188,7 +188,6 @@ test('권한 설정·모델 설정·승인 대기 복구(waiting_approval)·실�
       return { projectId: scope.projectId, name: 'varo', tool: 'antigravity', sessionId: 'conv-varo', directory: scope.cwd };
     },
     async settleWorker() { return true; },
-    async clearBannerOverlay() { return false; },
     async readTerminal(): Promise<TerminalState> { return { ready: true, promptEmpty: true, inputText: '', lines: ['>'] }; },
     async injectInput(name, text) {
       injected.push({ name, text });
@@ -207,7 +206,6 @@ test('권한 설정·모델 설정·승인 대기 복구(waiting_approval)·실�
       }
     },
     async readTranscript() { return [{ turn: 1, summary: 'checked files' }]; },
-    async clearJammedInput() { return false; },
     async send(sender, target, text): Promise<Receipt> {
       const eventId = nextEventId++;
       lastProjectId = scope.projectId;

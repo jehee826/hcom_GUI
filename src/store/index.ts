@@ -558,6 +558,7 @@ export class ProjectStore {
     this.dbPath = dbPath;
     if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     if (dbPath !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL;');
     this.initSchema();
@@ -866,6 +867,118 @@ export class ProjectStore {
       }
       this.db.prepare('UPDATE projects SET section_id = ?, updated_at = ? WHERE project_id = ?').run(sectionId, nowIso(), projectId);
       return this.getProject(projectId)!;
+    });
+  }
+
+  updateProject(
+    projectId: string,
+    patch: Partial<{
+      name: string;
+      rootPath: string;
+      gitCommonDir: string;
+      gitCommonDirRaw: string;
+      resetSessionsForFolder: boolean;
+    }>,
+  ): ProjectRecord {
+    return this.transaction(() => {
+      const current = this.getProject(projectId);
+      if (!current) throw new Error(`등록되지 않은 프로젝트입니다: ${projectId}`);
+      const nextName = patch.name !== undefined ? patch.name.trim() : current.name;
+      if (!nextName) throw new Error('프로젝트 이름이 비어 있습니다.');
+
+      const nextRootPath = patch.rootPath !== undefined ? patch.rootPath : current.rootPath;
+      const nextGitCommonDir = patch.gitCommonDir !== undefined ? patch.gitCommonDir : current.gitCommonDirKey;
+      const nextGitCommonDirRaw = patch.gitCommonDirRaw !== undefined ? patch.gitCommonDirRaw : current.gitCommonDir;
+
+      if (patch.rootPath !== undefined) {
+        const dupByCommon = nextGitCommonDir ? this.findProjectByCommonDir(nextGitCommonDir) : undefined;
+        const dupByRoot = this.findProjectByRootPath(nextRootPath);
+        const conflict = dupByCommon && dupByCommon.projectId !== projectId
+          ? dupByCommon
+          : (dupByRoot && dupByRoot.projectId !== projectId ? dupByRoot : undefined);
+        if (conflict) {
+          throw new Error(`이미 같은 프로젝트 폴더가 등록되어 있습니다 (${conflict.name}, projectId=${conflict.projectId}).`);
+        }
+      }
+
+      const now = nowIso();
+      this.db.prepare(`
+        UPDATE projects
+        SET name = ?, root_path = ?, git_common_dir = ?, git_common_dir_raw = ?, updated_at = ?
+        WHERE project_id = ?
+      `).run(nextName, nextRootPath, nextGitCommonDir, nextGitCommonDirRaw, now, projectId);
+
+      if (patch.resetSessionsForFolder) {
+        this.db.prepare(`
+          UPDATE codex_sessions
+          SET cwd = ?, thread_id = NULL, hcom_name = NULL, engine_sessions_json = '{}', status = 'stopped', last_error = NULL, updated_at = ?
+          WHERE project_id = ?
+        `).run(nextRootPath, now, projectId);
+
+        this.db.prepare(`
+          UPDATE workers
+          SET cwd = ?, hcom_name = NULL, conversation_id = NULL, engine_sessions_json = '{}', status = 'stopped', last_error = NULL, updated_at = ?
+          WHERE project_id = ?
+        `).run(nextRootPath, now, projectId);
+      }
+
+      return this.getProject(projectId)!;
+    });
+  }
+
+  deleteProject(projectId: string): { deletedProjectId: string; nextSelectedProjectId: string | null } {
+    return this.transaction(() => {
+      const current = this.getProject(projectId);
+      if (!current) throw new Error(`등록되지 않은 프로젝트입니다: ${projectId}`);
+      this.db.prepare('DELETE FROM delegations WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM requests WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM workers WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM codex_sessions WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM hcom_cursors WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM handoffs WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM project_events WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM projects WHERE project_id = ?').run(projectId);
+
+      const selected = this.getSelectedProjectId();
+      let nextSelectedProjectId = selected;
+      if (selected === projectId) {
+        const remaining = this.listProjects();
+        nextSelectedProjectId = remaining[0]?.projectId ?? null;
+        if (nextSelectedProjectId) {
+          this.db.prepare(`
+            INSERT INTO app_state (key, value) VALUES ('selected_project_id', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+          `).run(nextSelectedProjectId);
+        } else {
+          this.db.prepare("DELETE FROM app_state WHERE key = 'selected_project_id'").run();
+        }
+      }
+      return { deletedProjectId: projectId, nextSelectedProjectId };
+    });
+  }
+
+  resetCodexSessionThread(projectId: string): CodexSessionRecord {
+    return this.transaction(() => {
+      const current = this.getCodexSession(projectId);
+      if (!current) throw new Error(`등록되지 않은 프로젝트입니다: ${projectId}`);
+      const engineSessions: Partial<Record<AiEngine, OrchestratorEngineState>> = { ...current.engineSessions };
+      const curEngineState = engineSessions[current.aiEngine];
+      engineSessions[current.aiEngine] = {
+        sessionId: null,
+        hcomName: null,
+        model: curEngineState?.model ?? current.model,
+        reasoningEffort: curEngineState?.reasoningEffort ?? current.reasoningEffort,
+        serviceTier: curEngineState?.serviceTier ?? current.serviceTier,
+        lastSeenRequestId: null,
+        needsContextHandoff: false,
+      };
+      const now = nowIso();
+      this.db.prepare(`
+        UPDATE codex_sessions
+        SET thread_id = NULL, hcom_name = NULL, engine_sessions_json = ?, status = 'stopped', last_error = NULL, updated_at = ?
+        WHERE project_id = ?
+      `).run(JSON.stringify(engineSessions), now, projectId);
+      return this.getCodexSession(projectId)!;
     });
   }
 

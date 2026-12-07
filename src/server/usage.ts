@@ -180,6 +180,7 @@ async function fetchCodexRateLimitsLive(codexCommand?: string, timeoutMs = 8000)
       settled = true;
       clearTimeout(globalTimer);
       rl.close();
+      try { child.stdin.end(); } catch {}
       try { child.kill(); } catch {}
       resolve(snapshot);
     };

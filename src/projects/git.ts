@@ -41,11 +41,13 @@ export function normalizePathKey(value: string): string {
 }
 
 function runGit(cwd: string, args: string[]): string {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
+    timeout: 15_000,
+    maxBuffer: 10 * 1024 * 1024,
   }).trim();
 }
 
@@ -299,7 +301,11 @@ export function readFileDiffPreview(cwd: string, relPath: string): { path: strin
     const fullPath = resolve(realCwd, safeRel);
     const st = statSync(fullPath);
     if (st.isFile() && st.size <= 256_000) {
-      const content = readFileSync(fullPath, 'utf8').slice(0, 20_000);
+      const buf = readFileSync(fullPath);
+      if (buf.includes(0)) {
+        return { path: safeRel, diff: '(바이너리 파일은 미리보기를 지원하지 않습니다.)' };
+      }
+      const content = buf.toString('utf8').slice(0, 20_000);
       const preview = content.split(/\r?\n/).map(line => `+ ${line}`).join('\n');
       return { path: safeRel, diff: `--- /dev/null\n+++ b/${safeRel}\n${preview}` };
     }

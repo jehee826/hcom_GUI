@@ -214,7 +214,13 @@ export class HcomAdapter {
     return launch;
   }
   private async listActive(): Promise<Record<string, unknown>[]> {
-    const value: unknown = JSON.parse(await this.command(['list', '--json']));
+    const raw = await this.command(['list', '--json']);
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      throw new Error('참가자 목록 JSON 확인 필요');
+    }
     if (!Array.isArray(value) || !value.every((item): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item))) throw new Error('참가자 목록 확인 필요');
     return value;
   }
@@ -297,8 +303,14 @@ export class HcomAdapter {
       throw new Error('워커 프로세스 또는 세션이 변경되었습니다');
     }
     await this.command(['kill', name]);
-    if ((await this.listActive()).some(item => item.name === name)) throw new Error('워커 종료 확인 필요');
-    this.launches.delete(name);
+    for (let i = 0; i < 6; i++) {
+      if (!(await this.listActive()).some(item => item.name === name)) {
+        this.launches.delete(name);
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    throw new Error('워커 종료 확인 필요');
   }
   async stopLaunch(launch: WorkerLaunch, expectedSessionId?: string, expectedCwd?: string): Promise<void> {
     this.requireReady();
@@ -307,7 +319,12 @@ export class HcomAdapter {
     if (current) {
       if (current.process_bound !== true || (expectedSessionId && current.session_id && current.session_id !== expectedSessionId)) throw new Error('워커 프로세스 또는 세션이 변경되었습니다');
       await this.command(['kill', launch.name]);
-      if (await this.findWorker(launch.name, expectedCwd)) throw new Error('워커 종료 확인 필요');
+      let stillAlive = true;
+      for (let i = 0; i < 6; i++) {
+        if (!(await this.findWorker(launch.name, expectedCwd))) { stillAlive = false; break; }
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+      if (stillAlive) throw new Error('워커 종료 확인 필요');
     }
     this.launches.delete(launch.name);
   }
@@ -366,122 +383,37 @@ export class HcomAdapter {
     }
     return out;
   }
-  // agy 1.5.18 시작 공지 배너가 프롬프트를 밀어낼 때 구분선·단축키 안내가 입력칸에 겹친다.
-  async clearBannerOverlay(name: string, initialTerm?: TerminalState): Promise<boolean> {
-    let term = initialTerm ?? await this.readTerminal(name);
-    const hasBanner = term.lines.some(line => line.includes('esc to dismiss'));
-    const input = term.inputText?.trim() ?? '';
-    const artifact = /^(?:for shortcuts|─+)$/;
-    if (!term.ready || (input && !artifact.test(input))) return false;
-    if (!artifact.test(input) && !(hasBanner && term.promptEmpty === true)) return false;
-    if (hasBanner) {
-      await this.command(['term', 'inject', name, '\x1b']);
-      await new Promise(resolve => setTimeout(resolve, 250));
-      term = await this.readTerminal(name);
-    }
-    if (term.ready && term.promptEmpty === false && artifact.test(term.inputText?.trim() ?? '')) {
-      await this.command(['term', 'inject', name, ' \x08']);
-    }
-    return true;
-  }
-  private async probeInputEcho(name: string): Promise<boolean> {
-    await this.command(['term', 'inject', name, 'x']);
-    const echoDeadline = Date.now() + 2500;
-    let echoed = false;
-    let foreignDraft = false;
-    while (Date.now() < echoDeadline) {
-      const term = await this.readTerminal(name);
-      const input = term.inputText?.trim() ?? '';
-      if (input === 'x') { echoed = true; break; }
-      if (input && !/^x+$/.test(input)) { foreignDraft = true; break; }
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    if (foreignDraft) return false;
-    await this.command(['term', 'inject', name, '\x15']);
-    const clearDeadline = Date.now() + 2000;
-    while (Date.now() < clearDeadline) {
-      const term = await this.readTerminal(name);
-      if (term.ready && term.promptEmpty === true) return echoed;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    return false;
-  }
-  async clearJammedInput(name: string, requestId: number, initialTerm?: TerminalState): Promise<boolean> {
-    const term = initialTerm ?? await this.readTerminal(name);
-    if (!isJammedTerminal(term, requestId)) return false;
-    // 입력칸에서 직접 확인한 요청만 지우고, 화면 잔상은 다시 그리기만 한다.
-    const inputMatches = term.promptEmpty !== true && term.inputText?.trim().startsWith(`<hcom>[request #${requestId}]`);
-    await this.command(['term', 'inject', name, inputMatches ? '\x15\x0c' : '\x0c']);
-    return true;
-  }
-  async settleWorker(name: string, timeoutMs = 45_000, engine: HcomWorkerEngine = 'agy'): Promise<boolean> {
+  /**
+   * 워커가 hcom에서 수신 준비(listening/active) 또는 터미널 준비 상태가 될 때까지 수동 키 입력 없이 대기한다.
+   * 워크스페이스 신뢰 확인 화면이 감지되면 즉시 실패해 로컬 확인을 안내한다.
+   */
+  async settleWorker(name: string, timeoutMs = 30_000, _engine: HcomWorkerEngine = 'agy'): Promise<boolean> {
     const start = Date.now();
-    const fallbackMs = Math.min(15_000, Math.floor(timeoutMs * 0.6));
-    let stableClean = 0;
-    let sawTier = false;
-    let syncAttempts = 0;
-    let headlessChecks = 0;
     while (Date.now() - start < timeoutMs) {
-      let term: TerminalState;
+      let term: TerminalState | undefined;
       try {
         term = await this.readTerminal(name);
       } catch (error) {
-        if (error instanceof Error && /has no terminal screen/i.test(error.message)) {
-          if (engine === 'codex') {
-            // hcom r <codex> --headless 재개 시 PTY 화면 없이 headless 백그라운드로 즉시 listening 상태가 된다.
-            const active = (await this.listActive().catch(() => [])).find(item => item.name === name);
-            if (active && active.process_bound === true && (active.status === 'listening' || active.status === 'active')) {
-              headlessChecks++;
-              if (headlessChecks >= 2) return true;
-            }
-          }
-          stableClean = 0;
-          await new Promise(resolve => setTimeout(resolve, 500));
-          continue;
+        if (!(error instanceof Error && /has no terminal screen/i.test(error.message))) {
+          throw error;
         }
-        throw error;
       }
-      if (term.lines.some(line => /Do you trust the contents of this project\?/i.test(line))) {
-        throw new Error(`로컬 확인 필요: 워커(${name})가 워크스페이스 신뢰 확인 화면에서 대기 중입니다.`);
-      }
-      if (engine === 'codex') {
-        // Codex TUI는 agy Ink 전용 배너/Ctrl+L/에코 보정을 수행하지 않고 프롬프트 준비만 확인한다.
-        if (term.ready && term.promptEmpty === true) {
-          stableClean++;
-          if (stableClean >= 2) return true;
-        } else {
-          stableClean = 0;
+      if (term) {
+        if (term.lines.some(line => /Do you trust the contents of this project\?/i.test(line))) {
+          throw new Error(`로컬 확인 필요: 워커(${name})가 워크스페이스 신뢰 확인 화면에서 대기 중입니다.`);
         }
-        await new Promise(resolve => setTimeout(resolve, 500));
-        continue;
-      }
-      const hasBanner = term.lines.some(line => line.includes('esc to dismiss'));
-      if (term.lines.some(line => /\(Google AI|\bPro\b|\bUltra\b/.test(line))) sawTier = true;
-      if (await this.clearBannerOverlay(name, term)) {
-        stableClean = 0;
-        await new Promise(resolve => setTimeout(resolve, 400));
-        continue;
-      }
-      const ready = term.ready && term.promptEmpty === true && !hasBanner;
-      if (ready && (sawTier || Date.now() - start >= fallbackMs)) {
-        const hasInkFrame = term.lines.some(line => /─{10,}|for shortcuts/.test(line));
-        if (hasInkFrame) {
-          if (syncAttempts >= 6) return false;
-          syncAttempts++;
-          // ConPTY와 Ink의 비동기 초기 그리기 이후 커서를 입력칸 안으로 재정렬한다.
-          await this.command(['term', 'inject', name, '\x0c']);
-          await new Promise(resolve => setTimeout(resolve, 500));
-          if (await this.probeInputEcho(name)) return true;
-          stableClean = 0;
-          await new Promise(resolve => setTimeout(resolve, 1000));
-          continue;
+        if (term.lines.some(line => /\besc to cancel\b/i.test(line))) {
+          return true;
         }
-        stableClean++;
-        if (stableClean >= 3) return true;
-      } else {
-        stableClean = 0;
+        if (term.ready && term.promptEmpty !== false) {
+          return true;
+        }
       }
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      const active = (await this.listActive().catch(() => [])).find(item => item.name === name);
+      if (active && active.process_bound === true && (active.status === 'listening' || active.status === 'active')) {
+        return true;
+      }
+      await new Promise(resolve => setTimeout(resolve, 400));
     }
     return false;
   }
@@ -511,26 +443,26 @@ export class HcomAdapter {
   }
 }
 
-export function isJammedTerminal(term: TerminalState, requestId: number): boolean {
-  if (term.lines.some(line => /\besc to cancel\b/i.test(line))) return false;
-  const marker = `<hcom>[request #${requestId}]`;
-  const input = term.inputText?.trim();
-  if (input?.startsWith(marker) && term.promptEmpty !== true) return true;
-  // agy 재개 시 hcom은 이전 대화의 입력을 읽고, 실제 커서는 새 요청 위에 있을 수 있다.
-  const cursorLine = term.cursorRow === undefined ? undefined : term.lines[term.cursorRow];
-  if (cursorLine?.includes(marker)) return true;
-  if (input) return false;
-  if (term.promptEmpty === true) {
-    if (!term.ready || typeof term.inputText !== 'string') return false;
-    const bottom = term.lines.filter(line => line.trim()).slice(-14).join('\n');
-    const first = bottom.indexOf(marker);
-    return first !== -1 && bottom.indexOf(marker, first + marker.length) !== -1;
-  }
-  const bottom = term.lines.filter(line => line.trim().length > 0).slice(-6);
-  return !term.ready && bottom.some(line => line.trim().replace(/^>\s*/, '').startsWith(marker));
-}
-
 export function isWorkerReply(event: HcomEvent, projectId: string, sender: Participant, worker: Participant, requestEventId: number): boolean {
   const d = event.data;
-  return event.projectId === projectId && sender.projectId === projectId && worker.projectId === projectId && Number.isSafeInteger(requestEventId) && requestEventId > 0 && event.id > requestEventId && event.type === 'message' && d.from === worker.name && d.sender_kind === 'instance' && d.scope === 'mentions' && Array.isArray(d.delivered_to) && d.delivered_to.length === 1 && d.delivered_to[0] === sender.name && d.reply_to === String(requestEventId) && d.intent === 'inform' && typeof d.text === 'string' && d.text.trim().length > 0;
+  const replyToRaw = (d.reply_to == null ? '' : String(d.reply_to).trim()).replace(/^#/, '');
+  const replyToMatches = !replyToRaw || replyToRaw === String(requestEventId);
+  const intentRaw = typeof d.intent === 'string' ? d.intent.trim().toLowerCase() : '';
+  const intentOk = intentRaw !== 'ack' && intentRaw !== 'request';
+  return event.projectId === projectId
+    && sender.projectId === projectId
+    && worker.projectId === projectId
+    && Number.isSafeInteger(requestEventId)
+    && requestEventId > 0
+    && event.id > requestEventId
+    && event.type === 'message'
+    && d.from === worker.name
+    && d.sender_kind === 'instance'
+    && (d.scope === 'mentions' || d.scope === 'broadcast')
+    && Array.isArray(d.delivered_to)
+    && d.delivered_to.includes(sender.name)
+    && replyToMatches
+    && intentOk
+    && typeof d.text === 'string'
+    && d.text.trim().length > 0;
 }

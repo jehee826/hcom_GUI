@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,11 +81,25 @@ async function main(): Promise<void> {
   }
 
   const url = `${handle.baseUrl}/?token=${encodeURIComponent(handle.token)}`;
+  const srcWebDir = join(root, 'src', 'web');
+  const syncStatic = (filename: string) => {
+    if (filename !== 'index.html' && filename !== 'styles.css') return;
+    try {
+      copyFileSync(join(srcWebDir, filename), join(staticDir, filename));
+    } catch {}
+  };
+  let watcher: ReturnType<typeof watch> | undefined;
+  try {
+    watcher = watch(srcWebDir, (_event, filename) => {
+      if (typeof filename === 'string') syncStatic(filename);
+    });
+  } catch {}
   console.log('');
   console.log('============================================================');
   console.log('  hcom_gui 웹 개발 서버 실행 중 (설치 없이 브라우저 검증)');
   console.log(`  접속 주소: ${url}`);
   console.log(`  데이터 경로: ${dataDir}`);
+  console.log('  src/web/index.html·styles.css 저장 시 자동 반영 (브라우저 F5)');
   console.log('  종료: Ctrl+C');
   console.log('============================================================');
   console.log('');
@@ -94,6 +108,7 @@ async function main(): Promise<void> {
   const shutdown = async () => {
     if (closing) return;
     closing = true;
+    watcher?.close();
     console.log('[dev:web] 서버 연결을 정리합니다 (실행 중인 워커 세션은 유지)...');
     await handle.close().catch(() => {});
     await manager.detachAll().catch(() => {});

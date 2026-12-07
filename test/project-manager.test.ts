@@ -202,9 +202,7 @@ class FakeHcomClient implements HcomClient {
   }
 
   async settleWorker(): Promise<boolean> { return true; }
-  async clearBannerOverlay(): Promise<boolean> { return false; }
   async readTerminal(): Promise<TerminalState> { return { ready: true, promptEmpty: true, inputText: '', lines: ['>'] }; }
-  async clearJammedInput(): Promise<boolean> { return false; }
 
   async send(sender: Participant, target: Participant, text: string): Promise<Receipt> {
     if (sender.projectId !== this.scope.projectId || target.projectId !== this.scope.projectId) {
