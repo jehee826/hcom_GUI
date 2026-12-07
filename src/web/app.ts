@@ -185,6 +185,7 @@ interface DelegationRecord {
 }
 
 interface EventDelta {
+  project?: ProjectRecord;
   codex?: CodexRecord;
   worker?: WorkerRecord;
   request?: RequestRecord;
@@ -392,7 +393,11 @@ function applyThemeMode(mode: ThemeMode): void {
   const resolved = mode === 'system'
     ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
     : mode;
-  document.documentElement.dataset.theme = resolved;
+  const root = document.documentElement;
+  root.classList.add('theme-switching');
+  root.dataset.theme = resolved;
+  void root.offsetHeight;
+  root.classList.remove('theme-switching');
 }
 
 const state = {
@@ -435,6 +440,12 @@ const state = {
     sectionId: null as string | null,
     assignProjectId: null as string | null,
   },
+  renameModal: {
+    kind: 'project' as 'project' | 'worker',
+    projectId: null as string | null,
+    workerId: null as string | null,
+  },
+  assignFolderProjectId: null as string | null,
   settingsSwitching: false,
   activePopoverAnchor: null as HTMLElement | null,
   activePopoverRerender: null as (() => void) | null,
@@ -442,11 +453,8 @@ const state = {
   expandedWorkerInternalLogs: new Set<string>(),
   expandedWorkerPrompts: new Set<string>(),
   expandedRequestLogs: new Set<string>(),
-  expandedDelegations: new Set<string>(),
   workerLogs: new Map<string, WorkerLogsState>(),
   workerLatestProgress: new Map<string, ProgressLogEntry>(),
-  workerChatDrafts: new Map<string, string>(),
-  workerAutoApplyTimers: new Map<string, number>(),
   workerLogTabs: new Map<string, 'terminal' | 'events'>(),
   questionDrafts: new Map<string, string>(),
   loadingOlder: false,
@@ -461,37 +469,69 @@ const state = {
   refreshTimer: null as number | null,
   refreshInFlight: false,
   refreshQueuedProjectId: null as string | null,
+  activeRefreshSeq: 0,
+  fileDiffReqSeq: 0,
+  usageReqSeq: 0,
 };
 
-function statusDotClass(status: string): string {
-  if (status === 'ready' || status === 'completed') return 'dot-ready';
-  if (status === 'starting' || status === 'running' || status === 'working' || status === 'needs_attention' || status === 'waiting_approval') return 'dot-working';
-  if (status === 'error' || status === 'failed') return 'dot-error';
-  return 'dot-stopped';
+function workerLedClass(status: string): 'led-on' | 'led-working' | 'led-off' {
+  if (status === 'working' || status === 'starting' || status === 'needs_attention') return 'led-working';
+  if (status === 'ready') return 'led-on';
+  return 'led-off';
 }
 
-function workerStatusLabel(status: string): string {
-  if (status === 'ready' || status === 'working') return '작동 중';
-  if (status === 'starting') return '시작 중';
-  if (status === 'needs_attention') return '승인 필요';
-  if (status === 'error') return '오류';
-  return '정지';
+function workerLedTooltipText(status: string): '켜짐' | '작업중' | '꺼짐' {
+  if (status === 'working' || status === 'starting' || status === 'needs_attention') return '작업중';
+  if (status === 'ready') return '켜짐';
+  return '꺼짐';
+}
+
+function showLedTooltip(target: HTMLElement): void {
+  const tip = document.getElementById('ledHoverTooltip');
+  const label = target.dataset.ledTooltip;
+  if (!tip || !label) return;
+  tip.textContent = label;
+  tip.classList.remove('hidden');
+  const rect = target.getBoundingClientRect();
+  const centerX = rect.left + rect.width / 2;
+  const topY = Math.max(28, rect.top - 8);
+  tip.style.left = `${centerX}px`;
+  tip.style.top = `${topY}px`;
+}
+
+function hideLedTooltip(): void {
+  const tip = document.getElementById('ledHoverTooltip');
+  if (tip) tip.classList.add('hidden');
+}
+
+function attachWorkerLedHover(dot: HTMLElement): void {
+  dot.addEventListener('mouseenter', () => { showLedTooltip(dot); });
+  dot.addEventListener('mouseleave', () => { hideLedTooltip(); });
+  dot.addEventListener('focus', () => { showLedTooltip(dot); });
+  dot.addEventListener('blur', () => { hideLedTooltip(); });
+}
+
+function syncWorkerLedElement(dot: HTMLElement, status: string): void {
+  const tooltip = workerLedTooltipText(status);
+  dot.className = `worker-led ${workerLedClass(status)}`;
+  dot.dataset.ledTooltip = tooltip;
+  dot.setAttribute('aria-label', tooltip);
 }
 
 function statusLabel(status: string): string {
   const labels: Record<string, string> = {
     stopped: '정지',
     starting: '시작 중',
-    ready: '작동 중',
-    running: '작동 중',
+    ready: '켜짐',
+    running: '작업 중',
     working: '작업 중',
     needs_attention: '승인/확인 필요',
     disconnected: '연결 끊김',
     error: '오류',
-    accepted: '접수',
-    codex_running: 'Codex 판단',
+    accepted: '대기',
+    codex_running: '진행 중',
     worker_working: '워커 작업 중',
-    codex_reviewing: 'Codex 검수',
+    codex_reviewing: '검수 중',
     waiting_user: '답변 대기',
     waiting_approval: '승인 대기',
     completed: '완료',
@@ -671,7 +711,13 @@ function clearChildren(node: HTMLElement): void {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
-function showNotice(text: string | null, isError = false): void {
+let noticeHideTimer: number | null = null;
+
+function showNotice(text: string | null, isError = false, autoHideMs?: number): void {
+  if (noticeHideTimer !== null) {
+    window.clearTimeout(noticeHideTimer);
+    noticeHideTimer = null;
+  }
   const box = el<HTMLDivElement>('bannerNotice');
   if (!text) {
     box.classList.add('hidden');
@@ -679,8 +725,15 @@ function showNotice(text: string | null, isError = false): void {
     return;
   }
   box.textContent = text;
+  box.title = '클릭하여 닫기';
   box.classList.toggle('error', isError);
   box.classList.remove('hidden');
+  if (autoHideMs && autoHideMs > 0) {
+    noticeHideTimer = window.setTimeout(() => {
+      noticeHideTimer = null;
+      showNotice(null);
+    }, autoHideMs);
+  }
 }
 
 function createCopySvg(): SVGSVGElement {
@@ -1179,9 +1232,9 @@ function renderMarkdownSafe(text: string): HTMLElement {
 
   while (i < lines.length) {
     const line = lines[i]!;
-    const fence = line.match(/^```([a-zA-Z0-9._+-]*)\s*$/);
+    const fence = line.match(/^```([^\n]*)$/);
     if (fence) {
-      const lang = fence[1]?.trim() || '일반 텍스트';
+      const lang = fence[1]?.trim().split(/\s+/)[0] || '일반 텍스트';
       const codeLines: string[] = [];
       i++;
       while (i < lines.length && !lines[i]!.startsWith('```')) {
@@ -1290,10 +1343,14 @@ function renderMarkdownSafe(text: string): HTMLElement {
       i < lines.length
       && lines[i]!.trim()
       && !lines[i]!.startsWith('```')
-      && !/^#{1,3}\s+/.test(lines[i]!)
+      && !/^#{1,3}\s+\S/.test(lines[i]!)
       && !/^\s*[-*]\s+/.test(lines[i]!)
       && !(lines[i]!.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1]!))
     ) {
+      paraLines.push(lines[i]!);
+      i++;
+    }
+    if (paraLines.length === 0) {
       paraLines.push(lines[i]!);
       i++;
     }
@@ -1333,6 +1390,30 @@ function createFolderSvg(): SVGSVGElement {
   path.setAttribute('stroke', 'currentColor');
   path.setAttribute('stroke-width', '1.35');
   svg.appendChild(path);
+  return svg;
+}
+
+function createEditIconSvg(): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '13');
+  svg.setAttribute('height', '13');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  const box = document.createElementNS(ns, 'path');
+  box.setAttribute('d', 'M9.1 2.7H4.7C3.6 2.7 2.8 3.5 2.8 4.6V11.3C2.8 12.4 3.6 13.2 4.7 13.2H11.4C12.5 13.2 13.3 12.4 13.3 11.3V6.9');
+  box.setAttribute('stroke', 'currentColor');
+  box.setAttribute('stroke-width', '1.35');
+  box.setAttribute('stroke-linecap', 'round');
+  box.setAttribute('stroke-linejoin', 'round');
+  const pencil = document.createElementNS(ns, 'path');
+  pencil.setAttribute('d', 'M11.6 2.3L13.7 4.4L7.8 10.3L5.2 10.8L5.7 8.2L11.6 2.3Z');
+  pencil.setAttribute('stroke', 'currentColor');
+  pencil.setAttribute('stroke-width', '1.3');
+  pencil.setAttribute('stroke-linecap', 'round');
+  pencil.setAttribute('stroke-linejoin', 'round');
+  svg.append(box, pencil);
   return svg;
 }
 
@@ -1494,6 +1575,178 @@ async function handleSaveSectionName(): Promise<void> {
   }
 }
 
+function openRenameModal(options: { kind: 'project' | 'worker'; projectId: string; workerId?: string; initialName: string }): void {
+  state.renameModal = {
+    kind: options.kind,
+    projectId: options.projectId,
+    workerId: options.workerId ?? null,
+  };
+  el<HTMLElement>('renameModalTitle').textContent = options.kind === 'project' ? '프로젝트 이름 바꾸기' : '워커 이름 바꾸기';
+  el<HTMLElement>('renameModalLabel').textContent = options.kind === 'project' ? '프로젝트 이름' : '워커 이름';
+  const input = el<HTMLInputElement>('renameModalInput');
+  input.value = options.initialName;
+  el<HTMLDivElement>('renameModalError').classList.add('hidden');
+  openModal('renameModal');
+  window.requestAnimationFrame(() => {
+    input.focus();
+    input.select();
+  });
+}
+
+async function handleSaveRename(): Promise<void> {
+  const { kind, projectId, workerId } = state.renameModal;
+  const input = el<HTMLInputElement>('renameModalInput');
+  const errBox = el<HTMLDivElement>('renameModalError');
+  const name = input.value.trim();
+  if (!projectId) return;
+  if (!name) {
+    errBox.textContent = '이름을 입력해 주세요.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  try {
+    if (kind === 'project') {
+      const res = await api<{ snapshot: ProjectSnapshot }>(`/api/projects/${encodeURIComponent(projectId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name }),
+      });
+      if (!applyEventDelta(projectId, { project: res.snapshot.project })) {
+        const idx = state.projects.findIndex(p => p.project.projectId === projectId);
+        if (idx >= 0) state.projects[idx] = res.snapshot;
+        renderProjectList();
+      }
+      showNotice(`프로젝트 이름을 '${res.snapshot.project.name}'(으)로 변경했습니다.`, false, 2000);
+    } else if (workerId) {
+      const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/settings`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name, applyNow: false }),
+      });
+      if (!applyEventDelta(projectId, { worker: res.worker })) {
+        await refreshProjectsList();
+        renderProjectList();
+      }
+      showNotice(`워커 이름을 '${res.worker.name}'(으)로 변경했습니다.`, false, 2000);
+    }
+    closeModal('renameModal');
+  } catch (error) {
+    errBox.textContent = error instanceof Error ? error.message : String(error);
+    errBox.classList.remove('hidden');
+  }
+}
+
+async function assignProjectFolder(projectId: string, folderPath: string): Promise<void> {
+  const res = await api<{ snapshot: ProjectSnapshot }>(`/api/projects/${encodeURIComponent(projectId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ folderPath }),
+  });
+  const pIdx = state.projects.findIndex(p => p.project.projectId === projectId);
+  if (pIdx >= 0) state.projects[pIdx] = res.snapshot;
+  if (state.activeDetail?.snapshot.project.projectId === projectId) {
+    state.activeDetail.snapshot = res.snapshot;
+    state.dirtyHeader = true;
+    state.dirtyWorkersPanel = true;
+    schedulePartialRender();
+  }
+  renderProjectList();
+  showNotice(`작업 폴더를 할당했습니다: ${res.snapshot.project.rootPath}`, false, 2600);
+}
+
+async function openAssignProjectFolderFlow(snap: ProjectSnapshot): Promise<void> {
+  if (window.hcomGui?.pickFolder) {
+    const picked = await window.hcomGui.pickFolder();
+    if (!picked) return;
+    try {
+      await assignProjectFolder(snap.project.projectId, picked);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : String(error), true);
+    }
+    return;
+  }
+  state.assignFolderProjectId = snap.project.projectId;
+  el<HTMLElement>('assignFolderProjectLabel').textContent = snap.project.name;
+  const input = el<HTMLInputElement>('assignFolderInput');
+  input.value = snap.project.rootPath;
+  el<HTMLDivElement>('assignFolderError').classList.add('hidden');
+  openModal('assignFolderModal');
+  window.requestAnimationFrame(() => {
+    input.focus();
+    input.select();
+  });
+}
+
+async function handleSaveAssignFolder(): Promise<void> {
+  const projectId = state.assignFolderProjectId;
+  const input = el<HTMLInputElement>('assignFolderInput');
+  const errBox = el<HTMLDivElement>('assignFolderError');
+  if (!projectId) return;
+  const folderPath = input.value.trim();
+  if (!folderPath) {
+    errBox.textContent = '작업 폴더 경로를 입력해 주세요.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  try {
+    await assignProjectFolder(projectId, folderPath);
+    closeModal('assignFolderModal');
+  } catch (error) {
+    errBox.textContent = error instanceof Error ? error.message : String(error);
+    errBox.classList.remove('hidden');
+  }
+}
+
+async function handleResetProjectSession(projectId: string): Promise<void> {
+  try {
+    const res = await api<{ snapshot: ProjectSnapshot }>(`/api/projects/${encodeURIComponent(projectId)}/reset-session`, {
+      method: 'POST',
+    });
+    if (!applyEventDelta(projectId, { codex: res.snapshot.codex })) {
+      const idx = state.projects.findIndex(p => p.project.projectId === projectId);
+      if (idx >= 0) state.projects[idx] = res.snapshot;
+      renderProjectList();
+    }
+    showNotice('새 대화 세션을 시작했습니다. 다음 메시지부터 새 스레드로 진행됩니다.', false, 2400);
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
+async function handleDeleteProject(projectId: string, projectName: string): Promise<void> {
+  if (!window.confirm(`'${projectName}' 프로젝트를 목록에서 삭제할까요?\n(실제 로컬 폴더와 파일은 삭제되지 않습니다.)`)) {
+    return;
+  }
+  try {
+    const res = await api<{ ok: boolean; deletedProjectId: string; selectedProjectId: string | null }>(
+      `/api/projects/${encodeURIComponent(projectId)}`,
+      { method: 'DELETE' },
+    );
+    state.projects = state.projects.filter(p => p.project.projectId !== projectId);
+    state.unreadCompletedProjects.delete(projectId);
+    const keyPrefix = `${projectId}:`;
+    for (const k of [...state.workerLogs.keys()]) { if (k.startsWith(keyPrefix)) state.workerLogs.delete(k); }
+    for (const k of [...state.workerLatestProgress.keys()]) { if (k.startsWith(keyPrefix)) state.workerLatestProgress.delete(k); }
+    for (const k of [...state.expandedWorkers]) { if (k.startsWith(keyPrefix)) state.expandedWorkers.delete(k); }
+    for (const k of [...state.expandedWorkerInternalLogs]) { if (k.startsWith(keyPrefix)) state.expandedWorkerInternalLogs.delete(k); }
+    for (const k of [...state.expandedWorkerPrompts]) { if (k.startsWith(keyPrefix)) state.expandedWorkerPrompts.delete(k); }
+    for (const k of [...state.workerLogTabs.keys()]) { if (k.startsWith(keyPrefix)) state.workerLogTabs.delete(k); }
+    if (state.selectedProjectId === projectId) {
+      closeSse();
+      state.selectedProjectId = res.selectedProjectId;
+      state.composerTarget = 'codex';
+      state.activeDetail = null;
+      if (res.selectedProjectId) {
+        await refreshActiveProject(res.selectedProjectId, true);
+      } else {
+        renderAll();
+      }
+    } else {
+      renderProjectList();
+    }
+    showNotice(`'${projectName}' 프로젝트를 삭제했습니다.`, false, 2200);
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
 async function handleToggleSectionCollapse(sectionId: string): Promise<void> {
   const idx = state.sections.findIndex(s => s.sectionId === sectionId);
   if (idx < 0) return;
@@ -1550,17 +1803,41 @@ async function handleMoveProjectToSection(projectId: string, sectionId: string |
   }
 }
 
-function buildProjectItemButton(snap: ProjectSnapshot): HTMLButtonElement {
-  const btn = document.createElement('button');
-  btn.type = 'button';
+function buildProjectItemButton(snap: ProjectSnapshot): HTMLElement {
+  const btn = document.createElement('div');
+  btn.setAttribute('role', 'button');
+  btn.tabIndex = 0;
   btn.className = `project-item${snap.project.projectId === state.selectedProjectId ? ' active' : ''}`;
   btn.dataset.projectId = snap.project.projectId;
   btn.addEventListener('click', () => { void selectProject(snap.project.projectId); });
+  btn.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      void selectProject(snap.project.projectId);
+    }
+  });
   btn.addEventListener('contextmenu', event => {
     event.preventDefault();
     event.stopPropagation();
     const currentSectionId = snap.project.sectionId ?? null;
-    const entries: ContextMenuEntry[] = [];
+    const entries: ContextMenuEntry[] = [
+      {
+        kind: 'item',
+        label: '작업 폴더 할당...',
+        onClick: () => { void openAssignProjectFolderFlow(snap); },
+      },
+      {
+        kind: 'item',
+        label: '프로젝트 이름 바꾸기',
+        onClick: () => { openRenameModal({ kind: 'project', projectId: snap.project.projectId, initialName: snap.project.name }); },
+      },
+      {
+        kind: 'item',
+        label: '새 대화 시작 (세션 초기화)',
+        onClick: () => { void handleResetProjectSession(snap.project.projectId); },
+      },
+      { kind: 'separator' },
+    ];
     if (state.sections.length > 0) {
       entries.push({ kind: 'label', label: '섹션으로 이동' });
       for (const sec of state.sections) {
@@ -1585,6 +1862,13 @@ function buildProjectItemButton(snap: ProjectSnapshot): HTMLButtonElement {
       label: '새 섹션 만들기',
       onClick: () => { openSectionNameModal('create', { assignProjectId: snap.project.projectId }); },
     });
+    entries.push({ kind: 'separator' });
+    entries.push({
+      kind: 'item',
+      label: '프로젝트 삭제',
+      danger: true,
+      onClick: () => { void handleDeleteProject(snap.project.projectId, snap.project.name); },
+    });
     openContextMenu(event.clientX, event.clientY, entries);
   });
 
@@ -1595,7 +1879,17 @@ function buildProjectItemButton(snap: ProjectSnapshot): HTMLButtonElement {
   const name = document.createElement('span');
   name.className = 'project-item-name';
   name.textContent = snap.project.name;
-  left.append(createFolderSvg(), name);
+  const renameBtn = document.createElement('button');
+  renameBtn.type = 'button';
+  renameBtn.className = 'rename-icon-btn';
+  renameBtn.title = '프로젝트 이름 바꾸기';
+  renameBtn.setAttribute('aria-label', '프로젝트 이름 바꾸기');
+  renameBtn.appendChild(createEditIconSvg());
+  renameBtn.addEventListener('click', event => {
+    event.stopPropagation();
+    openRenameModal({ kind: 'project', projectId: snap.project.projectId, initialName: snap.project.name });
+  });
+  left.append(createFolderSvg(), name, renameBtn);
 
   const orchEngine = getOrchestratorEngine(snap.codex);
   const isProjectBusy = snap.codex.status === 'running'
@@ -1612,17 +1906,11 @@ function buildProjectItemButton(snap: ProjectSnapshot): HTMLButtonElement {
     spinner.className = 'project-spinner';
     spinner.title = `${engineLabel(orchEngine)} 작업 진행 중`;
     rightIndicator.appendChild(spinner);
-  } else {
-    if (isUnread) {
-      const unreadDot = document.createElement('span');
-      unreadDot.className = 'project-unread-dot';
-      unreadDot.title = '새 응답 완료';
-      rightIndicator.appendChild(unreadDot);
-    }
-    const dot = document.createElement('span');
-    dot.className = `status-dot ${statusDotClass(snap.codex.status)}`;
-    dot.title = `${engineLabel(orchEngine)}: ${statusLabel(snap.codex.status)}`;
-    rightIndicator.appendChild(dot);
+  } else if (isUnread) {
+    const unreadDot = document.createElement('span');
+    unreadDot.className = 'project-unread-dot';
+    unreadDot.title = '새 응답 완료';
+    rightIndicator.appendChild(unreadDot);
   }
   top.append(left, rightIndicator);
 
@@ -1839,9 +2127,10 @@ function syncComposerSendButton(): void {
 function renderHeaderAndComposer(): void {
   const detail = state.activeDetail;
   const headerName = el<HTMLSpanElement>('headerProjectName');
+  const renameProjectBtn = document.getElementById('renameProjectBtn') as HTMLButtonElement | null;
   const branchBadge = document.getElementById('headerBranchBadge');
+  const resetSessionBtn = document.getElementById('resetSessionBtn') as HTMLButtonElement | null;
   const openFolderBtn = document.getElementById('openFolderBtn') as HTMLButtonElement | null;
-  const openVscodeBtn = document.getElementById('openVscodeBtn') as HTMLButtonElement | null;
   const emptyState = el<HTMLDivElement>('emptyState');
   const feedContainer = el<HTMLDivElement>('feedContainer');
   const input = el<HTMLTextAreaElement>('promptInput');
@@ -1853,9 +2142,10 @@ function renderHeaderAndComposer(): void {
 
   if (!detail) {
     headerName.textContent = '프로젝트를 선택하세요';
+    renameProjectBtn?.classList.add('hidden');
     branchBadge?.classList.add('hidden');
+    resetSessionBtn?.classList.add('hidden');
     openFolderBtn?.classList.add('hidden');
-    openVscodeBtn?.classList.add('hidden');
     emptyState.classList.remove('hidden');
     feedContainer.classList.add('hidden');
     el<HTMLDivElement>('turnMinimap').classList.add('hidden');
@@ -1874,6 +2164,7 @@ function renderHeaderAndComposer(): void {
   const { project, codex, workers, handoff } = detail.snapshot;
   headerName.textContent = project.name;
   headerName.title = codex.cwd;
+  renameProjectBtn?.classList.remove('hidden');
 
   if (branchBadge) {
     const bText = handoff.branchStatus?.trim();
@@ -1885,8 +2176,8 @@ function renderHeaderAndComposer(): void {
       branchBadge.classList.add('hidden');
     }
   }
+  resetSessionBtn?.classList.remove('hidden');
   openFolderBtn?.classList.remove('hidden');
-  openVscodeBtn?.classList.remove('hidden');
 
   emptyState.classList.add('hidden');
   feedContainer.classList.remove('hidden');
@@ -1967,13 +2258,10 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
     patchRequestThinkingSlot(req.requestId);
   });
 
-  const dot = document.createElement('span');
-  dot.className = `thinking-dot ${isActive ? 'active' : (req.status === 'completed' ? 'done' : '')}`;
-
   const summary = document.createElement('span');
   summary.className = `thinking-summary${isActive ? ' is-shimmer' : ''}`;
   if (isActive) {
-    summary.textContent = latest ? latest.summary : `${statusLabel(req.status)} 중...`;
+    summary.textContent = latest ? latest.summary : 'CLI 응답 대기 중';
   } else {
     const endTs = entries.at(-1)?.ts ?? req.updatedAt ?? req.createdAt;
     const duration = formatWorkDuration(req.createdAt, endTs);
@@ -1990,7 +2278,7 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
   chevron.className = 'thinking-chevron';
   chevron.textContent = '›';
 
-  toggle.append(dot, summary, chevron);
+  toggle.append(summary, chevron);
   box.appendChild(toggle);
 
   if (isExpanded) {
@@ -2001,7 +2289,7 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
       empty.className = 'muted-text';
       empty.style.fontSize = '12px';
       empty.textContent = isActive
-        ? 'AI 추론 및 도구 실행 로그를 수신 대기 중입니다...'
+        ? 'CLI 추론 및 도구 실행 로그를 수신 대기 중입니다...'
         : '저장된 추론·도구 로그가 없습니다.';
       panel.appendChild(empty);
     } else {
@@ -2036,7 +2324,84 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
   return box;
 }
 
-function buildRequestGroupElement(req: RequestRecord, projectId: string, _workerById: Map<string, WorkerRecord>): HTMLElement {
+function delegationStatusText(status: string): string {
+  if (status === 'sent') return '작업중';
+  if (status === 'replied') return '회신 완료';
+  if (status === 'reviewed') return '검수 완료';
+  if (status === 'timed_out') return '시간 초과';
+  if (status === 'cancelled') return '취소됨';
+  if (status === 'needs_attention') return '확인 필요';
+  if (status === 'failed') return '실패';
+  return status;
+}
+
+function buildInlineDelegationsElement(
+  req: RequestRecord,
+  workerById: Map<string, WorkerRecord>,
+): HTMLElement | null {
+  const delegations = (state.activeDetail?.delegations ?? []).filter(d => d.requestId === req.requestId);
+  if (delegations.length === 0) return null;
+
+  const wrap = document.createElement('div');
+  wrap.className = 'inline-delegations-wrap';
+
+  for (const del of delegations) {
+    const workerName = workerById.get(del.workerId)?.name ?? '워커';
+    const card = document.createElement('div');
+    card.className = `inline-delegation-card is-${del.status}`;
+
+    const head = document.createElement('div');
+    head.className = 'inline-delegation-head';
+    const left = document.createElement('div');
+    left.className = 'inline-delegation-title';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'inline-delegation-worker';
+    nameEl.textContent = workerName;
+    const roundEl = document.createElement('span');
+    roundEl.className = 'inline-delegation-round';
+    roundEl.textContent = `${del.round}차`;
+    left.append(nameEl, roundEl);
+
+    const statusEl = document.createElement('span');
+    statusEl.className = `inline-delegation-status is-${del.status}`;
+    statusEl.textContent = delegationStatusText(del.status);
+    head.append(left, statusEl);
+    card.appendChild(head);
+
+    const promptText = del.prompt.trim();
+    if (promptText) {
+      const promptEl = document.createElement('div');
+      promptEl.className = 'inline-delegation-prompt';
+      promptEl.textContent = `지시 · ${promptText}`;
+      card.appendChild(promptEl);
+    }
+
+    const replyBody = (del.replyText ?? del.summaryText ?? '').trim();
+    if (replyBody) {
+      const replyEl = document.createElement('div');
+      replyEl.className = 'inline-delegation-reply';
+      replyEl.appendChild(renderMarkdownSafe(replyBody));
+      card.appendChild(replyEl);
+    } else if (del.status === 'sent') {
+      const waitingEl = document.createElement('div');
+      waitingEl.className = 'inline-delegation-waiting';
+      waitingEl.textContent = '워커 회신 대기 중...';
+      card.appendChild(waitingEl);
+    } else if (del.status === 'timed_out' || del.status === 'failed') {
+      const fallbackEl = document.createElement('div');
+      fallbackEl.className = 'inline-delegation-waiting';
+      fallbackEl.textContent = del.status === 'timed_out'
+        ? '워커 응답 시간 초과 — 오케스트레이터가 이어서 처리합니다.'
+        : '워커 실행 실패 — 오케스트레이터가 이어서 처리합니다.';
+      card.appendChild(fallbackEl);
+    }
+
+    wrap.appendChild(card);
+  }
+  return wrap;
+}
+
+function buildRequestGroupElement(req: RequestRecord, projectId: string, workerById: Map<string, WorkerRecord>): HTMLElement {
   const group = document.createElement('div');
   group.className = 'request-group';
   group.dataset.requestGroup = req.requestId;
@@ -2074,6 +2439,11 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, _worker
     if (commentaryWrap.childNodes.length > 0) {
       turn.appendChild(commentaryWrap);
     }
+  }
+
+  const inlineDelegations = buildInlineDelegationsElement(req, workerById);
+  if (inlineDelegations) {
+    turn.appendChild(inlineDelegations);
   }
 
   if (req.status === 'waiting_approval' && req.pendingApproval) {
@@ -2182,14 +2552,17 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, _worker
   }
 
 async function openFileDiffModal(projectId: string, relPath: string): Promise<void> {
+  const reqSeq = ++state.fileDiffReqSeq;
   el<HTMLElement>('fileDiffModalTitle').textContent = relPath;
   const pre = el<HTMLPreElement>('fileDiffPre');
   pre.textContent = '변경 내역을 불러오는 중...';
   openModal('fileDiffModal');
   try {
     const res = await api<{ path: string; diff: string }>(`/api/projects/${encodeURIComponent(projectId)}/file-diff?path=${encodeURIComponent(relPath)}`);
+    if (state.fileDiffReqSeq !== reqSeq) return;
     pre.textContent = res.diff || '(표시할 변경 내역이 없습니다.)';
   } catch (error) {
+    if (state.fileDiffReqSeq !== reqSeq) return;
     pre.textContent = error instanceof Error ? error.message : String(error);
   }
 }
@@ -2956,6 +3329,7 @@ async function fetchWorkerLogs(projectId: string, workerId: string): Promise<voi
 }
 
 function patchWorkerLiveSlot(projectId: string, workerId: string): void {
+  if (state.selectedProjectId !== projectId) return;
   const key = `${projectId}:${workerId}`;
   const latest = state.workerLatestProgress.get(key);
   const slot = document.querySelector<HTMLElement>(`[data-worker-live-slot="${CSS.escape(workerId)}"]`);
@@ -2970,6 +3344,7 @@ function patchWorkerLiveSlot(projectId: string, workerId: string): void {
 }
 
 function patchWorkerLogSlot(projectId: string, workerId: string, autoScroll = true): void {
+  if (state.selectedProjectId !== projectId) return;
   const slot = document.querySelector<HTMLElement>(`[data-worker-log-list="${CSS.escape(workerId)}"]`);
   if (!slot) return;
   populateWorkerReportAndLogs(slot, projectId, workerId, autoScroll);
@@ -3000,14 +3375,12 @@ function openWorkerModelPickerFor(projectId: string, worker: WorkerRecord, ancho
         model: next.model,
         reasoningEffort: next.effort,
         permissionMode: latest.permissionMode,
-        autoApply: true,
       });
     },
   });
 }
 
-function buildWorkerBodyElement(projectId: string, worker: WorkerRecord): HTMLElement {
-  const workerKey = `${projectId}:${worker.workerId}`;
+function buildWorkerBodyElement(_projectId: string, worker: WorkerRecord): HTMLElement {
   const body = document.createElement('div');
   body.className = 'worker-body';
   body.dataset.role = 'worker-body';
@@ -3016,49 +3389,6 @@ function buildWorkerBodyElement(projectId: string, worker: WorkerRecord): HTMLEl
   err.className = 'error-text hidden';
   err.dataset.role = 'worker-error';
   body.appendChild(err);
-
-  const pillRow = document.createElement('div');
-  pillRow.className = 'worker-pill-row';
-
-  const modelPill = document.createElement('button');
-  modelPill.type = 'button';
-  modelPill.className = 'worker-pill-btn';
-  modelPill.dataset.role = 'worker-model-pill';
-  modelPill.addEventListener('click', event => {
-    event.stopPropagation();
-    const current = getCurrentWorkerRecord(projectId, worker.workerId);
-    if (!current) return;
-    openWorkerModelPickerFor(projectId, current, modelPill);
-  });
-
-  const permPill = document.createElement('button');
-  permPill.type = 'button';
-  permPill.className = 'worker-pill-btn';
-  permPill.dataset.role = 'worker-perm-pill';
-  permPill.addEventListener('click', event => {
-    event.stopPropagation();
-    const current = getCurrentWorkerRecord(projectId, worker.workerId);
-    if (!current) return;
-    openOptionPopover({
-      anchor: permPill,
-      title: '워커 권한 수준',
-      options: WORKER_PERMISSION_OPTIONS,
-      currentValue: current.permissionMode,
-      preferAbove: false,
-      onSelect: nextPerm => {
-        const latest = getCurrentWorkerRecord(projectId, worker.workerId) ?? current;
-        void handleUpdateWorkerSettings(projectId, worker.workerId, {
-          model: latest.model,
-          reasoningEffort: latest.reasoningEffort,
-          permissionMode: nextPerm as WorkerRecord['permissionMode'],
-          autoApply: true,
-        });
-      },
-    });
-  });
-
-  pillRow.append(modelPill, permPill);
-  body.appendChild(pillRow);
 
   const actions = document.createElement('div');
   actions.className = 'worker-actions';
@@ -3069,38 +3399,6 @@ function buildWorkerBodyElement(projectId: string, worker: WorkerRecord): HTMLEl
   reportAndLogsSlot.className = 'worker-report-slot';
   reportAndLogsSlot.dataset.workerLogList = worker.workerId;
   body.appendChild(reportAndLogsSlot);
-
-  const chatRow = document.createElement('div');
-  chatRow.className = 'worker-chat-row';
-  const chatInput = document.createElement('input');
-  chatInput.className = 'input';
-  chatInput.type = 'text';
-  chatInput.dataset.role = 'worker-chat-input';
-  chatInput.placeholder = `${worker.name}에게 직접 지시 (Enter)`;
-  chatInput.value = state.workerChatDrafts.get(workerKey) ?? '';
-  chatInput.addEventListener('input', () => {
-    state.workerChatDrafts.set(workerKey, chatInput.value);
-  });
-  const chatBtn = document.createElement('button');
-  chatBtn.type = 'button';
-  chatBtn.className = 'btn btn-primary btn-xs';
-  chatBtn.textContent = '전송';
-  const sendDirect = () => {
-    const text = chatInput.value.trim();
-    if (!text) return;
-    chatInput.value = '';
-    state.workerChatDrafts.delete(workerKey);
-    void handleDirectWorkerChat(projectId, worker.workerId, text);
-  };
-  chatBtn.addEventListener('click', sendDirect);
-  chatInput.addEventListener('keydown', event => {
-    if (event.key === 'Enter' && !event.isComposing) {
-      event.preventDefault();
-      sendDirect();
-    }
-  });
-  chatRow.append(chatInput, chatBtn);
-  body.appendChild(chatRow);
 
   return body;
 }
@@ -3142,11 +3440,25 @@ function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLEl
   const nameWrap = document.createElement('div');
   nameWrap.className = 'worker-name-wrap';
   const dot = document.createElement('span');
+  dot.tabIndex = 0;
   dot.dataset.role = 'worker-dot';
+  attachWorkerLedHover(dot);
   const nameText = document.createElement('span');
   nameText.className = 'truncate';
   nameText.dataset.role = 'worker-name';
-  nameWrap.append(dot, nameText);
+  const renameBtn = document.createElement('button');
+  renameBtn.type = 'button';
+  renameBtn.className = 'rename-icon-btn';
+  renameBtn.dataset.role = 'worker-rename-btn';
+  renameBtn.title = '워커 이름 바꾸기';
+  renameBtn.setAttribute('aria-label', '워커 이름 바꾸기');
+  renameBtn.appendChild(createEditIconSvg());
+  renameBtn.addEventListener('click', event => {
+    event.stopPropagation();
+    const current = getCurrentWorkerRecord(projectId, worker.workerId) ?? worker;
+    openRenameModal({ kind: 'worker', projectId, workerId: current.workerId, initialName: current.name });
+  });
+  nameWrap.append(dot, nameText, renameBtn);
   if (worker.isDefault) {
     const def = document.createElement('span');
     def.className = 'chip';
@@ -3160,14 +3472,10 @@ function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLEl
 
   const rightWrap = document.createElement('div');
   rightWrap.className = 'worker-card-right';
-  const statusText = document.createElement('span');
-  statusText.className = 'muted-text';
-  statusText.style.fontSize = '11px';
-  statusText.dataset.role = 'worker-status';
   const chevron = document.createElement('span');
   chevron.className = 'worker-chevron';
   chevron.textContent = '▾';
-  rightWrap.append(statusText, chevron);
+  rightWrap.append(chevron);
   top.append(nameWrap, rightWrap);
 
   const compactSub = document.createElement('div');
@@ -3183,19 +3491,39 @@ function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLEl
     if (!current) return;
     openWorkerModelPickerFor(projectId, current, modelSummaryBtn);
   });
-  const permBadge = document.createElement('span');
-  permBadge.className = 'mono-text';
+  const permBadge = document.createElement('button');
+  permBadge.type = 'button';
+  permBadge.className = 'worker-sub-picker';
   permBadge.dataset.role = 'worker-perm-badge';
+  permBadge.title = '클릭하여 워커 권한 수준 변경';
+  permBadge.addEventListener('click', event => {
+    event.stopPropagation();
+    const current = getCurrentWorkerRecord(projectId, worker.workerId);
+    if (!current) return;
+    openOptionPopover({
+      anchor: permBadge,
+      title: '워커 권한 수준',
+      options: WORKER_PERMISSION_OPTIONS,
+      currentValue: current.permissionMode,
+      preferAbove: false,
+      onSelect: nextPerm => {
+        const latest = getCurrentWorkerRecord(projectId, worker.workerId) ?? current;
+        void handleUpdateWorkerSettings(projectId, worker.workerId, {
+          model: latest.model,
+          reasoningEffort: latest.reasoningEffort,
+          permissionMode: nextPerm as WorkerRecord['permissionMode'],
+        });
+      },
+    });
+  });
   compactSub.append(modelSummaryBtn, permBadge);
 
   const liveLine = document.createElement('div');
   liveLine.className = 'worker-live-line hidden';
   liveLine.dataset.workerLiveSlot = worker.workerId;
-  const liveDot = document.createElement('span');
-  liveDot.className = 'thinking-dot active';
   const liveTxt = document.createElement('span');
   liveTxt.className = 'truncate worker-live-text';
-  liveLine.append(liveDot, liveTxt);
+  liveLine.append(liveTxt);
 
   headerBtn.append(top, compactSub, liveLine);
   card.appendChild(headerBtn);
@@ -3221,7 +3549,7 @@ function patchWorkerCardElement(
   if (headerBtn) headerBtn.setAttribute('aria-expanded', String(isExpanded));
 
   const dot = card.querySelector<HTMLElement>('[data-role="worker-dot"]');
-  if (dot) dot.className = `status-dot ${statusDotClass(worker.status)}`;
+  if (dot) syncWorkerLedElement(dot, worker.status);
 
   const nameText = card.querySelector<HTMLElement>('[data-role="worker-name"]');
   if (nameText && nameText.textContent !== worker.name) nameText.textContent = worker.name;
@@ -3230,15 +3558,12 @@ function patchWorkerCardElement(
   const nextEngineBadge = engineShortBadge(workerEngine);
   if (engineChip && engineChip.textContent !== nextEngineBadge) engineChip.textContent = nextEngineBadge;
 
-  const statusText = card.querySelector<HTMLElement>('[data-role="worker-status"]');
-  const nextStatusLabel = workerStatusLabel(worker.status);
-  if (statusText && statusText.textContent !== nextStatusLabel) statusText.textContent = nextStatusLabel;
-
   const modelBtn = card.querySelector<HTMLElement>('[data-role="worker-model-btn"]');
   if (modelBtn && modelBtn.textContent !== modelLabelText) modelBtn.textContent = modelLabelText;
 
   const permBadge = card.querySelector<HTMLElement>('[data-role="worker-perm-badge"]');
-  if (permBadge && permBadge.textContent !== permShort) permBadge.textContent = permShort;
+  const permBadgeText = `${permShort} ▾`;
+  if (permBadge && permBadge.textContent !== permBadgeText) permBadge.textContent = permBadgeText;
 
   const liveLine = card.querySelector<HTMLElement>(`[data-worker-live-slot="${CSS.escape(worker.workerId)}"]`);
   if (liveLine) {
@@ -3274,32 +3599,18 @@ function patchWorkerCardElement(
     }
   }
 
-  const modelPill = body.querySelector<HTMLElement>('[data-role="worker-model-pill"]');
-  if (modelPill && modelPill.textContent !== modelLabelText) modelPill.textContent = modelLabelText;
-
-  const permPill = body.querySelector<HTMLElement>('[data-role="worker-perm-pill"]');
-  const permPillText = `${permShort} ▾`;
-  if (permPill && permPill.textContent !== permPillText) permPill.textContent = permPillText;
-
   const actions = body.querySelector<HTMLElement>('[data-role="worker-actions"]');
   const nextActState = workerActionState(worker.status);
   if (actions && actions.dataset.actionState !== nextActState) {
     actions.dataset.actionState = nextActState;
     clearChildren(actions);
     if (nextActState === 'running') {
-      const activeBtn = document.createElement('button');
-      activeBtn.type = 'button';
-      activeBtn.className = 'btn btn-outline btn-xs';
-      activeBtn.textContent = '작동 중';
-      activeBtn.disabled = true;
-
       const stopBtn = document.createElement('button');
       stopBtn.type = 'button';
       stopBtn.className = 'btn btn-subtle btn-xs';
       stopBtn.textContent = '정지';
       stopBtn.addEventListener('click', () => { void runWorkerAction(projectId, worker.workerId, 'stop'); });
-
-      actions.append(activeBtn, stopBtn);
+      actions.append(stopBtn);
     } else if (nextActState === 'starting') {
       const startingBtn = document.createElement('button');
       startingBtn.type = 'button';
@@ -3315,12 +3626,6 @@ function patchWorkerCardElement(
       startBtn.addEventListener('click', () => { void runWorkerAction(projectId, worker.workerId, 'start'); });
       actions.appendChild(startBtn);
     }
-  }
-
-  const chatInput = body.querySelector<HTMLInputElement>('[data-role="worker-chat-input"]');
-  if (chatInput) {
-    const nextPlaceholder = `${worker.name}에게 직접 지시 (Enter)`;
-    if (chatInput.placeholder !== nextPlaceholder) chatInput.placeholder = nextPlaceholder;
   }
 
   if (newlyMountedBody || refreshLogsSlot) {
@@ -3492,6 +3797,14 @@ function applyEventDelta(projectId: string, delta: EventDelta): boolean {
   if (!detail || detail.snapshot.project.projectId !== projectId) return false;
   let applied = false;
 
+  if (delta.project) {
+    detail.snapshot = { ...detail.snapshot, project: delta.project };
+    const welcomeTitle = document.querySelector<HTMLElement>('#messageFeed .welcome-placeholder h1');
+    if (welcomeTitle) welcomeTitle.textContent = delta.project.name;
+    state.dirtyHeader = true;
+    applied = true;
+  }
+
   if (delta.codex) {
     detail.snapshot = { ...detail.snapshot, codex: delta.codex };
     state.dirtyHeader = true;
@@ -3503,10 +3816,18 @@ function applyEventDelta(projectId: string, delta: EventDelta): boolean {
     const idx = workers.findIndex(w => w.workerId === delta.worker!.workerId);
     if (idx >= 0) {
       const prevStatus = workers[idx]!.status;
+      const prevName = workers[idx]!.name;
       workers[idx] = delta.worker;
       state.dirtyWorkerCards.add(delta.worker.workerId);
       if (prevStatus !== delta.worker.status) {
         state.dirtyWorkerSlots.add(delta.worker.workerId);
+      }
+      if (prevName !== delta.worker.name) {
+        for (const d of detail.delegations) {
+          if (d.workerId === delta.worker.workerId) {
+            state.dirtyRequestGroups.add(d.requestId);
+          }
+        }
       }
     } else {
       workers.push(delta.worker);
@@ -3584,6 +3905,14 @@ function connectGlobalSse(): void {
   const url = `${state.config.baseUrl}/api/events?token=${encodeURIComponent(state.config.token)}`;
   const source = new EventSource(url);
   state.globalEventSource = source;
+  let globalDisconnected = false;
+  source.onerror = () => { globalDisconnected = true; };
+  source.onopen = () => {
+    if (globalDisconnected) {
+      globalDisconnected = false;
+      scheduleProjectsListRefresh();
+    }
+  };
 
   source.addEventListener('project.event', event => {
     try {
@@ -3600,7 +3929,7 @@ function connectGlobalSse(): void {
       }
 
       const idx = state.projects.findIndex(p => p.project.projectId === pid);
-      if (idx >= 0 && parsed.delta) {
+      if (idx >= 0 && parsed.delta && parsed.kind !== 'project.folder_assigned' && parsed.kind !== 'project.stopped') {
         const cur = state.projects[idx]!;
         let nextWorkers = cur.workers;
         if (parsed.delta.worker) {
@@ -3611,6 +3940,7 @@ function connectGlobalSse(): void {
         }
         state.projects[idx] = {
           ...cur,
+          ...(parsed.delta.project ? { project: parsed.delta.project } : {}),
           ...(parsed.delta.codex ? { codex: parsed.delta.codex } : {}),
           ...(parsed.delta.handoff ? { handoff: parsed.delta.handoff } : {}),
           workers: nextWorkers,
@@ -3628,19 +3958,28 @@ function connectSse(projectId: string, afterSeq: number): void {
   const url = `${state.config.baseUrl}/api/projects/${encodeURIComponent(projectId)}/events?token=${encodeURIComponent(state.config.token)}&afterSeq=${afterSeq}`;
   const source = new EventSource(url);
   state.eventSource = source;
+  let sseDisconnected = false;
+  source.onerror = () => { sseDisconnected = true; };
+  source.onopen = () => {
+    if (sseDisconnected && state.selectedProjectId === projectId) {
+      sseDisconnected = false;
+      scheduleProjectRefresh(projectId);
+    }
+  };
 
   const structuralKinds = [
     'project.registered',
+    'project.renamed',
+    'project.folder_assigned',
     'project.stopped',
     'codex.started',
     'codex.settings_updated',
-    'codex.worktree_switched',
+    'codex.session_reset',
     'worker.added',
     'worker.started',
     'worker.stopped',
     'worker.status',
     'worker.settings_updated',
-    'worker.worktree_switched',
     'request.accepted',
     'request.codex_running',
     'request.worker_working',
@@ -3669,7 +4008,7 @@ function connectSse(projectId: string, afterSeq: number): void {
         if (state.activeDetail && typeof parsed.seq === 'number' && parsed.seq > state.activeDetail.latestSeq) {
           state.activeDetail.latestSeq = parsed.seq;
         }
-        if (parsed.delta && kind !== 'project.stopped' && kind !== 'hcom.db_reset') {
+        if (parsed.delta && kind !== 'project.stopped' && kind !== 'project.folder_assigned' && kind !== 'hcom.db_reset') {
           if (kind === 'request.finished') scheduleUsageRefresh();
           if (applyEventDelta(projectId, parsed.delta)) return;
         }
@@ -3688,8 +4027,14 @@ function connectSse(projectId: string, afterSeq: number): void {
       };
       if (parsed.projectId !== projectId || !parsed.requestId || !parsed.entry) return;
       const list = state.activeDetail.progressByRequest[parsed.requestId] ?? [];
-      list.push(parsed.entry);
-      if (list.length > 200) list.splice(0, list.length - 200);
+      const prev = list.at(-1);
+      const isStreamKind = parsed.entry.kind === 'reasoning' || parsed.entry.kind === 'answer_streaming' || parsed.entry.kind === 'command_output';
+      if (isStreamKind && prev && prev.source === parsed.entry.source && prev.kind === parsed.entry.kind) {
+        list[list.length - 1] = parsed.entry;
+      } else {
+        list.push(parsed.entry);
+        if (list.length > 200) list.splice(0, list.length - 200);
+      }
       state.activeDetail.progressByRequest[parsed.requestId] = list;
       if (parsed.entry.kind === 'commentary') {
         state.dirtyRequestGroups.add(parsed.requestId);
@@ -3784,6 +4129,7 @@ async function refreshActiveProject(projectId: string, reconnectSse: boolean): P
     state.refreshQueuedProjectId = projectId;
     return;
   }
+  const reqSeq = ++state.activeRefreshSeq;
   state.refreshInFlight = true;
   try {
     const data = await api<{
@@ -3795,7 +4141,7 @@ async function refreshActiveProject(projectId: string, reconnectSse: boolean): P
       hasMoreRequests?: boolean;
       totalRequests?: number;
     }>(`/api/projects/${encodeURIComponent(projectId)}?limit=${PAGE_LIMIT}`);
-    if (state.selectedProjectId !== projectId) return;
+    if (state.selectedProjectId !== projectId || state.activeRefreshSeq !== reqSeq) return;
 
     const mergedProgress: Record<string, ProgressLogEntry[]> = {
       ...(state.activeDetail?.snapshot.project.projectId === projectId ? state.activeDetail.progressByRequest : {}),
@@ -3813,17 +4159,20 @@ async function refreshActiveProject(projectId: string, reconnectSse: boolean): P
     const idx = state.projects.findIndex(p => p.project.projectId === projectId);
     if (idx >= 0) state.projects[idx] = data.snapshot;
     else await refreshProjectsList();
+    if (state.selectedProjectId !== projectId || state.activeRefreshSeq !== reqSeq) return;
 
     if (!document.hidden) renderAll();
     else state.dirtyWhileHidden = true;
 
     if (reconnectSse) connectSse(projectId, data.latestSeq);
   } finally {
-    state.refreshInFlight = false;
-    const queued = state.refreshQueuedProjectId;
-    if (queued && queued === state.selectedProjectId && !document.hidden) {
-      state.refreshQueuedProjectId = null;
-      void refreshActiveProject(queued, false);
+    if (state.activeRefreshSeq === reqSeq) {
+      state.refreshInFlight = false;
+      const queued = state.refreshQueuedProjectId;
+      if (queued && queued === state.selectedProjectId && !document.hidden) {
+        state.refreshQueuedProjectId = null;
+        void refreshActiveProject(queued, false);
+      }
     }
   }
 }
@@ -3835,8 +4184,9 @@ async function handleLoadOlderRequests(): Promise<void> {
   if (!oldest) return;
   const projectId = detail.snapshot.project.projectId;
   state.loadingOlder = true;
-  el<HTMLButtonElement>('loadOlderBtn').disabled = true;
-  el<HTMLButtonElement>('loadOlderBtn').textContent = '불러오는 중...';
+  const loadBtn = el<HTMLButtonElement>('loadOlderBtn');
+  loadBtn.disabled = true;
+  loadBtn.textContent = '불러오는 중...';
 
   const scroller = el<HTMLElement>('conversationScroll');
   const prevHeight = scroller.scrollHeight;
@@ -3876,19 +4226,32 @@ async function handleLoadOlderRequests(): Promise<void> {
     showNotice(error instanceof Error ? error.message : String(error), true);
   } finally {
     state.loadingOlder = false;
+    loadBtn.disabled = false;
+    if (state.activeDetail) {
+      loadBtn.textContent = `이전 대화 더 불러오기 (${state.activeDetail.requests.length}/${state.activeDetail.totalRequests})`;
+    } else {
+      loadBtn.textContent = '이전 대화 더 불러오기';
+    }
   }
 }
 
 async function selectProject(projectId: string): Promise<void> {
   closePopover();
+  hideLedTooltip();
   showNotice(null);
   state.unreadCompletedProjects.delete(projectId);
   state.selectedProjectId = projectId;
   state.composerTarget = 'codex';
-  await api(`/api/projects/${encodeURIComponent(projectId)}/select`, { method: 'POST' });
-  await refreshActiveProject(projectId, true);
-  scrollConversationToBottom(false);
-  void loadUsage(false);
+  try {
+    await api(`/api/projects/${encodeURIComponent(projectId)}/select`, { method: 'POST' });
+    if (state.selectedProjectId !== projectId) return;
+    await refreshActiveProject(projectId, true);
+    if (state.selectedProjectId !== projectId) return;
+    scrollConversationToBottom(false);
+    void loadUsage(false);
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error), true);
+  }
 }
 
 async function loadModels(refresh = false): Promise<void> {
@@ -4020,7 +4383,7 @@ function setUsageArcRemaining(arcId: string, remainingPercent: number | null): v
   path.setAttribute('class', sev ? `usage-arc-fill ${sev}` : 'usage-arc-fill');
 }
 
-function repositionUsageHoverPopover(): void {
+function repositionUsageHoverPopover(preserveTop = false): void {
   const anchor = document.getElementById('usageBtn');
   const pop = document.getElementById('usageHoverPopover');
   if (!anchor || !pop || pop.classList.contains('hidden')) return;
@@ -4028,7 +4391,12 @@ function repositionUsageHoverPopover(): void {
   const pRect = pop.getBoundingClientRect();
   const margin = 10;
   const left = Math.min(window.innerWidth - pRect.width - margin, aRect.right + 10);
-  const top = Math.max(margin, Math.min(window.innerHeight - pRect.height - margin, aRect.bottom - pRect.height));
+  const currentTop = Number.parseFloat(pop.style.top);
+  // 탭 전환 시 상단 위치(탭 바)를 고정해 짧은 탭으로 바뀔 때 팝오버가 아래로 내려가며 커서를 벗어나 닫히는 현상을 방지한다.
+  const desiredTop = preserveTop && Number.isFinite(currentTop)
+    ? currentTop
+    : aRect.bottom - pRect.height;
+  const top = Math.max(margin, Math.min(window.innerHeight - pRect.height - margin, desiredTop));
   pop.style.left = `${left}px`;
   pop.style.top = `${top}px`;
 }
@@ -4074,7 +4442,7 @@ function renderUsageHoverPopover(): void {
       pop.appendChild(buildUsageTabsBar(connected, provider.id, nextId => {
         state.usageActiveTab = nextId;
         renderUsageHoverPopover();
-        repositionUsageHoverPopover();
+        repositionUsageHoverPopover(true);
       }));
     }
 
@@ -4206,6 +4574,7 @@ function renderUsage(): void {
   const hoverPop = document.getElementById('usageHoverPopover');
   if (hoverPop && !hoverPop.classList.contains('hidden')) {
     renderUsageHoverPopover();
+    repositionUsageHoverPopover(true);
   }
   const modal = document.getElementById('usageModal');
   if (modal && !modal.classList.contains('hidden')) {
@@ -4401,6 +4770,7 @@ function renderUsageModal(): void {
 }
 
 async function loadUsage(refresh = false): Promise<void> {
+  const reqSeq = ++state.usageReqSeq;
   state.usageLoading = true;
   renderUsage();
   try {
@@ -4408,11 +4778,15 @@ async function loadUsage(refresh = false): Promise<void> {
     if (refresh) params.set('refresh', '1');
     if (state.selectedProjectId) params.set('projectId', state.selectedProjectId);
     const qs = params.toString();
-    state.usage = await api<UsageSnapshot>(`/api/usage${qs ? `?${qs}` : ''}`);
+    const nextUsage = await api<UsageSnapshot>(`/api/usage${qs ? `?${qs}` : ''}`);
+    if (state.usageReqSeq !== reqSeq) return;
+    state.usage = nextUsage;
   } catch {
   } finally {
-    state.usageLoading = false;
-    renderUsage();
+    if (state.usageReqSeq === reqSeq) {
+      state.usageLoading = false;
+      renderUsage();
+    }
   }
 }
 
@@ -4460,8 +4834,7 @@ async function handleSwitchOrchestratorEngine(nextEngine: AiEngine): Promise<voi
       body: JSON.stringify({ aiEngine: nextEngine }),
     });
     applyEventDelta(projectId, { codex: res.codex });
-    showNotice(`오케스트레이터 AI를 ${engineLabel(nextEngine)}(으)로 변경했습니다.`);
-    window.setTimeout(() => showNotice(null), 1800);
+    showNotice(`오케스트레이터 AI를 ${engineLabel(nextEngine)}(으)로 변경했습니다.`, false, 1800);
   } catch (error) {
     errBox.textContent = error instanceof Error ? error.message : String(error);
     errBox.classList.remove('hidden');
@@ -4488,8 +4861,7 @@ async function handleSwitchWorkerEngine(workerId: string, nextEngine: AiEngine):
       body: JSON.stringify({ aiEngine: nextEngine, applyNow: true }),
     });
     applyEventDelta(projectId, { worker: res.worker });
-    showNotice(`워커(${worker.name}) AI가 ${engineLabel(nextEngine)}(으)로 변경되었습니다.`);
-    window.setTimeout(() => showNotice(null), 1800);
+    showNotice(`워커(${worker.name}) AI가 ${engineLabel(nextEngine)}(으)로 변경되었습니다.`, false, 1800);
   } catch (error) {
     showNotice(null);
     errBox.textContent = error instanceof Error ? error.message : String(error);
@@ -4699,16 +5071,10 @@ function renderSettingsModal(): void {
   orchHead.className = 'settings-card-head';
   const orchNameWrap = document.createElement('div');
   orchNameWrap.className = 'settings-card-name';
-  const orchDot = document.createElement('span');
-  orchDot.className = `status-dot ${statusDotClass(codex.status)}`;
   const orchNameTxt = document.createElement('span');
   orchNameTxt.textContent = '메인 오케스트레이터';
-  orchNameWrap.append(orchDot, orchNameTxt);
-  const orchStatus = document.createElement('span');
-  orchStatus.className = 'muted-text';
-  orchStatus.style.fontSize = '11px';
-  orchStatus.textContent = statusLabel(codex.status);
-  orchHead.append(orchNameWrap, orchStatus);
+  orchNameWrap.append(orchNameTxt);
+  orchHead.append(orchNameWrap);
   orchCard.appendChild(orchHead);
 
   const orchAiRow = document.createElement('div');
@@ -4811,7 +5177,9 @@ function renderSettingsModal(): void {
     const nameWrap = document.createElement('div');
     nameWrap.className = 'settings-card-name';
     const dot = document.createElement('span');
-    dot.className = `status-dot ${statusDotClass(worker.status)}`;
+    dot.tabIndex = 0;
+    syncWorkerLedElement(dot, worker.status);
+    attachWorkerLedHover(dot);
     const nameTxt = document.createElement('span');
     nameTxt.className = 'truncate';
     nameTxt.textContent = worker.name;
@@ -4822,11 +5190,7 @@ function renderSettingsModal(): void {
       def.textContent = '기본';
       nameWrap.appendChild(def);
     }
-    const st = document.createElement('span');
-    st.className = 'muted-text';
-    st.style.fontSize = '11px';
-    st.textContent = workerStatusLabel(worker.status);
-    head.append(nameWrap, st);
+    head.append(nameWrap);
     card.appendChild(head);
 
     const aiRow = document.createElement('div');
@@ -4876,7 +5240,6 @@ function renderSettingsModal(): void {
             model: next.model,
             reasoningEffort: next.effort,
             permissionMode: worker.permissionMode,
-            autoApply: true,
           }).then(() => renderSettingsModal());
         },
       });
@@ -4951,8 +5314,7 @@ async function handleUpdateCodexSettings(patch: {
     });
     applyEventDelta(projectId, { codex: res.codex });
     if (patch.customInstructions !== undefined) {
-      showNotice(res.codex.customInstructions ? '사용자 지침을 저장했습니다.' : '사용자 지침을 비웠습니다 (추가 토큰 없음).');
-      window.setTimeout(() => showNotice(null), 1800);
+      showNotice(res.codex.customInstructions ? '사용자 지침을 저장했습니다.' : '사용자 지침을 비웠습니다 (추가 토큰 없음).', false, 1800);
     }
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
@@ -4962,14 +5324,8 @@ async function handleUpdateCodexSettings(patch: {
 async function handleUpdateWorkerSettings(
   projectId: string,
   workerId: string,
-  payload: { model: string | null; reasoningEffort: string | null; permissionMode: WorkerRecord['permissionMode']; autoApply?: boolean },
+  payload: { model: string | null; reasoningEffort: string | null; permissionMode: WorkerRecord['permissionMode'] },
 ): Promise<void> {
-  const timerKey = `${projectId}:${workerId}`;
-  const prevTimer = state.workerAutoApplyTimers.get(timerKey);
-  if (prevTimer !== undefined) {
-    window.clearTimeout(prevTimer);
-    state.workerAutoApplyTimers.delete(timerKey);
-  }
   try {
     const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/settings`, {
       method: 'PATCH',
@@ -4981,37 +5337,7 @@ async function handleUpdateWorkerSettings(
       }),
     });
     applyEventDelta(projectId, { worker: res.worker });
-
-    // 작동 중인 대기 상태 워커는 슬라이더·드롭다운 조작이 끝난 직후 자동으로 새 설정을 반영
-    if (payload.autoApply && (res.worker.status === 'ready' || res.worker.status === 'needs_attention')) {
-      const nextTimer = window.setTimeout(() => {
-        state.workerAutoApplyTimers.delete(timerKey);
-        const latestWorker = state.activeDetail?.snapshot.project.projectId === projectId
-          ? state.activeDetail.snapshot.workers.find(w => w.workerId === workerId)
-          : res.worker;
-        if (!latestWorker || (latestWorker.status !== 'ready' && latestWorker.status !== 'needs_attention')) return;
-        void (async () => {
-          try {
-            showNotice('변경된 설정을 워커에 자동 반영하는 중입니다...');
-            const applied = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/settings`, {
-              method: 'PATCH',
-              body: JSON.stringify({
-                model: latestWorker.model,
-                reasoningEffort: latestWorker.reasoningEffort,
-                permissionMode: latestWorker.permissionMode,
-                applyNow: true,
-              }),
-            });
-            applyEventDelta(projectId, { worker: applied.worker });
-            showNotice('워커 설정이 자동 반영되었습니다.');
-            window.setTimeout(() => showNotice(null), 1600);
-          } catch (err) {
-            showNotice(err instanceof Error ? err.message : String(err), true);
-          }
-        })();
-      }, 650);
-      state.workerAutoApplyTimers.set(timerKey, nextTimer);
-    }
+    showNotice('워커 설정을 저장했습니다.', false, 1500);
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
@@ -5035,12 +5361,6 @@ async function handleWorkerTerminalInput(projectId: string, workerId: string, de
 }
 
 async function runWorkerAction(projectId: string, workerId: string, action: 'start' | 'stop'): Promise<void> {
-  const timerKey = `${projectId}:${workerId}`;
-  const prevTimer = state.workerAutoApplyTimers.get(timerKey);
-  if (prevTimer !== undefined) {
-    window.clearTimeout(prevTimer);
-    state.workerAutoApplyTimers.delete(timerKey);
-  }
   try {
     showNotice(action === 'start' ? '워커를 시작하는 중입니다...' : '워커를 정지하는 중입니다...');
     const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/${action}`, { method: 'POST' });
@@ -5056,11 +5376,13 @@ async function runWorkerAction(projectId: string, workerId: string, action: 'sta
 
 function openModal(id: string): void {
   closePopover();
+  hideLedTooltip();
   el<HTMLElement>(id).classList.remove('hidden');
 }
 
 function closeModal(id: string): void {
   closePopover();
+  hideLedTooltip();
   el<HTMLElement>(id).classList.add('hidden');
 }
 
@@ -5072,20 +5394,6 @@ function syncAddWorkerModalLabels(): void {
     `${shortModelLabel(model, catalog)} · ${effortDisplay(effort, catalog, model)}`;
   el<HTMLButtonElement>('addWorkerPermBtn').textContent =
     `${PERMISSION_SHORT_LABELS[permissionMode] ?? permissionMode} ▾`;
-}
-
-async function handleDirectWorkerChat(projectId: string, workerId: string, prompt: string): Promise<void> {
-  const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    showNotice(null);
-    const res = await api<{ request?: RequestRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/messages`, {
-      method: 'POST',
-      body: JSON.stringify({ requestId, prompt }),
-    });
-    if (res.request) applyEventDelta(projectId, { request: res.request });
-  } catch (error) {
-    showNotice(error instanceof Error ? error.message : String(error), true);
-  }
 }
 
 async function handleSendPrompt(): Promise<void> {
@@ -5129,6 +5437,11 @@ async function handleSendPrompt(): Promise<void> {
       if (res.request) applyEventDelta(projectId, { request: res.request });
     }
   } catch (error) {
+    if (!input.value.trim() && state.selectedProjectId === projectId) {
+      input.value = prompt;
+      autoResizePromptInput();
+      syncComposerSendButton();
+    }
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
 }
@@ -5175,6 +5488,7 @@ async function handleCancelRequest(projectId: string, requestId: string): Promis
 }
 
 function bindEvents(): void {
+  el<HTMLDivElement>('bannerNotice').addEventListener('click', () => { showNotice(null); });
   // Close custom popovers on outside click / Escape / resize
   el<HTMLDivElement>('popoverPortal').addEventListener('click', event => {
     event.stopPropagation();
@@ -5316,7 +5630,7 @@ function bindEvents(): void {
     scrollConversationToBottom(true);
   });
 
-  const openExternal = async (target: 'folder' | 'vscode') => {
+  const openExternal = async (target: 'folder') => {
     const projectId = state.selectedProjectId;
     if (!projectId) return;
     try {
@@ -5329,7 +5643,15 @@ function bindEvents(): void {
     }
   };
   el<HTMLButtonElement>('openFolderBtn').addEventListener('click', () => { void openExternal('folder'); });
-  el<HTMLButtonElement>('openVscodeBtn').addEventListener('click', () => { void openExternal('vscode'); });
+  el<HTMLButtonElement>('resetSessionBtn').addEventListener('click', () => {
+    const projectId = state.selectedProjectId;
+    if (projectId) void handleResetProjectSession(projectId);
+  });
+  el<HTMLButtonElement>('renameProjectBtn').addEventListener('click', () => {
+    const project = state.activeDetail?.snapshot.project;
+    if (!project) return;
+    openRenameModal({ kind: 'project', projectId: project.projectId, initialName: project.name });
+  });
 
   for (const btn of document.querySelectorAll<HTMLElement>('.modal-close')) {
     btn.addEventListener('click', () => {
@@ -5349,7 +5671,7 @@ function bindEvents(): void {
       ...detail.snapshot.workers.map(w => ({
         value: `worker:${w.workerId}`,
         title: `직접 · ${w.name}`,
-        subtitle: `${engineLabel(getWorkerEngine(w))} 워커 (${statusLabel(w.status)})`,
+        subtitle: `${engineLabel(getWorkerEngine(w))} 워커 (${workerLedTooltipText(w.status)})`,
       })),
     ];
     openOptionPopover({
@@ -5489,7 +5811,6 @@ function bindEvents(): void {
     };
     el<HTMLElement>('addWorkerProjectLabel').textContent = state.activeDetail.snapshot.project.name;
     el<HTMLInputElement>('addWorkerNameInput').value = '';
-    el<HTMLInputElement>('addWorkerCwdInput').value = '';
     el<HTMLDivElement>('addWorkerError').classList.add('hidden');
     syncAddWorkerModalLabels();
     openModal('addWorkerModal');
@@ -5562,17 +5883,10 @@ function bindEvents(): void {
     });
   });
 
-  el<HTMLButtonElement>('browseWorkerCwdBtn').addEventListener('click', async () => {
-    if (!window.hcomGui) return;
-    const picked = await window.hcomGui.pickFolder();
-    if (picked) el<HTMLInputElement>('addWorkerCwdInput').value = picked;
-  });
-
   el<HTMLButtonElement>('confirmAddWorkerBtn').addEventListener('click', async () => {
     const targetProjectId = state.addWorkerDraft.projectId;
     if (!targetProjectId) return;
     const name = el<HTMLInputElement>('addWorkerNameInput').value.trim();
-    const cwd = el<HTMLInputElement>('addWorkerCwdInput').value.trim();
     const errBox = el<HTMLDivElement>('addWorkerError');
     const requestKey = `add-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     try {
@@ -5583,7 +5897,6 @@ function bindEvents(): void {
         body: JSON.stringify({
           name,
           requestKey,
-          ...(cwd ? { cwd } : {}),
           aiEngine: state.addWorkerDraft.aiEngine,
           model: state.addWorkerDraft.model,
           reasoningEffort: state.addWorkerDraft.effort,
@@ -5680,12 +5993,39 @@ function bindEvents(): void {
     }
   });
 
-  document.addEventListener('click', () => { closeContextMenu(); });
+  el<HTMLButtonElement>('confirmRenameBtn').addEventListener('click', () => {
+    void handleSaveRename();
+  });
+  el<HTMLInputElement>('renameModalInput').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      void handleSaveRename();
+    }
+  });
+
+  el<HTMLButtonElement>('browseAssignFolderBtn').addEventListener('click', async () => {
+    if (!window.hcomGui) return;
+    const picked = await window.hcomGui.pickFolder();
+    if (picked) el<HTMLInputElement>('assignFolderInput').value = picked;
+  });
+  el<HTMLButtonElement>('confirmAssignFolderBtn').addEventListener('click', () => {
+    void handleSaveAssignFolder();
+  });
+  el<HTMLInputElement>('assignFolderInput').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      void handleSaveAssignFolder();
+    }
+  });
+
+  document.addEventListener('click', () => { closeContextMenu(); hideLedTooltip(); });
+  window.addEventListener('scroll', hideLedTooltip, true);
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
       closeContextMenu();
       hideUsageHoverPopover(true);
-      for (const id of ['fileDiffModal', 'sectionNameModal', 'addWorkerModal', 'registerModal', 'usageModal', 'settingsModal']) {
+      hideLedTooltip();
+      for (const id of ['fileDiffModal', 'renameModal', 'assignFolderModal', 'sectionNameModal', 'addWorkerModal', 'registerModal', 'usageModal', 'settingsModal']) {
         const modal = document.getElementById(id);
         if (modal && !modal.classList.contains('hidden')) {
           closeModal(id);
@@ -5757,7 +6097,7 @@ async function bootstrap(): Promise<void> {
   void loadUsage(false);
   window.setInterval(() => {
     if (!document.hidden) void loadUsage(false);
-  }, 60_000);
+  }, 300_000);
 }
 
 void bootstrap();
