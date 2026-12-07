@@ -24,7 +24,7 @@ jobs:
        github.event.created == true &&
        github.event.deleted == false &&
        startsWith(github.ref, 'refs/heads/V')) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop')
     runs-on: windows-2025
     timeout-minutes: 25
     permissions:

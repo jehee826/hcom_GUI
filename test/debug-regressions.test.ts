@@ -219,3 +219,35 @@ test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 
   assert.ok(allClasses.some(c => c.includes('md-code-card')), '속성이 붙은 코드펜스도 코드 블록으로 렌더링되어야 합니다.');
   assert.ok(allClasses.some(c => c.includes('md-table')), '마크다운 테이블이 렌더링되어야 합니다.');
 });
+
+test('초기 CLI 환경 안내 모달은 미설치·미로그인 조건에서만 자동 표시되고 공식 안내 링크·UI 요소를 갖춘다', () => {
+  const html = readFileSync(join(process.cwd(), 'src', 'web', 'index.html'), 'utf8');
+  const css = readFileSync(join(process.cwd(), 'src', 'web', 'styles.css'), 'utf8');
+  const appTs = readFileSync(join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8');
+  const electronMain = readFileSync(join(process.cwd(), 'electron', 'main.ts'), 'utf8');
+
+  for (const id of ['cliSetupModal', 'cliSetupModalTitle', 'cliSetupSummary', 'cliSetupList', 'cliSetupRecheckBtn', 'cliSetupDoneBtn']) {
+    assert.ok(html.includes(`id="${id}"`), `index.html 에 #${id} 요소가 존재해야 합니다.`);
+  }
+  for (const cls of ['.cli-setup-summary', '.cli-setup-card', '.cli-setup-badge.is-ready', '.cli-setup-badge.is-auth', '.cli-setup-badge.is-missing', '.cli-setup-cmd-row']) {
+    assert.ok(css.includes(cls), `styles.css 에 ${cls} 스타일이 존재해야 합니다.`);
+  }
+  assert.ok(electronMain.includes('shell.openExternal'), 'Electron 메인 프로세스에서 https 외부 안내 링크를 열 수 있어야 합니다.');
+
+  const startIdx = appTs.indexOf('function isCliReady(');
+  const endIdx = appTs.indexOf('function hasAnyOpenModal(');
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'src/web/app.ts 에서 CLI 준비 판별 함수를 찾을 수 있어야 합니다.');
+  const snippet = stripTypeScriptTypes(appTs.slice(startIdx, endIdx), { mode: 'strip' });
+  const needsInitialCliSetup = vm.runInNewContext(`${snippet}\nneedsInitialCliSetup;`, {}, { timeout: 1000 }) as (diag: {
+    codex: { ok: boolean; authenticated?: boolean };
+    agy: { ok: boolean; authenticated?: boolean };
+    hcom: { ok: boolean };
+  }) => boolean;
+
+  assert.equal(needsInitialCliSetup({ codex: { ok: false }, agy: { ok: false }, hcom: { ok: false } }), true);
+  assert.equal(needsInitialCliSetup({ codex: { ok: false }, agy: { ok: false }, hcom: { ok: true } }), true);
+  assert.equal(needsInitialCliSetup({ codex: { ok: true, authenticated: false }, agy: { ok: false }, hcom: { ok: true } }), true);
+  assert.equal(needsInitialCliSetup({ codex: { ok: true, authenticated: true }, agy: { ok: true, authenticated: true }, hcom: { ok: false } }), true);
+  assert.equal(needsInitialCliSetup({ codex: { ok: true, authenticated: true }, agy: { ok: false }, hcom: { ok: true } }), false);
+  assert.equal(needsInitialCliSetup({ codex: { ok: false }, agy: { ok: true, authenticated: true }, hcom: { ok: true } }), false);
+});
