@@ -420,6 +420,8 @@ const state = {
   models: FALLBACK_MODELS as ModelCatalog,
   modelsLoading: true,
   diagnostics: null as CliDiagnostics | null,
+  cliSetupAutoShown: false,
+  cliSetupChecking: false,
   usage: null as UsageSnapshot | null,
   usageLoading: false,
   usageActiveTab: null as ProviderUsageSnapshot['id'] | null,
@@ -4798,14 +4800,203 @@ function scheduleUsageRefresh(): void {
   }, 1500);
 }
 
+interface CliSetupGuide {
+  readonly key: 'codex' | 'agy' | 'hcom';
+  readonly title: string;
+  readonly roleTag: string;
+  readonly installCmd: string;
+  readonly loginCmd?: string;
+  readonly altHint?: string;
+  readonly docsUrl: string;
+}
+
+const CLI_SETUP_GUIDES: readonly CliSetupGuide[] = [
+  {
+    key: 'codex',
+    title: 'Codex CLI',
+    roleTag: 'AI CLI · 택 1 이상',
+    installCmd: 'npm install -g @openai/codex',
+    loginCmd: 'codex login',
+    altHint: '설치 후 터미널에서 codex login으로 로그인',
+    docsUrl: 'https://learn.chatgpt.com/docs/codex/cli',
+  },
+  {
+    key: 'agy',
+    title: 'Antigravity CLI (agy)',
+    roleTag: 'AI CLI · 택 1 이상',
+    installCmd: 'irm https://antigravity.google/cli/install.ps1 | iex',
+    loginCmd: 'agy',
+    altHint: '설치 후 터미널에서 agy 실행해 Google 로그인',
+    docsUrl: 'https://antigravity.google/docs/getting-started?tab=cli',
+  },
+  {
+    key: 'hcom',
+    title: 'hcom CLI',
+    roleTag: '워커 협업 필수',
+    installCmd: 'irm https://github.com/aannoo/hcom/releases/latest/download/hcom-installer.ps1 | iex',
+    altHint: '또는 uv tool install hcom',
+    docsUrl: 'https://github.com/aannoo/hcom',
+  },
+];
+
+function isCliReady(check: CliCheck): boolean {
+  return check.ok && check.authenticated !== false;
+}
+
+function needsInitialCliSetup(diag: CliDiagnostics): boolean {
+  const hasAnyAiCli = isCliReady(diag.codex) || isCliReady(diag.agy);
+  return !diag.hcom.ok || !hasAnyAiCli;
+}
+
+function hasAnyOpenModal(): boolean {
+  for (const id of ['cliSetupModal', 'fileDiffModal', 'renameModal', 'assignFolderModal', 'sectionNameModal', 'addWorkerModal', 'registerModal', 'usageModal', 'settingsModal']) {
+    const modal = document.getElementById(id);
+    if (modal && !modal.classList.contains('hidden')) return true;
+  }
+  return false;
+}
+
+function renderCliSetupModal(): void {
+  const summaryEl = el<HTMLDivElement>('cliSetupSummary');
+  const listEl = el<HTMLDivElement>('cliSetupList');
+  const recheckBtn = el<HTMLButtonElement>('cliSetupRecheckBtn');
+  const doneBtn = el<HTMLButtonElement>('cliSetupDoneBtn');
+
+  recheckBtn.disabled = state.cliSetupChecking;
+  recheckBtn.textContent = state.cliSetupChecking ? '확인 중...' : '다시 확인';
+
+  const diag = state.diagnostics;
+  listEl.innerHTML = '';
+
+  if (!diag) {
+    summaryEl.className = 'cli-setup-summary';
+    summaryEl.textContent = '로컬 PC의 CLI 설치 및 로그인 상태를 확인하는 중입니다...';
+    doneBtn.textContent = '나중에 하기';
+    return;
+  }
+
+  const ready = !needsInitialCliSetup(diag);
+  summaryEl.className = `cli-setup-summary${ready ? ' is-ready' : ''}`;
+  if (ready) {
+    summaryEl.textContent = '필수 CLI 환경이 모두 준비되었습니다. 바로 프로젝트를 등록해 작업을 시작할 수 있습니다.';
+    doneBtn.textContent = '시작하기';
+  } else {
+    summaryEl.textContent = 'hcom_gui는 로컬에 설치된 AI CLI와 연동해 동작합니다. 아래에서 미설치·미로그인 항목을 PowerShell에서 준비한 뒤 “다시 확인”을 눌러 주세요. (Codex CLI 또는 Antigravity CLI 중 1개 이상과 hcom CLI 필요)';
+    doneBtn.textContent = '나중에 하기';
+  }
+
+  for (const guide of CLI_SETUP_GUIDES) {
+    const check = diag[guide.key];
+    const card = document.createElement('div');
+    card.className = 'cli-setup-card';
+
+    const head = document.createElement('div');
+    head.className = 'cli-setup-card-head';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'cli-setup-title-wrap';
+    const nameEl = document.createElement('strong');
+    nameEl.textContent = guide.title;
+    const roleTag = document.createElement('span');
+    roleTag.className = 'cli-setup-role-tag';
+    roleTag.textContent = guide.roleTag;
+    titleWrap.append(nameEl, roleTag);
+
+    const badge = document.createElement('span');
+    if (isCliReady(check)) {
+      badge.className = 'cli-setup-badge is-ready';
+      badge.textContent = '준비됨';
+    } else if (check.ok && check.authenticated === false) {
+      badge.className = 'cli-setup-badge is-auth';
+      badge.textContent = '로그인 필요';
+    } else {
+      badge.className = 'cli-setup-badge is-missing';
+      badge.textContent = '미설치';
+    }
+
+    head.append(titleWrap, badge);
+    card.appendChild(head);
+
+    const detail = document.createElement('div');
+    detail.className = 'cli-setup-detail';
+    if (isCliReady(check)) {
+      detail.textContent = check.version ? `버전: ${check.version}` : '연결 준비 완료';
+    } else if (check.ok && check.authenticated === false) {
+      detail.textContent = check.authReason || '터미널에서 먼저 로그인해 주세요.';
+    } else {
+      detail.textContent = check.error || '실행 파일을 찾을 수 없습니다. 아래 명령어로 설치해 주세요.';
+    }
+    card.appendChild(detail);
+
+    if (!isCliReady(check)) {
+      const cmdToRun = !check.ok ? guide.installCmd : (guide.loginCmd || guide.installCmd);
+      const cmdRow = document.createElement('div');
+      cmdRow.className = 'cli-setup-cmd-row';
+
+      const codeEl = document.createElement('code');
+      codeEl.className = 'cli-setup-cmd-code';
+      codeEl.textContent = cmdToRun;
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn btn-outline btn-xs';
+      copyBtn.textContent = '복사';
+      copyBtn.addEventListener('click', () => { void copyText(cmdToRun, copyBtn); });
+
+      cmdRow.append(codeEl, copyBtn);
+      card.appendChild(cmdRow);
+
+      const actions = document.createElement('div');
+      actions.className = 'cli-setup-actions';
+      const hintEl = document.createElement('span');
+      hintEl.textContent = !check.ok && guide.altHint ? guide.altHint : '완료 후 하단의 다시 확인을 눌러 주세요.';
+      const docsLink = document.createElement('a');
+      docsLink.className = 'cli-setup-link';
+      docsLink.href = guide.docsUrl;
+      docsLink.target = '_blank';
+      docsLink.rel = 'noopener noreferrer';
+      docsLink.textContent = '공식 안내 열기 ↗';
+      actions.append(hintEl, docsLink);
+      card.appendChild(actions);
+    }
+
+    listEl.appendChild(card);
+  }
+}
+
+function openCliSetupModal(): void {
+  renderCliSetupModal();
+  openModal('cliSetupModal');
+}
+
 async function loadDiagnostics(refresh = false): Promise<void> {
+  state.cliSetupChecking = true;
+  if (!el<HTMLElement>('cliSetupModal').classList.contains('hidden')) {
+    renderCliSetupModal();
+  }
   try {
     state.diagnostics = await api<CliDiagnostics>(`/api/diagnostics${refresh ? '?refresh=1' : ''}`);
     renderDiagnostics();
     if (!el<HTMLElement>('settingsModal').classList.contains('hidden')) {
       renderSettingsModal();
     }
-  } catch {}
+    if (!el<HTMLElement>('cliSetupModal').classList.contains('hidden')) {
+      renderCliSetupModal();
+    } else if (!state.cliSetupAutoShown && needsInitialCliSetup(state.diagnostics)) {
+      state.cliSetupAutoShown = true;
+      if (!hasAnyOpenModal()) {
+        openCliSetupModal();
+      }
+    } else if (!state.cliSetupAutoShown) {
+      state.cliSetupAutoShown = true;
+    }
+  } catch {
+  } finally {
+    state.cliSetupChecking = false;
+    if (!el<HTMLElement>('cliSetupModal').classList.contains('hidden')) {
+      renderCliSetupModal();
+    }
+  }
 }
 
 function isOrchestratorBusy(detail: NonNullable<typeof state.activeDetail>): boolean {
@@ -4913,12 +5104,23 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   const cliTitle = document.createElement('div');
   cliTitle.className = 'settings-group-title';
   cliTitle.textContent = '로컬 CLI 연결 상태';
+  const cliActions = document.createElement('div');
+  cliActions.className = 'settings-cli-actions';
+  const setupGuideBtn = document.createElement('button');
+  setupGuideBtn.type = 'button';
+  setupGuideBtn.className = 'btn btn-outline btn-xs';
+  setupGuideBtn.textContent = '설치 안내';
+  setupGuideBtn.addEventListener('click', () => {
+    closeModal('settingsModal');
+    openCliSetupModal();
+  });
   const recheckBtn = document.createElement('button');
   recheckBtn.type = 'button';
   recheckBtn.className = 'btn btn-outline btn-xs';
   recheckBtn.textContent = '다시 확인';
   recheckBtn.addEventListener('click', () => { void loadDiagnostics(true); });
-  cliTitleRow.append(cliTitle, recheckBtn);
+  cliActions.append(setupGuideBtn, recheckBtn);
+  cliTitleRow.append(cliTitle, cliActions);
   cliGroup.appendChild(cliTitleRow);
 
   const cliCard = document.createElement('div');
@@ -5970,6 +6172,9 @@ function bindEvents(): void {
     openModal('settingsModal');
     void loadDiagnostics(false);
   });
+  el<HTMLButtonElement>('cliSetupRecheckBtn').addEventListener('click', () => {
+    void loadDiagnostics(true);
+  });
 
   // Project List Background Right-Click -> 섹션 만들기
   el<HTMLDivElement>('projectList').addEventListener('contextmenu', event => {
@@ -6025,7 +6230,7 @@ function bindEvents(): void {
       closeContextMenu();
       hideUsageHoverPopover(true);
       hideLedTooltip();
-      for (const id of ['fileDiffModal', 'renameModal', 'assignFolderModal', 'sectionNameModal', 'addWorkerModal', 'registerModal', 'usageModal', 'settingsModal']) {
+      for (const id of ['cliSetupModal', 'fileDiffModal', 'renameModal', 'assignFolderModal', 'sectionNameModal', 'addWorkerModal', 'registerModal', 'usageModal', 'settingsModal']) {
         const modal = document.getElementById(id);
         if (modal && !modal.classList.contains('hidden')) {
           closeModal(id);
