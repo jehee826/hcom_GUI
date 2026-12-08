@@ -559,7 +559,7 @@ test('UI에서 우측 하단 hcom 활동 영역이 제거되고 설정·섹션·
   assert.equal(appTs.includes('buildChangedFilesCard'), true);
   assert.equal(appTs.includes('applyThemeMode'), true);
   assert.equal(appTs.includes('connectGlobalSse'), true);
-  assert.equal(appTs.includes('settingsInstructionsInput'), true);
+  assert.equal(appTs.includes('settingsInstructionsInput'), false);
   assert.equal(appTs.includes("cancelBtn.textContent = '취소'"), false);
   assert.equal(appTs.includes("req.error && req.status !== 'cancelled'"), true);
   assert.equal(css.includes('html[data-theme="dark"]'), true);

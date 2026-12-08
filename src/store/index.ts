@@ -99,7 +99,6 @@ export interface CodexSessionRecord {
   readonly reasoningEffort: string | null;
   readonly serviceTier: string | null;
   readonly sandboxMode: StoredCodexSandboxMode;
-  readonly customInstructions: string;
   readonly engineSessions: Partial<Record<AiEngine, OrchestratorEngineState>>;
   readonly status: CodexSessionStatus;
   readonly lastError: string | null;
@@ -324,7 +323,6 @@ function mapCodex(row: Row): CodexSessionRecord {
     reasoningEffort,
     serviceTier,
     sandboxMode,
-    customInstructions: asString(row.custom_instructions),
     engineSessions,
     status: asString(row.status) as CodexSessionStatus,
     lastError: asNullableString(row.last_error),
@@ -702,6 +700,7 @@ export class ProjectStore {
     this.ensureColumn('codex_sessions', 'reasoning_effort', 'TEXT');
     this.ensureColumn('codex_sessions', 'service_tier', 'TEXT');
     this.ensureColumn('codex_sessions', 'sandbox_mode', "TEXT NOT NULL DEFAULT 'danger-full-access'");
+    // 구버전 DB 호환을 위해 열은 유지하되 읽거나 요청에 사용하지 않는다.
     this.ensureColumn('codex_sessions', 'custom_instructions', "TEXT NOT NULL DEFAULT ''");
 
     this.ensureColumn('workers', 'ai_engine', "TEXT NOT NULL DEFAULT 'agy'");
@@ -1042,7 +1041,6 @@ export class ProjectStore {
       reasoningEffort: string | null;
       serviceTier: string | null;
       sandboxMode: StoredCodexSandboxMode;
-      customInstructions: string;
       lastSeenRequestId: string | null;
       needsContextHandoff: boolean;
       outgoingLastSeenRequestId: string | null;
@@ -1126,7 +1124,6 @@ export class ProjectStore {
         reasoningEffort: nextEffort,
         serviceTier: nextServiceTier,
         sandboxMode: patch.sandboxMode !== undefined ? patch.sandboxMode : current.sandboxMode,
-        customInstructions: patch.customInstructions !== undefined ? patch.customInstructions : current.customInstructions,
         engineSessions,
         status: patch.status !== undefined ? patch.status : (engineChanged ? 'stopped' : current.status),
         lastError: patch.lastError !== undefined ? patch.lastError : (engineChanged ? null : current.lastError),
@@ -1134,7 +1131,7 @@ export class ProjectStore {
       };
       this.db.prepare(`
         UPDATE codex_sessions
-        SET cwd = ?, ai_engine = ?, thread_id = ?, hcom_name = ?, model = ?, reasoning_effort = ?, service_tier = ?, sandbox_mode = ?, custom_instructions = ?, engine_sessions_json = ?, status = ?, last_error = ?, updated_at = ?
+        SET cwd = ?, ai_engine = ?, thread_id = ?, hcom_name = ?, model = ?, reasoning_effort = ?, service_tier = ?, sandbox_mode = ?, engine_sessions_json = ?, status = ?, last_error = ?, updated_at = ?
         WHERE project_id = ?
       `).run(
         next.cwd,
@@ -1145,7 +1142,6 @@ export class ProjectStore {
         next.reasoningEffort,
         next.serviceTier,
         next.sandboxMode,
-        next.customInstructions,
         JSON.stringify(next.engineSessions),
         next.status,
         next.lastError,

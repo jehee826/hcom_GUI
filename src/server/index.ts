@@ -551,6 +551,10 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     try {
       const projectId = paramString(req.params.projectId);
       const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      if ('customInstructions' in body) {
+        res.status(400).json({ error: '프로젝트 지침 설정은 더 이상 지원하지 않습니다.' });
+        return;
+      }
       const rawEngine = typeof body.aiEngine === 'string' ? body.aiEngine.trim() : undefined;
       if (rawEngine !== undefined && rawEngine !== 'codex' && rawEngine !== 'agy') {
         res.status(400).json({ error: '유효하지 않은 오케스트레이터 AI 종류입니다.' });
@@ -572,15 +576,13 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       const hasOtherPatch = body.model !== undefined
         || body.reasoningEffort !== undefined
         || rawServiceTier !== undefined
-        || rawSandbox !== undefined
-        || typeof body.customInstructions === 'string';
+        || rawSandbox !== undefined;
       const codex = hasOtherPatch
         ? manager.updateCodexSettings(projectId, {
           ...(body.model === null || typeof body.model === 'string' ? { model: body.model } : {}),
           ...(body.reasoningEffort === null || typeof body.reasoningEffort === 'string' ? { reasoningEffort: body.reasoningEffort } : {}),
           ...(rawServiceTier !== undefined ? { serviceTier: rawServiceTier } : {}),
           ...(rawSandbox ? { sandboxMode: rawSandbox as StoredCodexSandboxMode } : {}),
-          ...(typeof body.customInstructions === 'string' ? { customInstructions: body.customInstructions } : {}),
         })
         : manager.getProjectSnapshot(projectId).codex;
       res.json({ codex });
