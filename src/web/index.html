@@ -367,13 +367,35 @@
         </div>
         <div id="settingsError" class="error-text hidden"></div>
         <div id="settingsContent" class="settings-content"></div>
+        <section class="settings-group settings-license-section" aria-labelledby="settingsLicenseTitle">
+          <h3 id="settingsLicenseTitle" class="settings-group-title" data-i18n="라이선스">라이선스</h3>
+          <div class="settings-card settings-license-card">
+            <div class="settings-license-item">
+              <div class="settings-license-head">
+                <strong class="settings-license-name">hcom_gui</strong>
+                <span class="settings-license-badge">MIT License</span>
+              </div>
+              <div class="settings-license-meta">Copyright (c) 2026 jehee826</div>
+            </div>
+            <div class="settings-license-divider" aria-hidden="true"></div>
+            <div class="settings-license-item">
+              <div class="settings-license-head">
+                <span class="settings-license-title-wrap">
+                  <strong class="settings-license-name" data-i18n="hcom (외부 CLI 연동)">hcom (외부 CLI 연동)</strong>
+                  <span aria-hidden="true">·</span>
+                  <a class="settings-license-link" href="https://github.com/aannoo/hcom" target="_blank" rel="noopener noreferrer">aannoo/hcom</a>
+                </span>
+                <span class="settings-license-badge">MIT License</span>
+              </div>
+              <div class="settings-license-meta">Copyright (c) 2025 aannoo</div>
+              <p class="settings-license-desc" data-i18n="hcom_gui는 사용자가 별도로 설치한 hcom CLI를 호출하는 독립 비공식 GUI입니다. hcom 소스 코드나 바이너리를 포함·재배포하지 않습니다.">hcom_gui는 사용자가 별도로 설치한 hcom CLI를 호출하는 독립 비공식 GUI입니다. hcom 소스 코드나 바이너리를 포함·재배포하지 않습니다.</p>
+            </div>
+            <div class="settings-license-divider" aria-hidden="true"></div>
+            <p class="settings-license-desc" data-i18n="데스크톱 런타임에는 Electron 및 Express (MIT License) 오픈소스 구성 요소가 포함됩니다.">데스크톱 런타임에는 Electron 및 Express (MIT License) 오픈소스 구성 요소가 포함됩니다.</p>
+          </div>
+        </section>
       </div>
-      <div class="modal-footer settings-modal-footer">
-        <div class="settings-license-note">
-          <span>hcom_gui (MIT)</span>
-          <span class="settings-license-sep">·</span>
-          <span>Based on <a href="https://github.com/aannoo/hcom" target="_blank" rel="noopener noreferrer">aannoo/hcom</a> (MIT, <span data-i18n="독립 GUI">독립 GUI</span>)</span>
-        </div>
+      <div class="modal-footer">
         <button class="btn btn-primary btn-sm modal-close" data-close="settingsModal" type="button" data-i18n="완료">완료</button>
       </div>
     </div>

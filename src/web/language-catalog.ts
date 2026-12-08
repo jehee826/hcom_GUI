@@ -75,7 +75,6 @@ export const EN_DICTIONARY: Readonly<Record<string, string>> = {
   '워커({name})를 추가하고 시작하는 중입니다...': 'Adding and starting worker ({name})...',
   '설정 (Ctrl+,) · CLI 업데이트 {count}건 있음': 'Settings (Ctrl+,) · {count} CLI updates available',
   '{label} 업데이트 완료': '{label} update complete',
-  '독립 GUI': 'Independent GUI',
   '예: C:\\workspace\\my-app': 'e.g. C:\\workspace\\my-app',
   // 언어 설정 신규 키
   '언어': 'Language',
@@ -438,4 +437,8 @@ export const EN_DICTIONARY: Readonly<Record<string, string>> = {
   'hcom 워커 실행 가능': 'hcom worker ready',
   '워커 AI 종류': 'Worker AI engine',
   '새 워커': 'New worker',
+  '라이선스': 'License',
+  'hcom (외부 CLI 연동)': 'hcom (External CLI Integration)',
+  'hcom_gui는 사용자가 별도로 설치한 hcom CLI를 호출하는 독립 비공식 GUI입니다. hcom 소스 코드나 바이너리를 포함·재배포하지 않습니다.': 'hcom_gui is an independent, unofficial GUI for the separately installed hcom CLI. It does not bundle or redistribute hcom source code or binaries.',
+  '데스크톱 런타임에는 Electron 및 Express (MIT License) 오픈소스 구성 요소가 포함됩니다.': 'The desktop runtime includes Electron and Express (MIT License) open-source components.',
 };
