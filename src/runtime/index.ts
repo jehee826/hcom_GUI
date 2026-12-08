@@ -118,6 +118,7 @@ export interface ProjectManagerOptions {
   readonly approvalDebounceMs?: number;
   readonly workerStallRecoveryMs?: number;
   readonly workerIdleProbeMs?: number;
+  readonly workerFrozenRecheckMs?: number;
   readonly maxDelegationRounds?: number;
   readonly git?: GitInspector;
   readonly createCodex?: (options: SessionOptions) => Promise<CodexClient>;
@@ -3293,23 +3294,35 @@ export class ProjectManager {
         return this.startWorker(projectId, latest.workerId);
       }
     }
-    // 이전 앱 세션에서 이어졌거나 오래 유휴 상태였던 워커는 전송 전 PTY ready 상태를 점검해 고착(ready=false) 시 자동 재시작한다.
+    // 이전 앱 세션에서 이어졌거나 오래 유휴 상태였던 Antigravity 워커는 전송 전 PTY ready 상태를 점검해 고착(ready=false) 시 자동 재시작한다.
+    // 작업 중(esc to cancel)·신뢰 확인 화면·진행 중 위임이 있는 워커는 절대 재시작하지 않으며, 일시적 화면 갱신 오판을 피하려 2회 연속 확인한다.
     const idleProbeMs = this.options.workerIdleProbeMs ?? 60_000;
     const lastVerifiedAt = runtime.workerVerifiedReadyAt.get(latest.workerId) ?? 0;
-    const shouldProbeTerminal = Boolean(activePart && activePart.status === 'listening')
+    const shouldProbeTerminal = latest.aiEngine === 'agy'
+      && Boolean(activePart && activePart.status === 'listening')
+      && !this.isWorkerLocallyWorking(projectId, latest.workerId)
       && (!runtime.launches.has(latest.workerId) || (Date.now() - lastVerifiedAt >= idleProbeMs));
     if (shouldProbeTerminal) {
-      const term = await runtime.hcom.readTerminal(latest.hcomName).catch(() => undefined);
-      if (term && !term.ready && (term.lines.length > 0 || term.promptEmpty !== null)) {
-        return this.recycleFrozenWorker(
-          projectId,
-          runtime,
-          latest,
-          '터미널 입력 고착(ready=false) 감지',
-          runtime.activeRequest?.requestId,
-        );
-      }
-      if (term?.ready) {
+      const looksFrozen = (term: TerminalState | undefined): boolean => Boolean(
+        term
+        && !term.ready
+        && (term.lines.length > 0 || term.promptEmpty !== null)
+        && !term.lines.some(l => /\besc to cancel\b|Do you trust the contents of this project\?/i.test(l)),
+      );
+      const firstTerm = await runtime.hcom.readTerminal(latest.hcomName).catch(() => undefined);
+      if (looksFrozen(firstTerm)) {
+        await new Promise(resolve => setTimeout(resolve, this.options.workerFrozenRecheckMs ?? 800));
+        const secondTerm = await runtime.hcom.readTerminal(latest.hcomName).catch(() => undefined);
+        if (looksFrozen(secondTerm)) {
+          return this.recycleFrozenWorker(
+            projectId,
+            runtime,
+            latest,
+            '터미널 입력 고착(ready=false) 감지',
+            runtime.activeRequest?.requestId,
+          );
+        }
+      } else if (firstTerm?.ready) {
         runtime.workerVerifiedReadyAt.set(latest.workerId, Date.now());
       }
     }
@@ -3532,6 +3545,7 @@ export class ProjectManager {
     let workerEverActive = false;
     let recoveryAttempted = false;
     let lastTerminalLine: string | null = null;
+    let terminalBaseline: string | null | undefined;
     let lastLivenessNotice = '';
     let blockedSince: number | undefined;
     let nextLivenessCheckAt = startedAt + livenessIntervalMs;
@@ -3571,7 +3585,11 @@ export class ProjectManager {
         lastActivityAt = Date.now();
         const evStatus = typeof latestWorkerEv.data.status === 'string' ? latestWorkerEv.data.status : '';
         const evAction = typeof latestWorkerEv.data.action === 'string' ? latestWorkerEv.data.action : '';
-        if (evStatus === 'active' || evStatus === 'working') {
+        // listening 외의 상태/도구 이벤트가 오면 워커가 요청을 받아 처리 중인 것으로 본다.
+        if (
+          evStatus === 'active' || evStatus === 'working' || evStatus === 'blocked'
+          || (latestWorkerEv.type !== 'status' && latestWorkerEv.type !== 'life')
+        ) {
           workerEverActive = true;
           lastLivenessNotice = '';
         }
@@ -3673,7 +3691,15 @@ export class ProjectManager {
       if (requestContext && now >= nextActivitySyncAt && now - lastActivityAt >= 2_500 && !blockedSince) {
         nextActivitySyncAt = now + 3_000;
         const term = await runtime.hcom.readTerminal(curTarget.name).catch(() => undefined);
+        if (term?.lines.some(l => /\besc to cancel\b/i.test(l))) {
+          workerEverActive = true;
+        }
         const line = term ? extractTerminalActivityLine(term.lines) : null;
+        if (term && terminalBaseline === undefined) {
+          terminalBaseline = line;
+        } else if (line && line !== terminalBaseline) {
+          workerEverActive = true;
+        }
         if (line && line !== lastTerminalLine) {
           lastTerminalLine = line;
           lastActivityAt = Date.now();
@@ -3707,7 +3733,14 @@ export class ProjectManager {
           if (livePart.status === 'active') {
             workerEverActive = true;
           }
-          if (!blockedSince && !workerEverActive && livePart.status === 'listening' && stallRecoveryMs < timeoutMs && now - attemptStartedAt >= stallRecoveryMs) {
+          if (
+            !blockedSince
+            && !workerEverActive
+            && livePart.status === 'listening'
+            && stallRecoveryMs < timeoutMs
+            && now - attemptStartedAt >= stallRecoveryMs
+            && now - lastActivityAt >= stallRecoveryMs
+          ) {
             if (!recoveryAttempted && onStallRecover) {
               recoveryAttempted = true;
               const recovered = await onStallRecover().catch(() => null);
@@ -3719,6 +3752,7 @@ export class ProjectManager {
                 attemptStartedAt = Date.now();
                 lastActivityAt = attemptStartedAt;
                 lastTerminalLine = null;
+                terminalBaseline = undefined;
                 lastLivenessNotice = '';
                 nextLivenessCheckAt = attemptStartedAt + livenessIntervalMs;
                 deadline = Math.min(hardDeadline, Math.max(deadline, attemptStartedAt + timeoutMs));
