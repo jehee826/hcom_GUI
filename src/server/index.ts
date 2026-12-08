@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { statSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { canonicalizePath } from '../projects/git.ts';
 import type { EnrichedProjectEvent, ProjectManager } from '../runtime/index.ts';
 import type { AiEngine, StoredCodexSandboxMode, WorkerPermissionMode } from '../store/index.ts';
 import { createDiagnosticsLoader, deriveRoleCapabilities, type CliDiagnostics } from './diagnostics.ts';
@@ -32,13 +34,23 @@ export interface GuiServerHandle {
 
 async function launchExternalProjectApp(folderPath: string, target: 'folder'): Promise<void> {
   if (target === 'folder') {
+    const resolvedDir = canonicalizePath(folderPath);
+    let stats;
+    try {
+      stats = statSync(resolvedDir);
+    } catch {
+      throw new Error(`프로젝트 폴더를 찾을 수 없습니다: ${folderPath}`);
+    }
+    if (!stats.isDirectory()) {
+      throw new Error(`폴더 경로가 아닙니다: ${folderPath}`);
+    }
     const cmd = process.platform === 'win32'
       ? 'explorer.exe'
       : process.platform === 'darwin'
         ? 'open'
         : 'xdg-open';
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(cmd, [folderPath], { detached: true, stdio: 'ignore', windowsHide: false });
+      const child = spawn(cmd, [resolvedDir], { detached: true, stdio: 'ignore', windowsHide: false });
       child.once('error', err => reject(err));
       child.once('spawn', () => {
         child.unref();
@@ -55,6 +67,18 @@ function safeTokenEqual(provided: string | undefined, expected: string): boolean
   const b = Buffer.from(expected, 'utf8');
   if (a.length !== b.length) return false;
   return timingSafeEqual(a, b);
+}
+
+function isAllowedHost(host: string | undefined): boolean {
+  if (!host) return false;
+  try {
+    const parsed = new URL(`http://${host}`);
+    if (parsed.username || parsed.password || parsed.pathname !== '/') return false;
+    const hostname = parsed.hostname.toLowerCase();
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+  } catch {
+    return false;
+  }
 }
 
 function isAllowedOrigin(origin: string | undefined): boolean {
@@ -116,12 +140,18 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader(
       'Content-Security-Policy',
       "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'",
     );
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    if (!isAllowedHost(req.header('host'))) {
+      res.status(403).json({ error: '허용되지 않은 Host 헤더 요청입니다.' });
+      return;
+    }
     next();
   });
 

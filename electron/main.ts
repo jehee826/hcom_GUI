@@ -142,8 +142,13 @@ function createWindow(baseUrl: string): BrowserWindow {
     } catch {}
     return { action: 'deny' };
   });
+  const allowedOrigin = new URL(baseUrl).origin;
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!targetUrl.startsWith(baseUrl)) event.preventDefault();
+    try {
+      if (new URL(targetUrl).origin !== allowedOrigin) event.preventDefault();
+    } catch {
+      event.preventDefault();
+    }
   });
 
   win.on('close', event => {
