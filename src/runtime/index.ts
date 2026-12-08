@@ -152,7 +152,6 @@ export interface UpdateCodexSettingsInput {
   readonly reasoningEffort?: string | null;
   readonly serviceTier?: string | null;
   readonly sandboxMode?: StoredCodexSandboxMode;
-  readonly customInstructions?: string;
 }
 
 export interface ProjectEventDelta {
@@ -998,7 +997,6 @@ export class ProjectManager {
         reasoningEffort: updated.reasoningEffort,
         serviceTier: updated.serviceTier,
         sandboxMode: updated.sandboxMode,
-        customInstructions: updated.customInstructions,
       });
       return updated;
     });
@@ -1011,7 +1009,6 @@ export class ProjectManager {
       ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort?.trim() || null } : {}),
       ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier?.trim() || null } : {}),
       ...(input.sandboxMode !== undefined ? { sandboxMode: input.sandboxMode } : {}),
-      ...(input.customInstructions !== undefined ? { customInstructions: input.customInstructions.trim() } : {}),
     });
     const runtime = this.runtimes.get(projectId);
     runtime?.codex?.setRuntimeConfig?.({
@@ -1026,7 +1023,6 @@ export class ProjectManager {
       reasoningEffort: updated.reasoningEffort,
       serviceTier: updated.serviceTier,
       sandboxMode: updated.sandboxMode,
-      customInstructions: updated.customInstructions,
     });
     return updated;
   }
@@ -1781,10 +1777,8 @@ export class ProjectManager {
     if (!accepted.created) return accepted.request;
     this.emitEvent(projectId, 'request.accepted', { requestId, prompt, mode: 'codex' });
 
-    const customInstructions = this.store.getCodexSession(projectId)?.customInstructions.trim() ?? '';
     const handoffContext = this.buildCrossEngineHandoffPrompt(projectId, requestId);
     const parts: string[] = [];
-    if (customInstructions) parts.push(`[사용자 지침]\n${customInstructions}`);
     if (handoffContext) parts.push(handoffContext);
     parts.push(handoffContext ? `[현재 사용자 요청]\n${prompt}` : prompt);
     const turnText = parts.join('\n\n');

@@ -80,7 +80,6 @@ interface CodexRecord {
   reasoningEffort: string | null;
   serviceTier?: string | null;
   sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access';
-  customInstructions: string;
   engineSessions?: Partial<Record<AiEngine, OrchestratorEngineState>>;
   status: string;
   lastError: string | null;
@@ -6439,37 +6438,7 @@ function renderSettingsModal(): void {
   }
   content.appendChild(workersGroup);
 
-  // 3. 프로젝트 지침 (Custom Instructions)
-  const instGroup = document.createElement('div');
-  instGroup.className = 'settings-group';
-  const instTitle = document.createElement('div');
-  instTitle.className = 'settings-group-title';
-  instTitle.textContent = '프로젝트 지침 (Custom Instructions)';
-  instGroup.appendChild(instTitle);
-
-  const instCard = document.createElement('div');
-  instCard.className = 'settings-card';
-  const instInput = document.createElement('textarea');
-  instInput.id = 'settingsInstructionsInput';
-  instInput.className = 'input settings-textarea';
-  instInput.placeholder = '예: 항상 TypeScript로 작성하고 작업 후 테스트를 실행하세요. (비워두면 추가 토큰 소모 없음)';
-  instInput.value = codex.customInstructions ?? '';
-
-  const instFoot = document.createElement('div');
-  instFoot.className = 'settings-card-actions';
-  const instSaveBtn = document.createElement('button');
-  instSaveBtn.type = 'button';
-  instSaveBtn.className = 'btn btn-primary btn-xs';
-  instSaveBtn.textContent = '지침 저장';
-  instSaveBtn.addEventListener('click', () => {
-    void handleUpdateCodexSettings({ customInstructions: instInput.value });
-  });
-  instFoot.appendChild(instSaveBtn);
-  instCard.append(instInput, instFoot);
-  instGroup.appendChild(instCard);
-  content.appendChild(instGroup);
-
-  // 4. 화면 테마 · CLI 환경 · 앱 정보 및 업데이트
+  // 3. 화면 테마 · CLI 환경 · 앱 정보 및 업데이트
   for (const g of buildAppearanceAndCliSettingsGroups()) content.appendChild(g);
   content.appendChild(buildAppUpdateSettingsGroup());
 }
@@ -6479,7 +6448,6 @@ async function handleUpdateCodexSettings(patch: {
   reasoningEffort?: string | null;
   serviceTier?: string | null;
   sandboxMode?: CodexRecord['sandboxMode'];
-  customInstructions?: string;
 }): Promise<void> {
   const projectId = state.selectedProjectId;
   if (!projectId) return;
@@ -6489,9 +6457,6 @@ async function handleUpdateCodexSettings(patch: {
       body: JSON.stringify(patch),
     });
     applyEventDelta(projectId, { codex: res.codex });
-    if (patch.customInstructions !== undefined) {
-      showNotice(res.codex.customInstructions ? '사용자 지침을 저장했습니다.' : '사용자 지침을 비웠습니다 (추가 토큰 없음).', false, 1800);
-    }
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
