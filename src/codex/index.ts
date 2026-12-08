@@ -18,7 +18,8 @@ export type TurnResult = {
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type SessionOptions = {
   command: string; args?: string[]; cwd: string; env: NodeJS.ProcessEnv; hcomDir?: string;
-  model?: string; effort?: string; serviceTier?: string | null; sandbox?: CodexSandboxMode; timeoutMs?: number; dynamicTools?: DynamicTool[];
+  model?: string; effort?: string; serviceTier?: string | null; sandbox?: CodexSandboxMode; timeoutMs?: number;
+  developerInstructions?: string; dynamicTools?: DynamicTool[];
   onToolCall?: (params: JsonObject) => Promise<ToolResult>;
   onProgress?: (event: Progress) => void;
 };
@@ -105,6 +106,7 @@ export class CodexSession {
       cwd: this.options.cwd, approvalPolicy: 'never', sandbox: this.sandboxMode(),
       ...(this.currentModel ? { model: this.currentModel } : {}),
       ...this.serviceTierParam(),
+      ...(this.options.developerInstructions ? { developerInstructions: this.options.developerInstructions } : {}),
       ...(this.options.dynamicTools ? { dynamicTools: this.options.dynamicTools } : {}),
     });
   }
@@ -114,6 +116,7 @@ export class CodexSession {
       threadId, cwd: this.options.cwd, approvalPolicy: 'never', sandbox: this.sandboxMode(), excludeTurns: true,
       ...(this.currentModel ? { model: this.currentModel } : {}),
       ...this.serviceTierParam(),
+      ...(this.options.developerInstructions ? { developerInstructions: this.options.developerInstructions } : {}),
     }, threadId);
   }
   private async bindThread(method: 'thread/start' | 'thread/resume', params: JsonObject, expectedId?: string): Promise<string> {
@@ -151,7 +154,7 @@ export class CodexSession {
       timer = setTimeout(() => {
         this.fail(new Error('턴 응답 시간이 초과됐습니다. 접수 여부 확인이 필요합니다.'));
         try { this.child.stdin.end(); } catch {}
-        this.child.kill();
+        killProcessTree(this.child);
       }, timeoutMs);
     };
     active.touch = resetTimer;
@@ -163,7 +166,7 @@ export class CodexSession {
       }
       this.fail(new Error('사용자 요청에 의해 취소되었습니다.'));
       try { this.child.stdin.end(); } catch {}
-      try { this.child.kill(); } catch {}
+      killProcessTree(this.child);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     completed.finally(() => {
