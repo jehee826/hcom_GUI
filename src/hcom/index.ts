@@ -406,12 +406,17 @@ export class HcomAdapter {
           return true;
         }
         if (term.ready && term.promptEmpty !== false) {
+          if (_engine === 'agy' && timeoutMs > 1000) {
+            await new Promise(resolve => setTimeout(resolve, 350));
+          }
           return true;
         }
       }
       const active = (await this.listActive().catch(() => [])).find(item => item.name === name);
-      if (active && active.process_bound === true && (active.status === 'listening' || active.status === 'active')) {
-        return true;
+      // PTY 화면이 있는 Antigravity 워커는 부팅 배너 출력 중 조기 주입을 막기 위해 term.ready가 true가 될 때까지 대기한다.
+      if (active && active.process_bound === true) {
+        if (active.status === 'active') return true;
+        if (active.status === 'listening' && (!term || _engine === 'codex')) return true;
       }
       await new Promise(resolve => setTimeout(resolve, 400));
     }

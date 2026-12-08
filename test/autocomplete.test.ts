@@ -128,7 +128,24 @@ test('HTTP /api/projects/:id/commands 와 /files 엔드포인트 및 웹 자동�
     assert.equal(cmdRes.status, 200);
     const cmdJson = await cmdRes.json() as { engine: string; commands: Array<{ name: string; source: string }> };
     assert.equal(cmdJson.engine, 'codex');
+    assert.ok(cmdJson.commands.some(c => c.name === 'btw' && c.source === 'builtin'));
+    assert.ok(cmdJson.commands.some(c => c.name === 'plan' && c.source === 'builtin'));
+    assert.ok(cmdJson.commands.some(c => c.name === 'fast' && c.source === 'builtin'));
+    assert.ok(cmdJson.commands.some(c => c.name === 'review' && c.source === 'builtin'));
+    assert.ok(cmdJson.commands.some(c => c.name === 'compact' && c.source === 'builtin'));
     assert.ok(cmdJson.commands.some(c => c.name === 'new' && c.source === 'builtin'));
+
+    // /btw 사이드 질문 API: 메인 requests DB를 오염시키지 않고 독립 응답을 반환한다.
+    const btwRes = await fetch(`${srv.baseUrl}/api/projects/${pid}/btw`, {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ question: '이 프로젝트 구조 요약해줘', history: [{ question: '이전 질문', answer: '이전 답' }] }),
+    });
+    assert.equal(btwRes.status, 200);
+    const btwJson = await btwRes.json() as { answer: string; engine: string };
+    assert.equal(btwJson.answer, 'ok');
+    assert.equal(btwJson.engine, 'codex');
+    assert.equal(manager.listRequestsPage(pid, { limit: 10 }).total, 0);
 
     const fileRes = await fetch(`${srv.baseUrl}/api/projects/${pid}/files?q=index`, { headers });
     assert.equal(fileRes.status, 200);
@@ -137,6 +154,8 @@ test('HTTP /api/projects/:id/commands 와 /files 엔드포인트 및 웹 자동�
 
     const html = readFileSync(join(process.cwd(), 'src', 'web', 'index.html'), 'utf8');
     assert.ok(html.includes('id="composerAutocomplete"'));
+    assert.ok(html.includes('id="sideChatSection"'));
+    assert.ok(html.includes('id="addSideChatBtn"'));
 
     const appSrc = readFileSync(join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8');
     assert.ok(appSrc.includes('createSafeExternalLink'));

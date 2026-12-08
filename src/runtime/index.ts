@@ -492,6 +492,59 @@ export class ProjectManager {
     return this.getProjectSnapshot(projectId);
   }
 
+  /**
+   * 현재 프로젝트의 최근 대화 맥락을 핵심 요약으로 압축한 뒤 오케스트레이터 스레드를 새 세션으로 전환한다.
+   * 다음 메시지 전송 시 압축된 인계 맥락(needsContextHandoff)이 자동으로 이어진다.
+   */
+  async compactProjectSession(projectId: string): Promise<{ snapshot: ProjectSnapshot; compactedCount: number; summary: string }> {
+    this.requireProject(projectId);
+    if (this.store.hasActiveRequest(projectId) || this.store.hasActiveDelegation(projectId)) {
+      throw new Error('진행 중인 작업이 끝난 뒤 대화를 압축할 수 있습니다.');
+    }
+    const history = this.store.listRequests(projectId).filter(
+      req => req.mode === 'codex' && (req.status === 'completed' || Boolean(req.finalText?.trim())),
+    );
+    if (history.length === 0) {
+      throw new Error('압축할 이전 대화가 없습니다.');
+    }
+
+    const recent = history.slice(-6);
+    const clip = (text: string, max: number): string => {
+      const normalized = text.replace(/\r\n/g, '\n').trim();
+      return normalized.length <= max ? normalized : `${normalized.slice(0, max - 12).trimEnd()} ...(생략)`;
+    };
+    const summaryLines = recent.map((req, idx) =>
+      `${idx + 1}. 요청: ${clip(req.prompt, 120)} → 결과: ${clip(req.finalText ?? '(완료)', 180)}`,
+    );
+    const summary = `[압축 요약 · 최근 ${recent.length}턴]\n${summaryLines.join('\n')}`;
+
+    const runtime = this.runtimes.get(projectId);
+    if (runtime) {
+      if (runtime.codex) {
+        await runtime.codex.close().catch(() => {});
+        runtime.codex = undefined;
+        runtime.codexCwd = undefined;
+        runtime.codexEngine = undefined;
+      }
+      if (runtime.codexParticipant) {
+        await runtime.hcom.stopCodex(runtime.codexParticipant).catch(() => {});
+        runtime.codexParticipant = undefined;
+        runtime.codexParticipantVerifiedAt = undefined;
+      }
+    }
+    this.store.resetCodexSessionThread(projectId);
+    this.store.updateCodexSession(projectId, { needsContextHandoff: true });
+    this.store.updateHandoff(projectId, { lastCodexReview: summary });
+    this.tokenUsageByProject.delete(projectId);
+    this.emitEvent(projectId, 'codex.session_reset', { projectId, compacted: true, compactedCount: recent.length });
+    this.emitEvent(projectId, 'handoff.updated', { compacted: true });
+    return {
+      snapshot: this.getProjectSnapshot(projectId),
+      compactedCount: recent.length,
+      summary,
+    };
+  }
+
   async deleteProject(projectId: string): Promise<{ deletedProjectId: string; nextSelectedProjectId: string | null }> {
     const project = this.requireProject(projectId);
     const workers = this.store.listWorkers(projectId);
@@ -1558,6 +1611,110 @@ export class ProjectManager {
     return this.locks.run(`request:${projectId}`, async () => {
       return this.runCodexRequestLoop(projectId, requestId, { text: turnText });
     });
+  }
+
+  /**
+   * 메인 대화 스레드·DB 이력을 오염시키지 않는 비차단 읽기 전용 사이드 질문(/btw)을 실행한다.
+   * 메인 요청이 진행 중일 때도 락을 잡지 않고 독립적으로 응답한다.
+   */
+  async askSideQuestion(
+    projectId: string,
+    question: string,
+    history: ReadonlyArray<{ question: string; answer: string }> = [],
+  ): Promise<{ answer: string; engine: AiEngine; model: string | null }> {
+    const project = this.requireProject(projectId);
+    const trimmed = question.trim();
+    if (!trimmed) throw new Error('사이드 질문 내용이 비어 있습니다.');
+
+    const codexRec = this.store.getCodexSession(projectId);
+    const engine: AiEngine = codexRec?.aiEngine ?? 'codex';
+    const cwd = codexRec?.cwd ?? project.rootPath;
+    const model = codexRec?.model ?? (engine === 'codex' ? this.options.model ?? null : null);
+
+    const clip = (text: string, max: number): string => {
+      const normalized = text.replace(/\r\n/g, '\n').trim();
+      return normalized.length <= max ? normalized : `${normalized.slice(0, max - 12).trimEnd()} ...(생략)`;
+    };
+
+    const recentMain = this.store.listRequests(projectId)
+      .filter(r => r.mode === 'codex' && Boolean(r.finalText?.trim()))
+      .slice(-4);
+    const handoff = this.store.getHandoff(projectId);
+
+    const contextSections: string[] = [
+      `[프로젝트 컨텍스트] 이름: ${project.name} / 경로: ${cwd}`,
+    ];
+    if (handoff?.branchStatus && handoff.branchStatus !== 'Git 없음') {
+      contextSections.push(`브랜치/상태: ${clip(handoff.branchStatus, 160)}`);
+    }
+    if (recentMain.length > 0) {
+      contextSections.push(
+        '[최근 메인 대화 요약]',
+        ...recentMain.map((req, idx) => `(${idx + 1}) Q: ${clip(req.prompt, 240)}\n    A: ${clip(req.finalText ?? '', 420)}`),
+      );
+    }
+    const cleanHistory = history
+      .filter(h => h && typeof h.question === 'string' && h.question.trim() && typeof h.answer === 'string' && h.answer.trim())
+      .slice(-6);
+    if (cleanHistory.length > 0) {
+      contextSections.push(
+        '[이 사이드 채팅 이전 대화]',
+        ...cleanHistory.map((h, idx) => `(${idx + 1}) Q: ${clip(h.question, 300)}\n    A: ${clip(h.answer, 500)}`),
+      );
+    }
+    contextSections.push(`[현재 사이드 질문 (/btw)]\n${trimmed}`);
+
+    const devInst = [
+      `[hcom_gui 사이드 채팅 (/btw) — 프로젝트: ${project.name}]`,
+      '당신은 메인 작업을 방해하거나 대화 맥락을 오염시키지 않는 읽기 전용 사이드 질문 도우미입니다.',
+      '파일 수정·명령 실행·워커 위임 없이 현재 프로젝트 맥락과 코드 지식을 바탕으로 핵심만 간결하고 정확하게 한국어로 답변하세요.',
+    ].join('\n');
+
+    let client: CodexClient | undefined;
+    try {
+      if (engine === 'agy') {
+        const btwSettingsPath = join(project.hcomDir, 'agy-btw-settings.json');
+        await mkdir(project.hcomDir, { recursive: true });
+        await this.writeWorkerSettingsFile(projectId, btwSettingsPath, [cwd], 'read-only');
+        client = await this.createAgyOrchestrator({
+          command: this.agyCommand,
+          cwd,
+          settingsPath: btwSettingsPath,
+          model: codexRec?.model ?? undefined,
+          effort: codexRec?.reasoningEffort ?? undefined,
+          sandbox: 'read-only',
+          env: this.options.env ?? process.env,
+          hcomDir: project.hcomDir,
+          developerInstructions: devInst,
+        });
+      } else {
+        client = await this.createCodex({
+          command: this.options.codexCommand,
+          cwd,
+          model: codexRec?.model ?? this.options.model,
+          effort: codexRec?.reasoningEffort ?? this.options.codexEffort,
+          serviceTier: codexRec?.serviceTier ?? undefined,
+          sandbox: 'read-only',
+          env: this.options.env ?? process.env,
+          hcomDir: project.hcomDir,
+          developerInstructions: devInst,
+        });
+      }
+      await client.startThread();
+      const turn = await client.runTurn({ text: contextSections.join('\n\n') });
+      if (turn.status !== 'completed' && !turn.finalText?.trim()) {
+        throw new Error(turn.reason || '사이드 질문 응답을 생성하지 못했습니다.');
+      }
+      return {
+        answer: (turn.finalText ?? '').trim() || '(응답 없음)',
+        engine,
+        model,
+      };
+    } finally {
+      if (client) {
+        await client.close().catch(() => {});
+      }
+    }
   }
 
   async replyToRequest(projectId: string, requestId: string, replyKey: string, answer: string): Promise<{ request: RequestRecord; deduplicated: boolean }> {
@@ -3469,8 +3626,9 @@ export class ProjectManager {
     if (launch.readiness === 'needs_attention') {
       throw new Error(`워커 실행에 로컬 확인이 필요합니다 (${launch.name})`);
     }
-    // hcom --headless --json --go 가 이미 ready 를 반환한 경우 추가 PTY 폴링 없이 즉시 완료한다.
-    if (launch.readiness === 'ready') return;
+    // Codex headless 워커는 launch.readiness === 'ready'면 즉시 통과하고,
+    // Antigravity(agy) PTY 워커는 부팅 배너 출력 중 조기 메시지 주입(충돌)을 막기 위해 settleWorker로 프롬프트 준비(term.ready)를 확인한다.
+    if (launch.readiness === 'ready' && engine !== 'agy') return;
     if (await hcom.settleWorker(launch.name, undefined, engine)) return;
     const active = (await hcom.listParticipants().catch(() => [])).find(item => item.name === launch.name);
     if (active && active.processBound && (active.status === 'listening' || active.status === 'active')) {

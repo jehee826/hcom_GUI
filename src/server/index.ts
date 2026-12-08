@@ -397,6 +397,16 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
+  app.post('/api/projects/:projectId/compact', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const result = await manager.compactProjectSession(projectId);
+      res.json(result);
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
 
   app.post('/api/projects/:projectId/select', (req, res) => {
     try {
@@ -458,6 +468,30 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       const limit = Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(50, rawLimit) : 25;
       const files = await searchProjectFiles(cwd, q, limit);
       res.json({ files });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.post('/api/projects/:projectId/btw', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const question = typeof body.question === 'string' ? body.question.trim() : '';
+      if (!question) {
+        res.status(400).json({ error: '사이드 질문 내용(question)이 필요합니다.' });
+        return;
+      }
+      const rawHistory = Array.isArray(body.history) ? body.history : [];
+      const history = rawHistory
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+        .map(item => ({
+          question: typeof item.question === 'string' ? item.question : '',
+          answer: typeof item.answer === 'string' ? item.answer : '',
+        }))
+        .filter(item => item.question.trim() && item.answer.trim());
+      const result = await manager.askSideQuestion(projectId, question, history);
+      res.json(result);
     } catch (error) {
       sendError(res, error);
     }

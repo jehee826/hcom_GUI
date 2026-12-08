@@ -176,15 +176,18 @@
           </button>
         </div>
         <footer class="composer-wrap">
-          <div class="composer-card">
+          <div id="composerCard" class="composer-card">
             <div id="composerAutocomplete" class="composer-autocomplete hidden" role="listbox" aria-label="명령어 및 멘션 자동완성"></div>
-            <textarea
-              id="promptInput"
-              class="composer-input"
-              rows="1"
-              placeholder="Codex와 함께 작업하세요"
-              disabled
-            ></textarea>
+            <div class="composer-input-row">
+              <button id="composerBtwChip" class="composer-btw-chip hidden" type="button" title="클릭하거나 Backspace로 btw 모드 해제">btw</button>
+              <textarea
+                id="promptInput"
+                class="composer-input"
+                rows="1"
+                placeholder="Codex와 함께 작업하세요"
+                disabled
+              ></textarea>
+            </div>
             <div class="composer-toolbar">
               <div class="composer-toolbar-left">
                 <button id="targetPickerBtn" class="picker-trigger" type="button" title="전송 대상 선택" disabled>
@@ -226,7 +229,7 @@
         </footer>
       </main>
 
-      <!-- Zone 4: Streamlined Right Floating Worker Card -->
+      <!-- Zone 4: Streamlined Right Floating Worker + Adaptive Side Chat Card -->
       <div id="rightResizer" class="sidebar-resizer sidebar-resizer-right" role="separator" aria-orientation="vertical" aria-label="워커 사이드바 너비 조절" title="드래그하여 너비 조절 (더블클릭 초기화)"></div>
       <aside id="rightSidebar" class="inspector-card">
         <section class="inspector-section inspector-workers-section">
@@ -239,6 +242,20 @@
             </button>
           </div>
           <div id="workerList" class="worker-list"></div>
+        </section>
+        <div id="sideChatResizer" class="sidechat-resizer is-empty" role="separator" aria-orientation="horizontal" aria-label="워커·사이드 채팅 높이 조절" title="드래그하여 높이 조절 (더블클릭 초기화)"></div>
+        <section id="sideChatSection" class="inspector-section inspector-sidechat-section is-empty">
+          <div class="inspector-section-head">
+            <span class="inspector-title sidechat-title-wrap">사이드 채팅 <span class="sidechat-tag">/btw</span></span>
+            <button id="addSideChatBtn" class="icon-btn-sm" type="button" title="새 사이드 채팅 추가 (/btw)" aria-label="새 사이드 채팅 추가" disabled>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+          <div id="sideChatBody" class="sidechat-body">
+            <div id="sideChatList" class="sidechat-list"></div>
+          </div>
         </section>
       </aside>
     </div>

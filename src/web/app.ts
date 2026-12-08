@@ -497,6 +497,15 @@ const state = {
   acLoading: false,
   acReqSeq: 0,
   acFileTimer: null as number | null,
+  composerModeChip: null as 'btw' | 'plan' | 'fast' | 'review' | null,
+  sideChatsByProject: new Map<string, Array<{
+    id: string;
+    title: string;
+    expanded: boolean;
+    draft: string;
+    highlightUntil?: number;
+    messages: Array<{ question: string; answer: string; pending?: boolean; error?: string; startedAt?: number; durationSec?: number }>;
+  }>>(),
 };
 
 function workerLedClass(status: string): 'led-on' | 'led-working' | 'led-off' {
@@ -2223,9 +2232,9 @@ function syncComposerSendButton(): void {
     return;
   }
 
-  const hasDraft = input.value.trim().length > 0;
+  const hasDraft = input.value.trim().length > 0 || state.composerModeChip === 'review';
   const activeReq = getActiveCancellableRequest();
-  const showStop = Boolean(activeReq) && !hasDraft;
+  const showStop = Boolean(activeReq) && !hasDraft && !state.composerModeChip;
 
   // 대기 상태에서 입력이 비어 있으면 비활성 회색으로 표시해 Codex Desktop과 동일하게 동작한다.
   sendBtn.disabled = !showStop && !hasDraft;
@@ -2252,6 +2261,7 @@ function renderHeaderAndComposer(): void {
   const permBtn = el<HTMLButtonElement>('codexPermPickerBtn');
   const modelBtn = el<HTMLButtonElement>('codexModelEffortBtn');
   const addWorkerBtn = el<HTMLButtonElement>('openAddWorkerBtn');
+  const addSideChatBtn = document.getElementById('addSideChatBtn') as HTMLButtonElement | null;
 
   if (!detail) {
     headerName.textContent = '프로젝트를 선택하세요';
@@ -2270,6 +2280,7 @@ function renderHeaderAndComposer(): void {
     permBtn.disabled = true;
     modelBtn.disabled = true;
     addWorkerBtn.disabled = true;
+    if (addSideChatBtn) addSideChatBtn.disabled = true;
     updateScrollBottomBtn();
     return;
   }
@@ -2335,11 +2346,20 @@ function renderHeaderAndComposer(): void {
   input.disabled = false;
   autoResizePromptInput();
   syncComposerSendButton();
-  input.placeholder = activeTargetWorker
-    ? `${activeTargetWorker.name}에게 직접 메시지를 보내세요`
-    : `${orchName}와 함께 작업하세요`;
+  const modePlaceholders: Record<'btw' | 'plan' | 'fast' | 'review', string> = {
+    btw: '사이드 채팅으로 보낼 질문을 입력하세요',
+    plan: '코드 수정 없이 설계·계획을 세울 작업을 입력하세요',
+    fast: '워커 위임 없이 오케스트레이터가 빠르게 처리할 작업을 입력하세요',
+    review: '바로 Enter(전체 Git diff 리뷰) 또는 집중 검토 조건 입력',
+  };
+  input.placeholder = state.composerModeChip
+    ? modePlaceholders[state.composerModeChip]
+    : activeTargetWorker
+      ? `${activeTargetWorker.name}에게 직접 메시지를 보내세요`
+      : `${orchName}와 함께 작업하세요`;
 
   addWorkerBtn.disabled = false;
+  if (addSideChatBtn) addSideChatBtn.disabled = false;
   renderUsage();
   updateScrollBottomBtn();
 }
@@ -2761,13 +2781,19 @@ function openWorkerTerminalPanel(projectId: string, workerId: string): void {
 }
 
 function tickLiveElapsedTimers(): void {
-  const nodes = document.querySelectorAll<HTMLElement>('[data-live-elapsed]');
-  if (nodes.length === 0) return;
   const nowMs = Date.now();
+  const nodes = document.querySelectorAll<HTMLElement>('[data-live-elapsed]');
   for (const node of nodes) {
     const startIso = node.dataset.liveElapsed;
     if (!startIso) continue;
     node.textContent = formatElapsedSeconds(startIso, nowMs);
+  }
+  const btwNodes = document.querySelectorAll<HTMLElement>('[data-sidechat-started]');
+  for (const node of btwNodes) {
+    const startedMs = Number(node.dataset.sidechatStarted);
+    if (!Number.isFinite(startedMs)) continue;
+    const sec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+    node.textContent = `답변 생성 중 · ${sec}초`;
   }
 }
 
@@ -4299,6 +4325,264 @@ function renderAll(): void {
   renderHeaderAndComposer();
   renderMessages();
   renderWorkersPanel();
+  renderSideChatPanel();
+}
+
+function openRightSidebarIfCollapsed(): void {
+  const rightPanel = document.getElementById('rightSidebar');
+  if (rightPanel && rightPanel.classList.contains('collapsed')) {
+    rightPanel.classList.remove('collapsed');
+    document.getElementById('rightResizer')?.classList.remove('hidden');
+    document.getElementById('railRightBtn')?.classList.add('is-active');
+  }
+}
+
+function getProjectSideChats(projectId: string) {
+  let list = state.sideChatsByProject.get(projectId);
+  if (!list) {
+    list = [];
+    state.sideChatsByProject.set(projectId, list);
+  }
+  return list;
+}
+
+function renderSideChatPanel(focusThreadId?: string): void {
+  const section = document.getElementById('sideChatSection');
+  const resizer = document.getElementById('sideChatResizer');
+  const listEl = document.getElementById('sideChatList');
+  if (!section || !listEl) return;
+
+  const projectId = state.selectedProjectId;
+  const threads = projectId ? getProjectSideChats(projectId) : [];
+  const empty = threads.length === 0;
+  section.classList.toggle('is-empty', empty);
+  resizer?.classList.toggle('is-empty', empty);
+
+  if (!projectId || threads.length === 0) {
+    listEl.replaceChildren();
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  const nowMs = Date.now();
+  for (const thread of threads) {
+    const card = document.createElement('div');
+    const isHighlighted = Boolean(thread.highlightUntil && thread.highlightUntil > nowMs);
+    card.className = `sidechat-card${isHighlighted ? ' is-highlight' : ''}`;
+
+    const head = document.createElement('div');
+    head.className = 'sidechat-card-head';
+    head.setAttribute('role', 'button');
+    head.tabIndex = 0;
+    head.addEventListener('click', () => {
+      thread.expanded = !thread.expanded;
+      renderSideChatPanel();
+    });
+    head.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        thread.expanded = !thread.expanded;
+        renderSideChatPanel();
+      }
+    });
+
+    const isPending = thread.messages.some(m => m.pending);
+    const title = document.createElement('span');
+    title.className = 'sidechat-card-title';
+    title.textContent = thread.title || '새 사이드 채팅';
+
+    const actions = document.createElement('div');
+    actions.className = 'sidechat-card-actions';
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'icon-btn-sm';
+    delBtn.title = '사이드 채팅 닫기';
+    delBtn.setAttribute('aria-label', '사이드 채팅 닫기');
+    delBtn.textContent = '×';
+    delBtn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const idx = threads.findIndex(t => t.id === thread.id);
+      if (idx >= 0) threads.splice(idx, 1);
+      renderSideChatPanel();
+    });
+
+    actions.appendChild(delBtn);
+    head.append(title, actions);
+    card.appendChild(head);
+
+    if (thread.expanded) {
+      const body = document.createElement('div');
+      body.className = 'sidechat-card-body';
+
+      if (thread.messages.length > 0) {
+        const msgsEl = document.createElement('div');
+        msgsEl.className = 'sidechat-messages';
+        for (const msg of thread.messages) {
+          const turn = document.createElement('div');
+          turn.className = 'sidechat-turn';
+
+          const qEl = document.createElement('div');
+          qEl.className = 'sidechat-q';
+          qEl.textContent = msg.question;
+          turn.appendChild(qEl);
+
+          if (msg.pending) {
+            const pEl = document.createElement('div');
+            pEl.className = 'sidechat-pending';
+            const spin = document.createElement('span');
+            spin.className = 'sidechat-spinner';
+            const elapsed = document.createElement('span');
+            const startedAt = msg.startedAt ?? nowMs;
+            elapsed.dataset.sidechatStarted = String(startedAt);
+            const sec = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
+            elapsed.textContent = `답변 생성 중 · ${sec}초`;
+            pEl.append(spin, elapsed);
+            turn.appendChild(pEl);
+          } else if (msg.error) {
+            const errRow = document.createElement('div');
+            errRow.className = 'sidechat-error-row';
+            const eEl = document.createElement('div');
+            eEl.className = 'sidechat-error';
+            eEl.textContent = msg.error;
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = 'sidechat-retry-btn';
+            retryBtn.textContent = '다시 시도';
+            retryBtn.addEventListener('click', () => {
+              const msgIdx = thread.messages.indexOf(msg);
+              if (msgIdx >= 0) thread.messages.splice(msgIdx, 1);
+              void askInSideChat(projectId, thread.id, msg.question);
+            });
+            errRow.append(eEl, retryBtn);
+            turn.appendChild(errRow);
+          } else if (msg.answer) {
+            const aEl = document.createElement('div');
+            aEl.className = 'sidechat-a';
+            aEl.appendChild(renderMarkdownSafe(msg.answer));
+            if (typeof msg.durationSec === 'number') {
+              const meta = document.createElement('div');
+              meta.className = 'sidechat-meta';
+              meta.textContent = `완료 · ${msg.durationSec}초`;
+              aEl.appendChild(meta);
+            }
+            turn.appendChild(aEl);
+          }
+          msgsEl.appendChild(turn);
+        }
+        body.appendChild(msgsEl);
+        window.requestAnimationFrame(() => {
+          msgsEl.scrollTop = msgsEl.scrollHeight;
+        });
+      }
+
+      const inputRow = document.createElement('div');
+      inputRow.className = 'sidechat-input-row';
+      const inputEl = document.createElement('input');
+      inputEl.type = 'text';
+      inputEl.className = 'sidechat-input';
+      inputEl.dataset.sidechatInputId = thread.id;
+      inputEl.placeholder = thread.messages.length === 0 ? '사이드 질문 입력 후 Enter...' : '추가 질문...';
+      inputEl.value = thread.draft;
+      inputEl.disabled = isPending;
+      inputEl.addEventListener('input', () => {
+        thread.draft = inputEl.value;
+      });
+      inputEl.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' && !ev.isComposing) {
+          ev.preventDefault();
+          const q = inputEl.value.trim();
+          if (q) void askInSideChat(projectId, thread.id, q);
+        }
+      });
+
+      const sendBtn = document.createElement('button');
+      sendBtn.type = 'button';
+      sendBtn.className = 'sidechat-send-btn';
+      sendBtn.textContent = '전송';
+      sendBtn.disabled = isPending;
+      sendBtn.addEventListener('click', () => {
+        const q = inputEl.value.trim();
+        if (q) void askInSideChat(projectId, thread.id, q);
+      });
+
+      inputRow.append(inputEl, sendBtn);
+      body.appendChild(inputRow);
+      card.appendChild(body);
+    }
+
+    frag.appendChild(card);
+  }
+
+  listEl.replaceChildren(frag);
+  if (focusThreadId) {
+    const targetInput = listEl.querySelector<HTMLInputElement>(`input[data-sidechat-input-id="${focusThreadId}"]`);
+    targetInput?.focus();
+  }
+}
+
+async function askInSideChat(projectId: string, threadId: string, question: string): Promise<void> {
+  const threads = getProjectSideChats(projectId);
+  const thread = threads.find(t => t.id === threadId);
+  if (!thread) return;
+  const trimmed = question.trim();
+  if (!trimmed) return;
+
+  const history = thread.messages
+    .filter(m => !m.pending && !m.error && m.answer)
+    .map(m => ({ question: m.question, answer: m.answer }));
+
+  if (thread.messages.length === 0) {
+    thread.title = trimmed.length > 32 ? `${trimmed.slice(0, 32)}…` : trimmed;
+  }
+  thread.draft = '';
+  thread.expanded = true;
+  thread.highlightUntil = Date.now() + 1200;
+  const startedAt = Date.now();
+  const entry: { question: string; answer: string; pending?: boolean; error?: string; startedAt?: number; durationSec?: number } = {
+    question: trimmed,
+    answer: '',
+    pending: true,
+    startedAt,
+  };
+  thread.messages.push(entry);
+  renderSideChatPanel();
+
+  try {
+    const res = await api<{ answer?: string }>(`/api/projects/${encodeURIComponent(projectId)}/btw`, {
+      method: 'POST',
+      body: JSON.stringify({ question: trimmed, history }),
+    });
+    entry.pending = false;
+    entry.answer = (res.answer ?? '').trim() || '(응답 없음)';
+    entry.durationSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    thread.highlightUntil = Date.now() + 1200;
+  } catch (error) {
+    entry.pending = false;
+    entry.error = error instanceof Error ? error.message : String(error);
+  }
+  if (state.selectedProjectId === projectId) {
+    renderSideChatPanel();
+  }
+}
+
+function createSideChat(projectId: string, initialQuestion?: string): void {
+  openRightSidebarIfCollapsed();
+  const threads = getProjectSideChats(projectId);
+  const id = `btw-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const trimmed = initialQuestion?.trim() ?? '';
+  threads.unshift({
+    id,
+    title: trimmed ? (trimmed.length > 32 ? `${trimmed.slice(0, 32)}…` : trimmed) : '새 사이드 채팅',
+    expanded: true,
+    draft: '',
+    messages: [],
+  });
+  if (trimmed) {
+    void askInSideChat(projectId, id, trimmed);
+  } else {
+    renderSideChatPanel(id);
+  }
 }
 
 /* ============================================================================
@@ -6334,11 +6618,64 @@ async function fetchProjectSlashCommands(projectId: string, engine: string): Pro
   }
 }
 
+function setComposerModeChip(mode: 'btw' | 'plan' | 'fast' | 'review' | null): void {
+  if (state.composerModeChip === mode) return;
+  state.composerModeChip = mode;
+  const chip = document.getElementById('composerBtwChip');
+  if (chip) {
+    chip.classList.remove('is-mode-plan', 'is-mode-fast', 'is-mode-review');
+    if (mode) {
+      chip.textContent = mode;
+      chip.classList.remove('hidden');
+      if (mode !== 'btw') chip.classList.add(`is-mode-${mode}`);
+      chip.title = `클릭하거나 Backspace로 ${mode} 모드 해제`;
+    } else {
+      chip.classList.add('hidden');
+    }
+  }
+  renderHeaderAndComposer();
+}
+
+async function handleCompactProjectSession(projectId: string): Promise<void> {
+  try {
+    showNotice('대화 맥락을 압축해 새 세션으로 인계하는 중...', false, 2000);
+    const res = await api<{ snapshot: ProjectSnapshot; compactedCount: number }>(
+      `/api/projects/${encodeURIComponent(projectId)}/compact`,
+      { method: 'POST' },
+    );
+    if (!applyEventDelta(projectId, { codex: res.snapshot.codex, handoff: res.snapshot.handoff })) {
+      const idx = state.projects.findIndex(p => p.project.projectId === projectId);
+      if (idx >= 0) state.projects[idx] = res.snapshot;
+      renderProjectList();
+    }
+    showNotice(`최근 ${res.compactedCount}턴 맥락을 요약 압축했습니다. 다음 메시지부터 가벼운 새 세션으로 이어집니다.`, false, 3200);
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
 function executeBuiltinSlashCommand(commandName: string, projectId: string): boolean {
   const normalized = commandName.trim().toLowerCase();
   const input = el<HTMLTextAreaElement>('promptInput');
+  if (normalized === 'btw' || normalized === 'plan' || normalized === 'fast' || normalized === 'review') {
+    input.value = '';
+    setComposerModeChip(normalized);
+    autoResizePromptInput();
+    syncComposerSendButton();
+    input.focus();
+    return true;
+  }
+  if (normalized === 'compact') {
+    input.value = '';
+    setComposerModeChip(null);
+    autoResizePromptInput();
+    syncComposerSendButton();
+    void handleCompactProjectSession(projectId);
+    return true;
+  }
   if (normalized === 'new') {
     input.value = '';
+    setComposerModeChip(null);
     autoResizePromptInput();
     syncComposerSendButton();
     void handleResetProjectSession(projectId);
@@ -6370,13 +6707,6 @@ function executeBuiltinSlashCommand(commandName: string, projectId: string): boo
     autoResizePromptInput();
     syncComposerSendButton();
     el<HTMLButtonElement>('usageBtn').click();
-    return true;
-  }
-  if (normalized === 'review') {
-    input.value = '현재 작업트리의 변경 사항(git diff)을 검토하고 버그·회귀·개선점을 정리해줘.';
-    autoResizePromptInput();
-    syncComposerSendButton();
-    input.focus();
     return true;
   }
   return false;
@@ -6510,13 +6840,59 @@ async function handleSendPrompt(): Promise<void> {
   if (!projectId) return;
   closeComposerAutocomplete();
   const input = el<HTMLTextAreaElement>('promptInput');
-  const prompt = input.value.trim();
-  if (!prompt) return;
+  let prompt = input.value.trim();
+  const activeMode = state.composerModeChip;
+  if (!prompt && activeMode !== 'review') return;
 
-  // 단일 앱 내장 슬래시 명령(/new, /model, /workers, /settings, /usage, /review)은 즉시 로컬 액션으로 실행한다.
-  const directBuiltin = prompt.match(/^\/(new|model|workers|settings|usage|review)$/i);
-  if (directBuiltin && executeBuiltinSlashCommand(directBuiltin[1]!, projectId)) {
+  // 인라인 칩 모드(btw / plan / fast / review) 처리
+  if (activeMode === 'btw') {
+    input.value = '';
+    setComposerModeChip(null);
+    autoResizePromptInput();
+    syncComposerSendButton();
+    createSideChat(projectId, prompt);
     return;
+  }
+  if (activeMode === 'plan') {
+    setComposerModeChip(null);
+    prompt = `[모드: /plan — 파일 수정·명령 실행·워커 위임 없이 현재 코드를 분석해 설계안, 수정 대상 파일, 워커 분배 계획만 먼저 제시하세요.]\n\n${prompt}`;
+  } else if (activeMode === 'fast') {
+    setComposerModeChip(null);
+    prompt = `[모드: /fast — 워커 위임(delegate_work) 없이 오케스트레이터가 직접 가장 빠르고 간결하게 처리하세요.]\n\n${prompt}`;
+  } else if (activeMode === 'review') {
+    setComposerModeChip(null);
+    prompt = prompt
+      ? `현재 작업트리의 변경 사항(git diff)을 검토하고 버그·회귀·보안·개선점을 정리해줘.\n\n집중 검토 요청: ${prompt}`
+      : '현재 작업트리의 변경 사항(git diff)을 검토하고 버그·회귀·보안·개선점을 정리해줘.';
+  } else {
+    const btwMatch = prompt.match(/^\/btw(?:\s+([\s\S]+))?$/i);
+    if (btwMatch) {
+      input.value = '';
+      autoResizePromptInput();
+      syncComposerSendButton();
+      createSideChat(projectId, btwMatch[1]?.trim());
+      return;
+    }
+    const planMatch = prompt.match(/^\/plan\s+([\s\S]+)$/i);
+    if (planMatch) {
+      prompt = `[모드: /plan — 파일 수정·명령 실행·워커 위임 없이 현재 코드를 분석해 설계안, 수정 대상 파일, 워커 분배 계획만 먼저 제시하세요.]\n\n${planMatch[1]!.trim()}`;
+    }
+    const fastMatch = prompt.match(/^\/fast\s+([\s\S]+)$/i);
+    if (fastMatch) {
+      prompt = `[모드: /fast — 워커 위임(delegate_work) 없이 오케스트레이터가 직접 가장 빠르고 간결하게 처리하세요.]\n\n${fastMatch[1]!.trim()}`;
+    }
+    const reviewArgMatch = prompt.match(/^\/review(?:\s+([\s\S]+))?$/i);
+    if (reviewArgMatch) {
+      const extra = reviewArgMatch[1]?.trim();
+      prompt = extra
+        ? `현재 작업트리의 변경 사항(git diff)을 검토하고 버그·회귀·보안·개선점을 정리해줘.\n\n집중 검토 요청: ${extra}`
+        : '현재 작업트리의 변경 사항(git diff)을 검토하고 버그·회귀·보안·개선점을 정리해줘.';
+    }
+    // 단일 앱 내장 슬래시 명령(/new, /compact, /model, /workers, /settings, /usage)은 즉시 로컬 액션으로 실행한다.
+    const directBuiltin = prompt.match(/^\/(new|compact|model|workers|settings|usage)$/i);
+    if (directBuiltin && executeBuiltinSlashCommand(directBuiltin[1]!, projectId)) {
+      return;
+    }
   }
 
   const target = state.composerTarget || 'codex';
@@ -6932,6 +7308,57 @@ function bindEvents(): void {
     openModal('addWorkerModal');
   });
 
+  el<HTMLButtonElement>('addSideChatBtn').addEventListener('click', () => {
+    if (!state.selectedProjectId) return;
+    createSideChat(state.selectedProjectId);
+  });
+
+  // 워커 ↔ 사이드 채팅 수직 높이 조절 핸들
+  const sideChatResizer = document.getElementById('sideChatResizer');
+  const sideChatSection = document.getElementById('sideChatSection');
+  const rightSidebarEl = document.getElementById('rightSidebar');
+  if (sideChatResizer && sideChatSection && rightSidebarEl) {
+    const SIDECHAT_HEIGHT_KEY = 'hcom_gui_sidechat_height';
+    const savedHeight = Number.parseInt(window.localStorage.getItem(SIDECHAT_HEIGHT_KEY) ?? '', 10);
+    if (Number.isFinite(savedHeight) && savedHeight >= 140) {
+      sideChatSection.style.setProperty('--sidechat-height', `${savedHeight}px`);
+    }
+    sideChatResizer.addEventListener('dblclick', () => {
+      sideChatSection.style.removeProperty('--sidechat-height');
+      window.localStorage.removeItem(SIDECHAT_HEIGHT_KEY);
+    });
+    sideChatResizer.addEventListener('mousedown', event => {
+      if (event.button !== 0 || sideChatSection.classList.contains('is-empty')) return;
+      event.preventDefault();
+      const startY = event.clientY;
+      const startHeight = sideChatSection.getBoundingClientRect().height;
+      const sidebarHeight = rightSidebarEl.getBoundingClientRect().height;
+      const maxHeight = Math.max(160, sidebarHeight - 120);
+      sideChatResizer.classList.add('is-dragging');
+      sideChatSection.classList.add('is-resizing');
+      document.body.style.cursor = 'row-resize';
+      document.body.style.userSelect = 'none';
+
+      let latestHeight = Math.round(startHeight);
+      const onMove = (moveEvent: MouseEvent) => {
+        const dy = startY - moveEvent.clientY;
+        latestHeight = Math.max(140, Math.min(maxHeight, Math.round(startHeight + dy)));
+        sideChatSection.style.setProperty('--sidechat-height', `${latestHeight}px`);
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        sideChatResizer.classList.remove('is-dragging');
+        sideChatSection.classList.remove('is-resizing');
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        window.localStorage.setItem(SIDECHAT_HEIGHT_KEY, String(latestHeight));
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  }
+
   el<HTMLButtonElement>('addWorkerEngineBtn').addEventListener('click', event => {
     event.stopPropagation();
     const options: OptionChoice[] = (['agy', 'codex'] as const).map(engine => {
@@ -7035,7 +7462,20 @@ function bindEvents(): void {
   });
 
   const promptInput = el<HTMLTextAreaElement>('promptInput');
+  document.getElementById('composerBtwChip')?.addEventListener('click', () => {
+    setComposerModeChip(null);
+    promptInput.focus();
+  });
   promptInput.addEventListener('input', () => {
+    if (!state.composerModeChip) {
+      const chipTrigger = promptInput.value.match(/^\/(btw|plan|fast|review)\s+([\s\S]*)$/i);
+      if (chipTrigger) {
+        const mode = chipTrigger[1]!.toLowerCase() as 'btw' | 'plan' | 'fast' | 'review';
+        promptInput.value = chipTrigger[2] ?? '';
+        setComposerModeChip(mode);
+        closeComposerAutocomplete();
+      }
+    }
     autoResizePromptInput();
     syncComposerSendButton();
     updateComposerAutocomplete();
@@ -7047,6 +7487,17 @@ function bindEvents(): void {
     window.setTimeout(() => { closeComposerAutocomplete(); }, 120);
   });
   promptInput.addEventListener('keydown', event => {
+    if (
+      state.composerModeChip
+      && event.key === 'Backspace'
+      && !event.isComposing
+      && promptInput.selectionStart === 0
+      && promptInput.selectionEnd === 0
+    ) {
+      event.preventDefault();
+      setComposerModeChip(null);
+      return;
+    }
     if (state.acOpen && state.acItems.length > 0 && !event.isComposing) {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
@@ -7081,7 +7532,7 @@ function bindEvents(): void {
     }
   });
   el<HTMLButtonElement>('sendBtn').addEventListener('click', () => {
-    if (promptInput.value.trim().length > 0) {
+    if (promptInput.value.trim().length > 0 || state.composerModeChip === 'review') {
       void handleSendPrompt();
       return;
     }
