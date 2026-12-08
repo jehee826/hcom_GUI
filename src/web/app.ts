@@ -1881,22 +1881,6 @@ async function handleSaveAssignFolder(): Promise<void> {
   }
 }
 
-async function handleResetProjectSession(projectId: string): Promise<void> {
-  try {
-    const res = await api<{ snapshot: ProjectSnapshot }>(`/api/projects/${encodeURIComponent(projectId)}/reset-session`, {
-      method: 'POST',
-    });
-    if (!applyEventDelta(projectId, { codex: res.snapshot.codex })) {
-      const idx = state.projects.findIndex(p => p.project.projectId === projectId);
-      if (idx >= 0) state.projects[idx] = res.snapshot;
-      renderProjectList();
-    }
-    showNotice(t('새 대화 세션을 시작했습니다. 다음 메시지부터 새 스레드로 진행됩니다.'), false, 2400);
-  } catch (error) {
-    showNotice(error instanceof Error ? error.message : String(error), true);
-  }
-}
-
 async function handleDeleteProject(projectId: string, projectName: string): Promise<void> {
   if (!window.confirm(t("'{name}' 프로젝트를 목록에서 삭제할까요?\n(실제 로컬 폴더와 파일은 삭제되지 않습니다.)", { name: projectName }))) {
     return;
@@ -2017,11 +2001,6 @@ function buildProjectItemButton(snap: ProjectSnapshot): HTMLElement {
         kind: 'item',
         label: t('프로젝트 이름 바꾸기'),
         onClick: () => { openRenameModal({ kind: 'project', projectId: snap.project.projectId, initialName: snap.project.name }); },
-      },
-      {
-        kind: 'item',
-        label: t('새 대화 시작 (세션 초기화)'),
-        onClick: () => { void handleResetProjectSession(snap.project.projectId); },
       },
       { kind: 'separator' },
     ];
@@ -2316,7 +2295,6 @@ function renderHeaderAndComposer(): void {
   const headerName = el<HTMLSpanElement>('headerProjectName');
   const renameProjectBtn = document.getElementById('renameProjectBtn') as HTMLButtonElement | null;
   const branchBadge = document.getElementById('headerBranchBadge');
-  const resetSessionBtn = document.getElementById('resetSessionBtn') as HTMLButtonElement | null;
   const openFolderBtn = document.getElementById('openFolderBtn') as HTMLButtonElement | null;
   const emptyState = el<HTMLDivElement>('emptyState');
   const feedContainer = el<HTMLDivElement>('feedContainer');
@@ -2332,7 +2310,6 @@ function renderHeaderAndComposer(): void {
     headerName.textContent = t('프로젝트를 선택하세요');
     renameProjectBtn?.classList.add('hidden');
     branchBadge?.classList.add('hidden');
-    resetSessionBtn?.classList.add('hidden');
     openFolderBtn?.classList.add('hidden');
     emptyState.classList.remove('hidden');
     feedContainer.classList.add('hidden');
@@ -2365,7 +2342,6 @@ function renderHeaderAndComposer(): void {
       branchBadge.classList.add('hidden');
     }
   }
-  resetSessionBtn?.classList.remove('hidden');
   openFolderBtn?.classList.remove('hidden');
 
   emptyState.classList.add('hidden');
@@ -6779,14 +6755,6 @@ function executeBuiltinSlashCommand(commandName: string, projectId: string): boo
     void handleCompactProjectSession(projectId);
     return true;
   }
-  if (normalized === 'new') {
-    input.value = '';
-    setComposerModeChip(null);
-    autoResizePromptInput();
-    syncComposerSendButton();
-    void handleResetProjectSession(projectId);
-    return true;
-  }
   if (normalized === 'model') {
     input.value = '';
     autoResizePromptInput();
@@ -6994,8 +6962,8 @@ async function handleSendPrompt(): Promise<void> {
         ? `현재 작업트리의 변경 사항(git diff)을 검토하고 버그·회귀·보안·개선점을 정리해줘.\n\n집중 검토 요청: ${extra}`
         : '현재 작업트리의 변경 사항(git diff)을 검토하고 버그·회귀·보안·개선점을 정리해줘.';
     }
-    // 단일 앱 내장 슬래시 명령(/new, /compact, /model, /workers, /settings, /usage)은 즉시 로컬 액션으로 실행한다.
-    const directBuiltin = prompt.match(/^\/(new|compact|model|workers|settings|usage)$/i);
+    // 단일 앱 내장 슬래시 명령(/compact, /model, /workers, /settings, /usage)은 즉시 로컬 액션으로 실행한다.
+    const directBuiltin = prompt.match(/^\/(compact|model|workers|settings|usage)$/i);
     if (directBuiltin && executeBuiltinSlashCommand(directBuiltin[1]!, projectId)) {
       return;
     }
@@ -7241,10 +7209,6 @@ function bindEvents(): void {
     }
   };
   el<HTMLButtonElement>('openFolderBtn').addEventListener('click', () => { void openExternal('folder'); });
-  el<HTMLButtonElement>('resetSessionBtn').addEventListener('click', () => {
-    const projectId = state.selectedProjectId;
-    if (projectId) void handleResetProjectSession(projectId);
-  });
   el<HTMLButtonElement>('renameProjectBtn').addEventListener('click', () => {
     const project = state.activeDetail?.snapshot.project;
     if (!project) return;

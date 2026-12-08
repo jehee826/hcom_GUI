@@ -472,31 +472,6 @@ export class ProjectManager {
     return this.getProjectSnapshot(projectId);
   }
 
-  async resetProjectSession(projectId: string): Promise<ProjectSnapshot> {
-    this.requireProject(projectId);
-    if (this.store.hasActiveRequest(projectId) || this.store.hasActiveDelegation(projectId)) {
-      throw new Error('진행 중인 작업이 끝난 뒤 새 대화를 시작할 수 있습니다.');
-    }
-    const runtime = this.runtimes.get(projectId);
-    if (runtime) {
-      if (runtime.codex) {
-        await runtime.codex.close().catch(() => {});
-        runtime.codex = undefined;
-        runtime.codexCwd = undefined;
-        runtime.codexEngine = undefined;
-      }
-      if (runtime.codexParticipant) {
-        await runtime.hcom.stopCodex(runtime.codexParticipant).catch(() => {});
-        runtime.codexParticipant = undefined;
-        runtime.codexParticipantVerifiedAt = undefined;
-      }
-    }
-    this.store.resetCodexSessionThread(projectId);
-    this.tokenUsageByProject.delete(projectId);
-    this.emitEvent(projectId, 'codex.session_reset', { projectId });
-    return this.getProjectSnapshot(projectId);
-  }
-
   /**
    * 현재 프로젝트의 최근 대화 맥락을 핵심 요약으로 압축한 뒤 오케스트레이터 스레드를 새 세션으로 전환한다.
    * 다음 메시지 전송 시 압축된 인계 맥락(needsContextHandoff)이 자동으로 이어진다.

@@ -226,7 +226,7 @@ test('i18n 모듈은 Node 환경 안전 로드, 언어 저장/재로딩, 예외 
 
     // 5. 정적 DOM 속성 번역 시 자식 노드와 이벤트 리스너를 파괴하지 않음
     const root = new MockElement('div');
-    const heading = new MockElement('span', { 'data-i18n': '새 대화' }, '새 대화');
+    const heading = new MockElement('span', { 'data-i18n': '설정' }, '설정');
     const input = new MockElement('input', { 'data-i18n-placeholder': '프로젝트 이름·경로 검색...' });
     const img = new MockElement('img', { 'data-i18n-alt': '설정' });
     const settingsBtn = new MockElement('button', {
@@ -247,7 +247,7 @@ test('i18n 모듈은 Node 환경 안전 로드, 언어 저장/재로딩, 예외 
     mod.applyStaticTranslations(root as unknown as ParentNode);
 
     assert.equal(mockDoc.documentElement.lang, 'en');
-    assert.equal(heading.textContent, 'New chat');
+    assert.equal(heading.textContent, 'Settings');
     assert.equal(input.getAttribute('placeholder'), 'Search project name or path...');
     assert.equal(img.getAttribute('alt'), 'Settings');
     assert.equal(settingsBtn.getAttribute('title'), 'Settings (Ctrl+,)');
@@ -259,7 +259,7 @@ test('i18n 모듈은 Node 환경 안전 로드, 언어 저장/재로딩, 예외 
     mod.setLanguage('ko');
     mod.applyStaticTranslations(root as unknown as ParentNode);
     assert.equal(mockDoc.documentElement.lang, 'ko');
-    assert.equal(heading.textContent, '새 대화');
+    assert.equal(heading.textContent, '설정');
     assert.equal(settingsBtn.getAttribute('title'), '설정 (Ctrl+,)');
   } finally {
     restoreGlobals();

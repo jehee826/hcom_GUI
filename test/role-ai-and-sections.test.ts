@@ -520,7 +520,7 @@ test('UI에서 우측 하단 hcom 활동 영역이 제거되고 설정·섹션·
   assert.equal(html.includes('id="openFolderBtn"'), true);
   assert.equal(html.includes('id="openVscodeBtn"'), false);
   assert.equal(html.includes('id="renameProjectBtn"'), true);
-  assert.equal(html.includes('id="resetSessionBtn"'), true);
+  assert.equal(html.includes('id="resetSessionBtn"'), false);
   assert.equal(html.includes('id="addWorkerCwdInput"'), false);
   assert.equal(html.includes('id="renameModal"'), true);
   assert.equal(html.includes('id="assignFolderModal"'), true);
@@ -1007,17 +1007,31 @@ test('v1.2.0: 프로젝트·워커 이름 변경, 우클릭 작업 폴더 재할
     assert.equal(entries.length, 1);
     assert.equal(entries[0]?.summary, 'Checking repository files');
 
-    // 6. Reset session clears threadId cleanly (blocked while active request exists)
+    // 6. 폐지된 초기화 API는 404를 반환하고 기존 스레드와 상태를 유지한다.
     manager.store.updateRequest(pid, 'req-cli-prog', { status: 'completed' });
     manager.store.updateCodexSession(pid, { threadId: 'th-old-reset-test', status: 'ready' });
     const resetRes = await fetch(`${handle.baseUrl}/api/projects/${pid}/reset-session`, {
       method: 'POST',
       headers,
     });
-    assert.equal(resetRes.status, 200);
-    const resetJson = await resetRes.json() as { snapshot: { codex: { threadId: string | null; status: string } } };
-    assert.equal(resetJson.snapshot.codex.threadId, null);
-    assert.equal(resetJson.snapshot.codex.status, 'stopped');
+    assert.equal(resetRes.status, 404);
+    const unchangedCodex = manager.getProjectSnapshot(pid).codex;
+    assert.equal(unchangedCodex.threadId, 'th-old-reset-test');
+    assert.equal(unchangedCodex.status, 'ready');
+
+    // 맥락 압축에 필요한 내부 스레드 전환은 대화 이력을 보존하며 계속 동작한다.
+    const historyCount = manager.store.listRequests(pid).length;
+    const compactRes = await fetch(`${handle.baseUrl}/api/projects/${pid}/compact`, { method: 'POST', headers });
+    assert.equal(compactRes.status, 200);
+    const compacted = await compactRes.json() as {
+      compactedCount: number;
+      summary: string;
+      snapshot: { codex: { threadId: string | null } };
+    };
+    assert.ok(compacted.compactedCount > 0);
+    assert.match(compacted.summary, /hello/);
+    assert.equal(compacted.snapshot.codex.threadId, null);
+    assert.equal(manager.store.listRequests(pid).length, historyCount);
 
     // 7. Delete project removes from DB without touching local folder files
     const delRes = await fetch(`${handle.baseUrl}/api/projects/${pid}`, {

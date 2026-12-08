@@ -437,16 +437,6 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
-  app.post('/api/projects/:projectId/reset-session', async (req, res) => {
-    try {
-      const projectId = paramString(req.params.projectId);
-      const snapshot = await manager.resetProjectSession(projectId);
-      res.json({ snapshot });
-    } catch (error) {
-      sendError(res, error);
-    }
-  });
-
   app.post('/api/projects/:projectId/compact', async (req, res) => {
     try {
       const projectId = paramString(req.params.projectId);
