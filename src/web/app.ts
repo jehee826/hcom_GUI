@@ -10,7 +10,6 @@ interface BridgeConfig {
 interface HcomGuiBridge {
   getConfig(): Promise<BridgeConfig>;
   pickFolder(): Promise<string | null>;
-  pickInstallerAndUpdate(): Promise<{ launched: boolean; cancelled?: boolean; error?: string }>;
 }
 
 declare global {
@@ -6267,35 +6266,6 @@ function buildAppUpdateSettingsGroup(): HTMLElement {
   dirVal.textContent = state.config.dataDir || '-';
   dirRow.append(dirLbl, dirVal);
   card.appendChild(dirRow);
-
-  const errBox = document.createElement('div');
-  errBox.className = 'error-text hidden';
-  card.appendChild(errBox);
-
-  const actionRow = document.createElement('div');
-  actionRow.className = 'settings-row';
-  const actLbl = document.createElement('span');
-  actLbl.className = 'settings-row-label';
-  actLbl.textContent = t('설치 파일 업데이트');
-  const updateBtn = document.createElement('button');
-  updateBtn.type = 'button';
-  updateBtn.className = 'btn btn-outline btn-xs';
-  updateBtn.textContent = t('최신 설치 파일(.exe) 실행');
-  updateBtn.addEventListener('click', async () => {
-    errBox.classList.add('hidden');
-    if (!window.hcomGui) {
-      errBox.textContent = t('설치형 데스크톱 앱에서만 설치 파일 실행 업데이트를 지원합니다.');
-      errBox.classList.remove('hidden');
-      return;
-    }
-    const result = await window.hcomGui.pickInstallerAndUpdate();
-    if (result.error) {
-      errBox.textContent = result.error;
-      errBox.classList.remove('hidden');
-    }
-  });
-  actionRow.append(actLbl, updateBtn);
-  card.appendChild(actionRow);
 
   group.appendChild(card);
   return group;
