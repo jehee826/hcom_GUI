@@ -239,7 +239,7 @@ function applyPorcelainOutput(map: Map<string, WorkingFileStat>, realCwd: string
   }
 }
 
-function hasGitMarker(dir: string): boolean {
+export function hasGitMarker(dir: string): boolean {
   let cur = dir;
   for (let depth = 0; depth < 64; depth++) {
     if (existsSync(join(cur, '.git'))) return true;

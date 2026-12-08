@@ -9,6 +9,7 @@ import { canonicalizePath } from '../projects/git.ts';
 import type { EnrichedProjectEvent, ProjectManager } from '../runtime/index.ts';
 import type { AiEngine, StoredCodexSandboxMode, WorkerPermissionMode } from '../store/index.ts';
 import { createDiagnosticsLoader, deriveRoleCapabilities, type CliDiagnostics } from './diagnostics.ts';
+import { listProjectSlashCommands, searchProjectFiles } from './autocomplete.ts';
 import { createModelCatalogLoader, type ModelCatalog } from './models.ts';
 import { buildProvidersFromCodexSnapshot, createUsageLoader, type CodexRateLimitsSnapshot, type LoadedUsageData, type ProviderUsageSnapshot, type UsageSnapshot } from './usage.ts';
 
@@ -429,6 +430,34 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         hasMoreRequests: page.hasMore,
         totalRequests: page.total,
       });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.get('/api/projects/:projectId/commands', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const snapshot = manager.getProjectSnapshot(projectId);
+      const cwd = snapshot.codex.cwd || snapshot.project.rootPath;
+      const refresh = queryString(req.query.refresh) === '1' || queryString(req.query.refresh) === 'true';
+      const commands = await listProjectSlashCommands(cwd, snapshot.codex.aiEngine, { refresh });
+      res.json({ engine: snapshot.codex.aiEngine, commands });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.get('/api/projects/:projectId/files', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const snapshot = manager.getProjectSnapshot(projectId);
+      const cwd = snapshot.codex.cwd || snapshot.project.rootPath;
+      const q = queryString(req.query.q) ?? '';
+      const rawLimit = Number.parseInt(queryString(req.query.limit) ?? '25', 10);
+      const limit = Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(50, rawLimit) : 25;
+      const files = await searchProjectFiles(cwd, q, limit);
+      res.json({ files });
     } catch (error) {
       sendError(res, error);
     }

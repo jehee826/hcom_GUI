@@ -136,7 +136,7 @@ function createWindow(baseUrl: string): BrowserWindow {
   win.webContents.setWindowOpenHandler(({ url }) => {
     try {
       const parsed = new URL(url);
-      if (parsed.protocol === 'https:') {
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
         void shell.openExternal(parsed.toString());
       }
     } catch {}
