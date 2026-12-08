@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { isAbsolute } from 'node:path';
 import { sessionEnvironment } from '../session-env.ts';
+import { killProcessTree } from '../process-tree.ts';
 
 type JsonObject = Record<string, unknown>;
 type RpcId = string | number;
@@ -193,12 +194,12 @@ export class CodexSession {
         const cancelErr = new Error('사용자 요청에 의해 취소되었습니다.');
         this.fail(cancelErr);
         try { this.child.stdin.end(); } catch {}
-        try { this.child.kill(); } catch {}
+        killProcessTree(this.child);
         throw cancelErr;
       }
       this.fail(new Error('턴 시작 결과 확인 필요'));
       try { this.child.stdin.end(); } catch {}
-      this.child.kill();
+      killProcessTree(this.child);
       // 접수 결과가 모호하므로 호출자가 자동 재전송하지 않도록 오류를 전달한다.
       throw error;
     }
@@ -235,7 +236,7 @@ export class CodexSession {
       this.fail(new Error('App Server 연결을 닫았습니다.'));
       this.child.stdin.end();
     }
-    const timer = setTimeout(() => this.child.kill(), 2000);
+    const timer = setTimeout(() => killProcessTree(this.child), 2000);
     timer.unref();
     try { await this.exit; } finally { clearTimeout(timer); }
   }
@@ -251,7 +252,7 @@ export class CodexSession {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.fail(new Error(method + ' 응답 시간이 초과됐습니다. 접수 여부 확인이 필요합니다.'));
-        this.child.kill();
+        killProcessTree(this.child);
       }, rpcTimeoutMs);
       this.pending.set(id, { timer, resolve, reject });
       try { this.send({ id, method, params }); } catch (error) { this.pending.delete(id); clearTimeout(timer); reject(error); }

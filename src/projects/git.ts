@@ -135,7 +135,9 @@ export function readGitSnapshot(cwd: string): GitSnapshot {
 
 export function validateRelativeDocPath(projectRoot: string, docPath: string): string {
   const trimmed = docPath.trim();
-  if (!trimmed || isAbsolutePath(trimmed)) throw new Error('설계 문서 경로는 프로젝트 상대 경로여야 합니다.');
+  if (!trimmed || trimmed.includes('\0') || isAbsolutePath(trimmed)) {
+    throw new Error('설계 문서 경로는 프로젝트 상대 경로여야 합니다.');
+  }
   const normalized = normalize(trimmed).replace(/\\/g, '/');
   const full = resolve(projectRoot, normalized);
   const rel = relative(resolve(projectRoot), full);
@@ -287,6 +289,14 @@ export function computeWorkingTreeDelta(
 export function readFileDiffPreview(cwd: string, relPath: string): { path: string; diff: string } {
   const safeRel = validateRelativeDocPath(cwd, relPath);
   const realCwd = canonicalizePath(cwd);
+  const realCwdKey = normalizePathKey(realCwd);
+  const fullPath = resolve(realCwd, safeRel);
+  const realFull = canonicalizePath(fullPath);
+  const realFullKey = normalizePathKey(realFull);
+  if (realFullKey !== realCwdKey && !realFullKey.startsWith(`${realCwdKey}\\`) && !realFullKey.startsWith(`${realCwdKey}/`)) {
+    throw new Error(`프로젝트 밖의 파일은 조회할 수 없습니다: ${relPath}`);
+  }
+
   try {
     const unstaged = runGit(realCwd, ['diff', '--no-color', '--', safeRel]);
     const staged = runGit(realCwd, ['diff', '--cached', '--no-color', '--', safeRel]);
@@ -298,10 +308,9 @@ export function readFileDiffPreview(cwd: string, relPath: string): { path: strin
 
   // Untracked or non-git file preview
   try {
-    const fullPath = resolve(realCwd, safeRel);
-    const st = statSync(fullPath);
+    const st = statSync(realFull);
     if (st.isFile() && st.size <= 256_000) {
-      const buf = readFileSync(fullPath);
+      const buf = readFileSync(realFull);
       if (buf.includes(0)) {
         return { path: safeRel, diff: '(바이너리 파일은 미리보기를 지원하지 않습니다.)' };
       }

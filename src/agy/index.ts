@@ -4,6 +4,7 @@ import { isAbsolute, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { CodexSandboxMode, DynamicTool, Progress, ToolOutput, ToolResult, TurnResult } from '../codex/index.ts';
 import { sessionEnvironment } from '../session-env.ts';
+import { killProcessTree } from '../process-tree.ts';
 
 export interface AgyOrchestratorOptions {
   readonly command: string;
@@ -321,17 +322,17 @@ export class AgyOrchestratorSession {
         clearTimeout(timer);
         timer = setTimeout(() => {
           timedOut = true;
-          try { child.kill(); } catch {}
+          killProcessTree(child);
         }, timeoutMs);
       };
       timer = setTimeout(() => {
         timedOut = true;
-        try { child.kill(); } catch {}
+        killProcessTree(child);
       }, timeoutMs);
 
       const onAbort = () => {
         aborted = true;
-        try { child.kill(); } catch {}
+        killProcessTree(child);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -492,7 +493,7 @@ export class AgyOrchestratorSession {
     const child = this.activeChild;
     this.activeChild = undefined;
     if (child && child.exitCode === null && child.signalCode === null) {
-      try { child.kill(); } catch {}
+      killProcessTree(child);
     }
   }
 }
