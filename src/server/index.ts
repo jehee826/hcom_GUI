@@ -181,6 +181,29 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     res.json({ ok: true, version: options.appVersion, dataDir: manager.dataDir });
   });
 
+  app.get('/api/settings', (_req, res) => {
+    try {
+      res.json({ language: manager.store.getAppLanguage() });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.patch('/api/settings', (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const language = body.language;
+      if (language !== 'ko' && language !== 'en') {
+        res.status(400).json({ error: '유효하지 않은 앱 언어입니다.' });
+        return;
+      }
+      manager.store.setAppLanguage(language);
+      res.json({ language: manager.store.getAppLanguage() });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
   app.get('/api/diagnostics', async (req, res) => {
     try {
       const refresh = queryString(req.query.refresh) === '1' || queryString(req.query.refresh) === 'true';
