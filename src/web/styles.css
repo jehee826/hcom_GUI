@@ -4024,6 +4024,46 @@ html[data-theme="dark"] .modal-backdrop {
   opacity: 0.55;
 }
 
+.rail-btn {
+  position: relative;
+}
+
+.rail-update-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #ef4444;
+  box-shadow: 0 0 0 2px var(--bg-rail, var(--bg-sidebar));
+  pointer-events: none;
+}
+
+.cli-update-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cli-update-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #dc2626;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.cli-update-note {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
 @media (max-width: 980px) {
   .turn-minimap {
     display: none;

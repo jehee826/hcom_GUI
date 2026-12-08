@@ -9,6 +9,7 @@ import { canonicalizePath } from '../projects/git.ts';
 import type { EnrichedProjectEvent, ProjectManager } from '../runtime/index.ts';
 import type { AiEngine, StoredCodexSandboxMode, WorkerPermissionMode } from '../store/index.ts';
 import { createDiagnosticsLoader, deriveRoleCapabilities, type CliDiagnostics } from './diagnostics.ts';
+import { createCliUpdateManager, type CliUpdateKey, type CliUpdateManager } from './cli-updates.ts';
 import { listProjectSlashCommands, searchProjectFiles } from './autocomplete.ts';
 import { createModelCatalogLoader, type ModelCatalog } from './models.ts';
 import { buildProvidersFromCodexSnapshot, createUsageLoader, type CodexRateLimitsSnapshot, type LoadedUsageData, type ProviderUsageSnapshot, type UsageSnapshot } from './usage.ts';
@@ -23,6 +24,7 @@ export interface GuiServerOptions {
   readonly getDiagnostics?: (refresh?: boolean) => CliDiagnostics | Promise<CliDiagnostics>;
   readonly getModels?: (refresh?: boolean) => Promise<ModelCatalog>;
   readonly getUsage?: (refresh?: boolean) => CodexRateLimitsSnapshot | LoadedUsageData | Promise<CodexRateLimitsSnapshot | LoadedUsageData>;
+  readonly cliUpdates?: CliUpdateManager;
 }
 
 export interface GuiServerHandle {
@@ -132,6 +134,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     join(manager.dataDir, 'models-cache.json'),
   );
   const getUsage = options.getUsage ?? createUsageLoader(options.codexCommand, 30_000);
+  const cliUpdates = options.cliUpdates ?? createCliUpdateManager({ getDiagnostics: diagnostics });
   // 실제 서버 기동 시 백그라운드로 CLI 모델 카탈로그를 미리 워밍업해 첫 클릭부터 즉시 표시한다.
   if (!options.getModels) {
     void getModels(false).catch(() => {});
@@ -186,6 +189,30 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         ...data,
         capabilities: data.capabilities ?? deriveRoleCapabilities(data),
       });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.get('/api/cli-updates', async (req, res) => {
+    try {
+      const refresh = queryString(req.query.refresh) === '1' || queryString(req.query.refresh) === 'true';
+      const data = await cliUpdates.check(refresh);
+      res.json(data);
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.post('/api/cli-updates/:cli/update', async (req, res) => {
+    try {
+      const cli = paramString(req.params.cli).trim().toLowerCase();
+      if (cli !== 'codex' && cli !== 'hcom' && cli !== 'agy') {
+        res.status(400).json({ error: `지원하지 않는 CLI 대상입니다: ${cli}` });
+        return;
+      }
+      const result = await cliUpdates.update(cli as CliUpdateKey);
+      res.status(result.ok ? 200 : 500).json(result);
     } catch (error) {
       sendError(res, error);
     }
