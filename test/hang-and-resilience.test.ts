@@ -509,7 +509,7 @@ rl.on('line', line => {
   }
 });
 
-test('멈춤 방지 7: HTTP/SSE 동시 경합(작업 중 삭제·리셋·폴더 변경 409 차단 + 취소 후 즉시 복구 + 중복 요청 멱등성)', async () => {
+test('멈춤 방지 7: HTTP/SSE 동시 경합(작업 중 삭제·폴더 변경 409 차단 + 초기화 API 404 + 취소 후 복구 + 중복 요청 멱등성)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hcom-hang-http-race-'));
   const dataDir = join(root, 'data');
   const dirA = join(root, 'proj-a');
@@ -559,23 +559,23 @@ test('멈춤 방지 7: HTTP/SSE 동시 경합(작업 중 삭제·리셋·폴더 
 
     await new Promise(r => setTimeout(r, 60));
 
-    // 2. 작업 진행 중 삭제·세션 초기화·폴더 변경 모두 409로 안전 차단
-    const [delBusy, resetBusy, folderBusy] = await Promise.all([
+    // 2. 작업 진행 중 삭제·폴더 변경은 409로 안전 차단, 폐지된 reset-session은 404 반환
+    const [delBusy, folderBusy, resetMissing] = await Promise.all([
       fetch(`${handle.baseUrl}/api/projects/${pid}`, { method: 'DELETE', headers }),
-      fetch(`${handle.baseUrl}/api/projects/${pid}/reset-session`, { method: 'POST', headers }),
       fetch(`${handle.baseUrl}/api/projects/${pid}`, { method: 'PATCH', headers, body: JSON.stringify({ folderPath: dirB }) }),
+      fetch(`${handle.baseUrl}/api/projects/${pid}/reset-session`, { method: 'POST', headers }),
     ]);
     assert.equal(delBusy.status, 409);
-    assert.equal(resetBusy.status, 409);
     assert.equal(folderBusy.status, 409);
+    assert.equal(resetMissing.status, 404);
 
-    // 3. 취소 호출 -> 즉시 취소되고 곧바로 reset-session, 폴더 변경, 삭제 전부 200 성공
+    // 3. 취소 호출 -> 즉시 취소되고 곧바로 폴더 변경, 삭제 전부 200 성공 (reset-session은 계속 404)
     const cancelRes = await fetch(`${handle.baseUrl}/api/projects/${pid}/requests/req-dup-1/cancel`, { method: 'POST', headers });
     assert.equal(cancelRes.status, 200);
     await new Promise(r => setTimeout(r, 80));
 
-    const resetOk = await fetch(`${handle.baseUrl}/api/projects/${pid}/reset-session`, { method: 'POST', headers });
-    assert.equal(resetOk.status, 200);
+    const resetStillMissing = await fetch(`${handle.baseUrl}/api/projects/${pid}/reset-session`, { method: 'POST', headers });
+    assert.equal(resetStillMissing.status, 404);
     const folderOk = await fetch(`${handle.baseUrl}/api/projects/${pid}`, { method: 'PATCH', headers, body: JSON.stringify({ folderPath: dirB }) });
     assert.equal(folderOk.status, 200);
     const delOk = await fetch(`${handle.baseUrl}/api/projects/${pid}`, { method: 'DELETE', headers });
