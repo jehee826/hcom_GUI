@@ -554,9 +554,12 @@ function mapEvent(row: Row): ProjectEventRecord {
 export class ProjectStore {
   private readonly db: DatabaseSync;
   readonly dbPath: string;
+  private readonly maxProjectEvents: number;
+  private readonly eventAppendCounts = new Map<string, number>();
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { maxProjectEvents?: number }) {
     this.dbPath = dbPath;
+    this.maxProjectEvents = Math.max(1, options?.maxProjectEvents ?? 1_000);
     if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA busy_timeout = 5000;');
@@ -1733,6 +1736,14 @@ export class ProjectStore {
       INSERT INTO project_events (project_id, kind, payload_json, created_at)
       VALUES (?, ?, ?, ?)
     `).run(projectId, kind, JSON.stringify(payload), now);
+    const nextCount = (this.eventAppendCounts.get(projectId) ?? 0) + 1;
+    const pruneEvery = Math.min(50, this.maxProjectEvents);
+    if (nextCount >= pruneEvery) {
+      this.eventAppendCounts.set(projectId, 0);
+      this.pruneProjectEvents(projectId);
+    } else {
+      this.eventAppendCounts.set(projectId, nextCount);
+    }
     return {
       seq: Number(result.lastInsertRowid),
       projectId,
@@ -1740,6 +1751,18 @@ export class ProjectStore {
       payload,
       createdAt: now,
     };
+  }
+
+  /** 장기 사용 시 project_events 테이블이 무한히 커지지 않도록 프로젝트당 최신 상한만 유지한다. */
+  pruneProjectEvents(projectId: string): void {
+    const cutoff = this.db.prepare(`
+      SELECT seq FROM project_events
+      WHERE project_id = ?
+      ORDER BY seq DESC
+      LIMIT 1 OFFSET ?
+    `).get(projectId, this.maxProjectEvents) as Row | undefined;
+    if (!cutoff) return;
+    this.db.prepare('DELETE FROM project_events WHERE project_id = ? AND seq <= ?').run(projectId, asNumber(cutoff.seq));
   }
 
   listEvents(projectId: string, afterSeq = 0): ProjectEventRecord[] {
