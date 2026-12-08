@@ -423,6 +423,24 @@ const state = {
   models: FALLBACK_MODELS as ModelCatalog,
   modelsLoading: true,
   diagnostics: null as CliDiagnostics | null,
+  cliUpdates: null as {
+    checkedAt: string;
+    hasUpdates: boolean;
+    updateCount: number;
+    items: Record<'codex' | 'hcom' | 'agy', {
+      key: 'codex' | 'hcom' | 'agy';
+      label: string;
+      installed: boolean;
+      currentVersion: string | null;
+      latestVersion: string | null;
+      updateAvailable: boolean;
+      canSelfUpdate: boolean;
+      updateCommand: string | null;
+      note: string | null;
+      error: string | null;
+    }>;
+  } | null,
+  cliUpdatingKeys: new Set<string>(),
   cliSetupAutoShown: false,
   cliSetupChecking: false,
   usage: null as UsageSnapshot | null,
@@ -6016,7 +6034,10 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   recheckBtn.type = 'button';
   recheckBtn.className = 'btn btn-outline btn-xs';
   recheckBtn.textContent = '다시 확인';
-  recheckBtn.addEventListener('click', () => { void loadDiagnostics(true); });
+  recheckBtn.addEventListener('click', () => {
+    void loadDiagnostics(true);
+    void loadCliUpdates(true);
+  });
   cliActions.append(setupGuideBtn, recheckBtn);
   cliTitleRow.append(cliTitle, cliActions);
   cliGroup.appendChild(cliTitleRow);
@@ -6030,7 +6051,11 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
     loading.textContent = 'CLI 연결 상태를 확인하는 중입니다...';
     cliCard.appendChild(loading);
   } else {
-    for (const [label, check] of [['Codex CLI', diag.codex], ['hcom CLI', diag.hcom], ['Antigravity (agy)', diag.agy]] as const) {
+    for (const [key, label, check] of [
+      ['codex', 'Codex CLI', diag.codex],
+      ['hcom', 'hcom CLI', diag.hcom],
+      ['agy', 'Antigravity (agy)', diag.agy],
+    ] as const) {
       const row = document.createElement('div');
       row.className = 'settings-row';
       const left = document.createElement('div');
@@ -6042,17 +6067,68 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
       name.textContent = label;
       left.append(dot, name);
 
-      const right = document.createElement('span');
-      right.className = 'mono-text truncate';
-      right.style.fontSize = '11.5px';
-      right.style.maxWidth = '280px';
-      right.title = check.path || check.error || check.authReason || '';
-      right.textContent = !check.ok
+      const rightWrap = document.createElement('div');
+      rightWrap.className = 'cli-update-right';
+
+      const verSpan = document.createElement('span');
+      verSpan.className = 'mono-text truncate';
+      verSpan.style.fontSize = '11.5px';
+      verSpan.style.maxWidth = '220px';
+      verSpan.title = check.path || check.error || check.authReason || '';
+      verSpan.textContent = !check.ok
         ? (check.error || '미설치')
         : (check.authenticated === false
           ? (check.authReason || '로그인 필요')
           : (check.version || '연결됨'));
-      row.append(left, right);
+      rightWrap.appendChild(verSpan);
+
+      const upd = state.cliUpdates?.items?.[key];
+      if (check.ok && upd?.updateAvailable && upd.latestVersion) {
+        const pill = document.createElement('span');
+        pill.className = 'cli-update-pill';
+        pill.textContent = `→ v${upd.latestVersion}`;
+        rightWrap.appendChild(pill);
+
+        if (upd.canSelfUpdate) {
+          const updating = state.cliUpdatingKeys.has(key);
+          const updBtn = document.createElement('button');
+          updBtn.type = 'button';
+          updBtn.className = 'btn btn-primary btn-xs';
+          updBtn.disabled = updating;
+          updBtn.textContent = updating ? '업데이트 중...' : '업데이트';
+          updBtn.addEventListener('click', () => { void handleRunCliUpdate(key, label); });
+          rightWrap.appendChild(updBtn);
+        } else if (upd.updateCommand) {
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'btn btn-outline btn-xs';
+          copyBtn.title = upd.note || upd.updateCommand;
+          copyBtn.textContent = '명령 복사';
+          copyBtn.addEventListener('click', () => {
+            void navigator.clipboard?.writeText(upd.updateCommand!).then(() => {
+              showNotice(`${label} 업데이트 명령을 복사했습니다: ${upd.updateCommand}`, false, 2600);
+            });
+          });
+          rightWrap.appendChild(copyBtn);
+        }
+      } else if (check.ok && upd?.note) {
+        const noteSpan = document.createElement('span');
+        noteSpan.className = 'cli-update-note';
+        noteSpan.textContent = upd.note;
+        rightWrap.appendChild(noteSpan);
+        if (upd.canSelfUpdate) {
+          const updating = state.cliUpdatingKeys.has(key);
+          const checkBtn = document.createElement('button');
+          checkBtn.type = 'button';
+          checkBtn.className = 'btn btn-outline btn-xs';
+          checkBtn.disabled = updating;
+          checkBtn.textContent = updating ? '확인 중...' : '업데이트 확인';
+          checkBtn.addEventListener('click', () => { void handleRunCliUpdate(key, label); });
+          rightWrap.appendChild(checkBtn);
+        }
+      }
+
+      row.append(left, rightWrap);
       cliCard.appendChild(row);
     }
   }
@@ -7571,6 +7647,7 @@ function bindEvents(): void {
     renderSettingsModal();
     openModal('settingsModal');
     void loadDiagnostics(false);
+    void loadCliUpdates(false);
   });
   el<HTMLButtonElement>('cliSetupRecheckBtn').addEventListener('click', () => {
     void loadDiagnostics(true);
@@ -7664,9 +7741,56 @@ function bindEvents(): void {
       renderSettingsModal();
       openModal('settingsModal');
       void loadDiagnostics(false);
+      void loadCliUpdates(false);
     }
   });
   el<HTMLDivElement>('projectList').addEventListener('scroll', () => { closeContextMenu(); }, { passive: true });
+}
+
+function renderSettingsUpdateBadge(): void {
+  const badge = document.getElementById('settingsUpdateBadge');
+  const btn = document.getElementById('settingsBtn');
+  const count = state.cliUpdates?.updateCount ?? 0;
+  const hasUpdates = Boolean(state.cliUpdates?.hasUpdates && count > 0);
+  badge?.classList.toggle('hidden', !hasUpdates);
+  if (btn) {
+    btn.title = hasUpdates ? `설정 (Ctrl+,) · CLI 업데이트 ${count}건 있음` : '설정 (Ctrl+,)';
+  }
+}
+
+async function loadCliUpdates(refresh = false): Promise<void> {
+  try {
+    const data = await api<NonNullable<typeof state.cliUpdates>>(`/api/cli-updates${refresh ? '?refresh=1' : ''}`);
+    state.cliUpdates = data;
+    renderSettingsUpdateBadge();
+    const modal = document.getElementById('settingsModal');
+    if (modal && !modal.classList.contains('hidden')) {
+      renderSettingsModal();
+    }
+  } catch {}
+}
+
+async function handleRunCliUpdate(key: 'codex' | 'hcom' | 'agy', label: string): Promise<void> {
+  if (state.cliUpdatingKeys.has(key)) return;
+  state.cliUpdatingKeys.add(key);
+  renderSettingsModal();
+  try {
+    const res = await api<{ ok: boolean; message: string; updates?: NonNullable<typeof state.cliUpdates> }>(
+      `/api/cli-updates/${encodeURIComponent(key)}/update`,
+      { method: 'POST' },
+    );
+    if (res.updates) {
+      state.cliUpdates = res.updates;
+      renderSettingsUpdateBadge();
+    }
+    await loadDiagnostics(true);
+    showNotice(res.message || `${label} 업데이트 완료`, !res.ok, 3500);
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error), true, 4000);
+  } finally {
+    state.cliUpdatingKeys.delete(key);
+    renderSettingsModal();
+  }
 }
 
 async function bootstrap(): Promise<void> {
@@ -7698,6 +7822,7 @@ async function bootstrap(): Promise<void> {
     renderAll();
   }
   void loadDiagnostics(false);
+  void loadCliUpdates(false);
   void loadModels(false);
   void loadUsage(false);
   window.setInterval(() => {
