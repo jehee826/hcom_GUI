@@ -1228,8 +1228,49 @@ function openModelEffortPopover(config: {
  * 100% XSS-safe Lightweight Markdown + Codex-style Code Block Renderer
  * ========================================================================== */
 
+function splitTrailingUrlPunctuation(rawUrl: string): { url: string; trailing: string } {
+  let url = rawUrl;
+  let trailing = '';
+  while (url.length > 0) {
+    const last = url[url.length - 1]!;
+    if (last === ')') {
+      const opens = (url.match(/\(/g) ?? []).length;
+      const closes = (url.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        url = url.slice(0, -1);
+        trailing = last + trailing;
+        continue;
+      }
+      break;
+    }
+    if ('.,;:!?]\'">}'.includes(last)) {
+      url = url.slice(0, -1);
+      trailing = last + trailing;
+      continue;
+    }
+    break;
+  }
+  return { url, trailing };
+}
+
+function createSafeExternalLink(href: string, label: string): HTMLAnchorElement | null {
+  try {
+    const parsed = new URL(href);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const a = document.createElement('a');
+    a.className = 'md-link';
+    a.href = parsed.toString();
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = label;
+    return a;
+  } catch {
+    return null;
+  }
+}
+
 function appendInlineMarkdown(parent: HTMLElement, text: string): void {
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  const regex = /(`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*]+\*\*|https?:\/\/[^\s<>"'`]+)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
@@ -1237,15 +1278,34 @@ function appendInlineMarkdown(parent: HTMLElement, text: string): void {
       parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
     }
     const token = match[0]!;
-    if (token.startsWith('**') && token.endsWith('**')) {
-      const strong = document.createElement('strong');
-      strong.textContent = token.slice(2, -2);
-      parent.appendChild(strong);
-    } else if (token.startsWith('`') && token.endsWith('`')) {
+    if (token.startsWith('`') && token.endsWith('`')) {
       const code = document.createElement('code');
       code.className = 'md-inline-code';
       code.textContent = token.slice(1, -1);
       parent.appendChild(code);
+    } else if (token.startsWith('[') && token.includes('](') && token.endsWith(')')) {
+      const mdLink = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      const anchor = mdLink ? createSafeExternalLink(mdLink[2]!, mdLink[1]!) : null;
+      if (anchor) {
+        parent.appendChild(anchor);
+      } else {
+        parent.appendChild(document.createTextNode(token));
+      }
+    } else if (token.startsWith('**') && token.endsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = token.slice(2, -2);
+      parent.appendChild(strong);
+    } else if (/^https?:\/\//i.test(token)) {
+      const { url, trailing } = splitTrailingUrlPunctuation(token);
+      const anchor = createSafeExternalLink(url, url);
+      if (anchor) {
+        parent.appendChild(anchor);
+        if (trailing) parent.appendChild(document.createTextNode(trailing));
+      } else {
+        parent.appendChild(document.createTextNode(token));
+      }
+    } else {
+      parent.appendChild(document.createTextNode(token));
     }
     lastIndex = match.index + token.length;
   }

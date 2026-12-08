@@ -137,6 +137,11 @@ test('HTTP /api/projects/:id/commands 와 /files 엔드포인트 및 웹 자동�
 
     const html = readFileSync(join(process.cwd(), 'src', 'web', 'index.html'), 'utf8');
     assert.ok(html.includes('id="composerAutocomplete"'));
+
+    const appSrc = readFileSync(join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8');
+    assert.ok(appSrc.includes('createSafeExternalLink'));
+    assert.ok(appSrc.includes('splitTrailingUrlPunctuation'));
+    assert.ok(appSrc.includes("a.rel = 'noopener noreferrer'"));
   } finally {
     await srv.close();
     await manager.shutdownAll();
