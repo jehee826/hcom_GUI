@@ -88,7 +88,6 @@ export const EN_DICTIONARY: Readonly<Record<string, string>> = {
   'hcom_gui · 프로젝트 사이드바 토글': 'hcom_gui · Toggle project sidebar',
   '프로젝트 목록 접기/열기 (Ctrl+B)': 'Collapse/expand project list (Ctrl+B)',
   '프로젝트 사이드바 토글': 'Toggle project sidebar',
-  '새 프로젝트 폴더 등록': 'Register new project folder',
   '우측 워커 패널 접기/열기 (Ctrl+Shift+B)': 'Collapse/expand right worker panel (Ctrl+Shift+B)',
   '우측 워커 패널 토글': 'Toggle right worker panel',
   '실시간 남은 사용량': 'Real-time remaining usage',

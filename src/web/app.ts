@@ -7329,7 +7329,6 @@ function bindEvents(): void {
     el<HTMLInputElement>('registerPathInput').focus();
   };
   el<HTMLButtonElement>('quickRegisterRowBtn').addEventListener('click', openRegister);
-  el<HTMLButtonElement>('railRegisterBtn').addEventListener('click', openRegister);
   el<HTMLButtonElement>('emptyRegisterBtn').addEventListener('click', openRegister);
 
   el<HTMLButtonElement>('browseFolderBtn').addEventListener('click', async () => {
