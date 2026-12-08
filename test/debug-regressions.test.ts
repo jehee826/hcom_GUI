@@ -214,17 +214,21 @@ test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 
   };
   walk(rendered);
 
-  // 굵게(**...**) 안의 마크다운 링크, 백틱 URL, 일반 URL 모두 안전한 하이퍼링크(<a class="md-link">)로 변환
+  // 굵게(**...**) 안의 마크다운 링크, 백틱 URL, 일반 URL 변환 및 Codex 내부 지시문(::directive{...}) 숨김
   const linkRendered = fn([
+    '::browser-complete{title="Attempted updated board verification"}',
     '**1 → [게시판](http://127.0.0.1:3000/board/)에 반영했습니다.**',
     '문서: `http://127.0.0.1:8000/docs` 및 https://example.com/test.',
   ].join('\n'));
   const anchors: Array<{ href?: string; textContent?: string }> = [];
+  const allTexts: string[] = [];
   const collectAnchors = (n: StubNode & { href?: string }): void => {
     if (n.tag === 'a') anchors.push({ href: n.href, textContent: n.textContent });
+    if (n.textContent) allTexts.push(n.textContent);
     for (const c of n.children) collectAnchors(c as StubNode & { href?: string });
   };
   collectAnchors(linkRendered);
+  assert.equal(allTexts.join(' ').includes('browser-complete'), false);
   assert.deepEqual(
     anchors.map(a => a.href),
     ['http://127.0.0.1:3000/board/', 'http://127.0.0.1:8000/docs', 'https://example.com/test'],

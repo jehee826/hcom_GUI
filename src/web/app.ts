@@ -1376,6 +1376,12 @@ function renderMarkdownSafe(text: string): HTMLElement {
       continue;
     }
 
+    // Codex 내부 UI 지시문(::browser-complete{title="..."}) 단독 줄은 숨긴다(코드블록 내부 및 일반 텍스트는 영향 없음).
+    if (/^\s*::[a-z][a-z0-9_-]*\{[^}]*\}\s*$/i.test(line)) {
+      i++;
+      continue;
+    }
+
     const heading = line.match(/^(#{1,3})\s+(.+)$/);
     if (heading) {
       const level = heading[1]!.length;
@@ -6342,7 +6348,7 @@ function executeBuiltinSlashCommand(commandName: string, projectId: string): boo
     input.value = '';
     autoResizePromptInput();
     syncComposerSendButton();
-    el<HTMLButtonElement>('codexModelEffortBtn').click();
+    window.setTimeout(() => { el<HTMLButtonElement>('codexModelEffortBtn').click(); }, 0);
     return true;
   }
   if (normalized === 'workers') {
@@ -6507,8 +6513,8 @@ async function handleSendPrompt(): Promise<void> {
   const prompt = input.value.trim();
   if (!prompt) return;
 
-  // 단일 앱 내장 슬래시 명령(/new, /model, /workers, /settings, /usage)은 즉시 로컬 액션으로 실행한다.
-  const directBuiltin = prompt.match(/^\/(new|model|workers|settings|usage)$/i);
+  // 단일 앱 내장 슬래시 명령(/new, /model, /workers, /settings, /usage, /review)은 즉시 로컬 액션으로 실행한다.
+  const directBuiltin = prompt.match(/^\/(new|model|workers|settings|usage|review)$/i);
   if (directBuiltin && executeBuiltinSlashCommand(directBuiltin[1]!, projectId)) {
     return;
   }
