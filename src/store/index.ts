@@ -74,6 +74,7 @@ export interface ProgressLogEntry {
   readonly summary: string;
   readonly detail?: string;
   readonly eventId?: number;
+  readonly workerId?: string;
 }
 
 export interface ProjectRecord {
