@@ -119,6 +119,7 @@ export interface ProjectManagerOptions {
   readonly workerStallRecoveryMs?: number;
   readonly workerIdleProbeMs?: number;
   readonly workerFrozenRecheckMs?: number;
+  readonly agyWorkerMode?: 'native' | 'hcom';
   readonly maxDelegationRounds?: number;
   readonly git?: GitInspector;
   readonly createCodex?: (options: SessionOptions) => Promise<CodexClient>;
@@ -190,6 +191,7 @@ interface PendingDelegation {
   readonly target: Participant;
   readonly receipt: Receipt;
   readonly toolName: string;
+  readonly nativeAgy?: boolean;
 }
 
 interface PendingUserQuestion {
@@ -254,6 +256,7 @@ interface ProjectRuntime {
   readonly launches: Map<string, WorkerLaunch>;
   readonly bindings: Map<string, WorkerBinding>;
   readonly workerVerifiedReadyAt: Map<string, number>;
+  readonly nativeAgyWorkers: Map<string, { client: CodexClient; cwd: string; permissionMode: WorkerPermissionMode }>;
   readonly events: HcomEvent[];
   readonly eventWaiters: Set<() => void>;
   participantsCache?: { items: ActiveParticipant[]; cachedAt: number };
@@ -329,6 +332,8 @@ export class ProjectManager {
   private storeClosed = false;
   private readonly options: ProjectManagerOptions;
   private readonly agyCommand: string;
+  private readonly agyWorkerMode: 'native' | 'hcom';
+  private nativeAgyEventSeq = 1;
   private readonly git: GitInspector;
   private readonly createCodex: (options: SessionOptions) => Promise<CodexClient>;
   private readonly createAgyOrchestrator: (options: AgyOrchestratorOptions) => Promise<CodexClient>;
@@ -348,6 +353,7 @@ export class ProjectManager {
     this.store = options.store ?? new ProjectStore(join(options.dataDir, 'state.sqlite'));
     this.options = options;
     this.agyCommand = options.agyCommand ?? resolveExecutable(undefined, 'agy', defaultAgyCandidates()) ?? 'agy';
+    this.agyWorkerMode = options.agyWorkerMode ?? (options.createHcom ? 'hcom' : 'native');
     this.git = options.git ?? defaultGitInspector;
     this.createCodex = options.createCodex ?? (sessionOptions => CodexSession.connect(sessionOptions));
     this.createAgyOrchestrator = options.createAgyOrchestrator ?? (agyOptions => AgyOrchestratorSession.connect(agyOptions));
@@ -864,7 +870,7 @@ export class ProjectManager {
     let persistedProgress: ProgressLogEntry[] = [];
     let transcript: unknown = [];
     let terminal: { ready: boolean; blocked: boolean; status: string; lines: string[] } | null = null;
-    if (worker.hcomName) {
+    if (worker.hcomName && !this.usesNativeAgyWorker(worker)) {
       const runtime = this.runtimes.get(projectId) ?? await this.ensureRuntime(projectId, false);
       const [transcriptRes, termRes, participants, rawEvents] = await Promise.all([
         runtime.hcom.readTranscript ? runtime.hcom.readTranscript(worker.hcomName, last).catch(() => []) : Promise.resolve([]),
@@ -1242,6 +1248,158 @@ export class ProjectManager {
     });
   }
 
+  private usesNativeAgyWorker(worker: Pick<WorkerRecord, 'aiEngine'>): boolean {
+    return this.agyWorkerMode === 'native' && worker.aiEngine === 'agy';
+  }
+
+  private nextNativeEventId(): number {
+    this.nativeAgyEventSeq = (this.nativeAgyEventSeq % 900) + 1;
+    return Date.now() * 1000 + this.nativeAgyEventSeq;
+  }
+
+  private handleNativeAgyWorkerProgress(
+    projectId: string,
+    runtime: ProjectRuntime,
+    workerId: string,
+    event: Progress,
+  ): void {
+    const method = event.method;
+    const params = event.params;
+    const now = new Date().toISOString();
+    let entry: ProgressLogEntry | null = null;
+    let mergeSameKind = false;
+
+    if (method === 'item/started' || method === 'item/completed') {
+      const item = params.item && typeof params.item === 'object' && !Array.isArray(params.item)
+        ? params.item as Record<string, unknown>
+        : undefined;
+      if (item) {
+        const formatted = formatCodexItemProgress(method, item, now);
+        if (formatted) entry = { ...formatted, source: 'worker', workerId };
+      }
+    } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      const cleaned = delta.replace(/\s+/g, ' ').trim();
+      if (cleaned) {
+        entry = { ts: now, source: 'worker', workerId, kind: 'reasoning', summary: cleaned.slice(0, 120), detail: delta };
+        mergeSameKind = true;
+      }
+    } else if (method === 'item/commandExecution/outputDelta') {
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      const line = delta.split('\n').map(s => s.trim()).filter(Boolean).at(-1);
+      if (line) {
+        entry = { ts: now, source: 'worker', workerId, kind: 'command_output', summary: line.slice(0, 120), detail: delta };
+        mergeSameKind = true;
+      }
+    } else if (method === 'item/agentMessage/delta') {
+      const delta = typeof params.delta === 'string' ? params.delta : '';
+      const line = delta.split('\n').map(s => s.trim()).filter(Boolean).at(-1);
+      if (line) {
+        entry = { ts: now, source: 'worker', workerId, kind: 'answer_streaming', summary: line.slice(0, 120), detail: delta };
+        mergeSameKind = true;
+      }
+    }
+
+    if (!entry) return;
+    this.pushWorkerProgress(projectId, workerId, entry);
+    if (runtime.activeRequest) {
+      this.pushRequestProgress(projectId, runtime.activeRequest.requestId, entry, mergeSameKind);
+    }
+  }
+
+  private async closeNativeAgyWorkerClient(runtime: ProjectRuntime, workerId: string): Promise<void> {
+    const existing = runtime.nativeAgyWorkers.get(workerId);
+    if (!existing) return;
+    runtime.nativeAgyWorkers.delete(workerId);
+    await existing.client.close().catch(() => {});
+  }
+
+  private async ensureNativeAgyWorkerClient(
+    projectId: string,
+    runtime: ProjectRuntime,
+    worker: WorkerRecord,
+  ): Promise<CodexClient> {
+    const existing = runtime.nativeAgyWorkers.get(worker.workerId);
+    if (
+      existing
+      && existing.client.isAlive?.() !== false
+      && normalizePathKey(existing.cwd) === normalizePathKey(worker.cwd)
+      && existing.permissionMode === worker.permissionMode
+    ) {
+      existing.client.setRuntimeConfig?.({
+        model: worker.model ?? null,
+        effort: worker.reasoningEffort ?? null,
+        sandbox: worker.permissionMode === 'read-only' ? 'read-only' : 'danger-full-access',
+      });
+      return existing.client;
+    }
+
+    await this.closeNativeAgyWorkerClient(runtime, worker.workerId);
+    const project = this.requireProject(projectId);
+    const settingsPath = this.workerSettingsPathFor(projectId, worker);
+    await mkdir(project.hcomDir, { recursive: true });
+    await this.writeWorkerSettingsFile(projectId, settingsPath, [worker.cwd], worker.permissionMode);
+
+    const client = await this.createAgyOrchestrator({
+      command: this.agyCommand,
+      cwd: worker.cwd,
+      settingsPath,
+      model: worker.model ?? undefined,
+      effort: worker.reasoningEffort ?? undefined,
+      sandbox: worker.permissionMode === 'read-only' ? 'read-only' : 'danger-full-access',
+      env: this.options.env ?? process.env,
+      hcomDir: project.hcomDir,
+      onProgress: event => this.handleNativeAgyWorkerProgress(projectId, runtime, worker.workerId, event),
+    });
+
+    try {
+      if (worker.conversationId && !isPendingAgyThreadId(worker.conversationId)) {
+        await client.resumeThread(worker.conversationId);
+      } else {
+        await client.startThread();
+      }
+    } catch (error) {
+      await client.close().catch(() => {});
+      throw error;
+    }
+
+    runtime.nativeAgyWorkers.set(worker.workerId, {
+      client,
+      cwd: worker.cwd,
+      permissionMode: worker.permissionMode,
+    });
+    return client;
+  }
+
+  private async runNativeAgyWorkerTurn(
+    projectId: string,
+    runtime: ProjectRuntime,
+    worker: WorkerRecord,
+    prompt: string,
+    signal?: AbortSignal,
+  ): Promise<{ replyText: string; conversationId: string | null }> {
+    const client = await this.ensureNativeAgyWorkerClient(projectId, runtime, worker);
+    const turn = await client.runTurn({ text: prompt }, signal);
+    const realConvId = turn.threadId && !isPendingAgyThreadId(turn.threadId) ? turn.threadId : null;
+    if (realConvId && realConvId !== worker.conversationId) {
+      this.assertConversationUnowned(projectId, worker.workerId, realConvId);
+      this.store.updateWorker(projectId, worker.workerId, { conversationId: realConvId });
+    }
+    if (turn.status !== 'completed' && !turn.finalText?.trim()) {
+      throw new Error(turn.reason || `Antigravity 워커(${worker.name}) 실행 실패`);
+    }
+    const replyText = (turn.finalText ?? '').trim() || '(작업 완료)';
+    this.pushWorkerProgress(projectId, worker.workerId, {
+      ts: new Date().toISOString(),
+      source: 'worker',
+      workerId: worker.workerId,
+      kind: 'message',
+      summary: `회신 전송: ${replyText.replace(/\s+/g, ' ').slice(0, 120)}`,
+      detail: replyText,
+    });
+    return { replyText, conversationId: realConvId ?? worker.conversationId ?? null };
+  }
+
   async startWorker(projectId: string, workerId: string): Promise<WorkerRecord> {
     this.requireProject(projectId);
     this.assertWorkerBelongsToProject(projectId, workerId);
@@ -1249,8 +1407,26 @@ export class ProjectManager {
       const runtime = await this.ensureRuntime(projectId);
       let worker = this.assertWorkerBelongsToProject(projectId, workerId);
 
+      // Antigravity 워커는 Windows ConPTY TUI 충돌을 원천 차단하기 위해 stream-json(--print --resume)으로 직접 실행한다.
+      if (this.usesNativeAgyWorker(worker)) {
+        if (worker.hcomName && !worker.hcomName.startsWith('agy-')) {
+          await runtime.hcom.stopWorkerByName(worker.hcomName, worker.conversationId ?? undefined, null).catch(() => {});
+        }
+        await this.ensureNativeAgyWorkerClient(projectId, runtime, worker);
+        const hcomLabel = worker.hcomName && worker.hcomName.startsWith('agy-')
+          ? worker.hcomName
+          : `agy-${workerId.slice(0, 6)}`;
+        const updated = this.store.updateWorker(projectId, workerId, {
+          hcomName: hcomLabel,
+          status: 'ready',
+          lastError: null,
+        });
+        this.emitEvent(projectId, 'worker.started', { workerId, hcomName: hcomLabel, conversationId: updated.conversationId });
+        return updated;
+      }
+
       // 이미 살아 있는 프로세스인지 hcom 목록과 대조한다.
-      if (worker.hcomName) {
+      if (worker.hcomName && !this.usesNativeAgyWorker(worker)) {
         const active = (await runtime.hcom.listParticipants()).find(item => item.name === worker.hcomName);
         if (active) {
           if (active.processBound && normalizePathKey(active.directory) === normalizePathKey(worker.cwd)
@@ -1395,7 +1571,12 @@ export class ProjectManager {
       const binding = runtime.bindings.get(workerId);
       const launch = runtime.launches.get(workerId);
 
-      if (binding) {
+      await this.closeNativeAgyWorkerClient(runtime, workerId);
+      if (this.usesNativeAgyWorker(worker)) {
+        if (worker.hcomName && !worker.hcomName.startsWith('agy-')) {
+          await runtime.hcom.stopWorkerByName(worker.hcomName, worker.conversationId ?? undefined, null).catch(() => {});
+        }
+      } else if (binding) {
         try {
           await runtime.hcom.stopWorker(binding);
         } catch (stopErr) {
@@ -1809,6 +1990,70 @@ export class ProjectManager {
         const worker = this.assertWorkerBelongsToProject(projectId, workerId);
         const beforeWorkStats = await captureWorkingTreeStatsAsync(worker.cwd);
         if (this.storeClosed || runtime?.activeRequest?.abortController.signal.aborted) throw new RequestCancelledError();
+
+        if (this.usesNativeAgyWorker(worker)) {
+          const readyWorker = await this.startWorker(projectId, workerId);
+          if (abortController.signal.aborted || this.store.getRequest(projectId, requestId)?.status === 'cancelled') {
+            throw new RequestCancelledError();
+          }
+          const reqEventId = this.nextNativeEventId();
+          this.store.updateWorker(projectId, workerId, { status: 'working', lastError: null });
+          this.emitEvent(projectId, 'worker.status', { workerId, status: 'working' });
+          const delegation = this.store.createDelegation({
+            projectId,
+            requestId,
+            workerId,
+            round: 1,
+            toolCallId: `direct:${requestId}`,
+            requestEventId: reqEventId,
+            prompt,
+          });
+          this.store.updateRequest(projectId, requestId, { status: 'worker_working', round: 1 });
+          this.emitEvent(projectId, 'request.worker_working', {
+            requestId,
+            round: 1,
+            workerId,
+            workerName: readyWorker.name,
+            requestEventId: reqEventId,
+          });
+
+          const { replyText } = await this.runNativeAgyWorkerTurn(
+            projectId,
+            runtime,
+            readyWorker,
+            prompt,
+            abortController.signal,
+          );
+          const summaryText = summarizeWorkerReplyForCodex(replyText);
+          const replyEventId = this.nextNativeEventId();
+          const claimed = this.store.claimDelegationReply(projectId, delegation.delegationId, replyEventId, replyText, summaryText);
+          if (!claimed.claimed) {
+            return this.store.getRequest(projectId, requestId)!;
+          }
+          this.store.updateDelegation(projectId, delegation.delegationId, { status: 'reviewed', reviewedAt: new Date().toISOString() });
+          this.store.updateWorker(projectId, workerId, { status: 'ready', lastError: null });
+          this.emitEvent(projectId, 'worker.status', { workerId, status: 'ready' });
+          const progressSummary = this.snapshotRequestProgress(projectId, requestId);
+          const fileChanges = await this.collectRequestFileChanges(readyWorker.cwd, beforeWorkStats, progressSummary);
+          const finalRecord = this.store.updateRequest(projectId, requestId, {
+            status: 'completed',
+            pendingApproval: null,
+            progressSummary,
+            fileChanges,
+            finalText: replyText,
+            error: null,
+          });
+          const gitSnap = this.git.readSnapshot(readyWorker.cwd);
+          this.store.updateHandoff(projectId, {
+            branchStatus: gitSnap.branchStatus,
+            commitStatus: gitSnap.commitStatus,
+            lastWorkerReport: replyText,
+          });
+          this.emitEvent(projectId, 'handoff.updated', { requestId });
+          this.emitEvent(projectId, 'request.finished', { requestId, status: 'completed', finalText: replyText });
+          return finalRecord;
+        }
+
         const readyWorker = await this.ensureWorkerLiveForSend(projectId, runtime, worker);
         if (abortController.signal.aborted || this.store.getRequest(projectId, requestId)?.status === 'cancelled') {
           throw new RequestCancelledError();
@@ -2304,7 +2549,8 @@ export class ProjectManager {
           });
         }
 
-        const sender = await this.ensureCodexParticipant(projectId, runtime);
+        const hasHcomPending = pendings.some(p => !p.nativeAgy);
+        const sender = hasHcomPending ? await this.ensureCodexParticipant(projectId, runtime) : undefined;
         type BatchItemResult =
           | {
             kind: 'replied';
@@ -2324,10 +2570,39 @@ export class ProjectManager {
 
         const settled = await Promise.allSettled(pendings.map(async (pending): Promise<BatchItemResult> => {
           try {
+            if (pending.nativeAgy) {
+              const { replyText, conversationId } = await this.runNativeAgyWorkerTurn(
+                projectId,
+                runtime!,
+                pending.worker,
+                pending.delegation.prompt,
+                abortController.signal,
+              );
+              const summaryText = summarizeWorkerReplyForCodex(replyText);
+              const replyEventId = this.nextNativeEventId();
+              const claimed = this.store.claimDelegationReply(projectId, pending.delegation.delegationId, replyEventId, replyText, summaryText);
+              if (!claimed.claimed) {
+                return { kind: 'replied', claimed: false, pending, replyText, summaryText, delegation: claimed.delegation };
+              }
+              this.store.updateWorker(projectId, pending.worker.workerId, { status: 'ready', lastError: null });
+              this.emitEvent(projectId, 'worker.status', { workerId: pending.worker.workerId, status: 'ready' });
+              this.emitEvent(projectId, 'request.worker_working', {
+                requestId,
+                round: active!.round,
+                workerId: pending.worker.workerId,
+                workerName: pending.worker.name,
+                replyEventId,
+                replyText,
+                summaryText,
+                conversationId: conversationId ?? '',
+              });
+              return { kind: 'replied', claimed: true, pending, replyText, summaryText, delegation: claimed.delegation };
+            }
+
             const reply = await this.waitForWorkerReply(
               projectId,
               runtime!,
-              sender,
+              sender!,
               pending.target,
               pending.receipt.eventId,
               abortController.signal,
@@ -2485,7 +2760,9 @@ export class ProjectManager {
     await Promise.allSettled([
       stopFollow ? stopFollow() : Promise.resolve(),
       runtime.codex ? runtime.codex.close() : Promise.resolve(),
+      ...[...runtime.nativeAgyWorkers.values()].map(entry => entry.client.close()),
     ]);
+    runtime.nativeAgyWorkers.clear();
   }
 
   async detachAll(): Promise<void> {
@@ -2626,6 +2903,7 @@ export class ProjectManager {
         launches: new Map(),
         bindings: new Map(),
         workerVerifiedReadyAt: new Map(),
+        nativeAgyWorkers: new Map(),
         events: [],
         eventWaiters: new Set(),
         reconciled: false,
@@ -2790,6 +3068,18 @@ export class ProjectManager {
     const active = await runtime.hcom.listParticipants();
     const workers = this.store.listWorkers(projectId);
     for (const worker of workers) {
+      if (this.usesNativeAgyWorker(worker)) {
+        if (worker.hcomName && !worker.hcomName.startsWith('agy-')) {
+          const legacy = active.find(item => item.name === worker.hcomName);
+          if (legacy) {
+            await runtime.hcom.stopWorkerByName(legacy.name, legacy.sessionId || undefined, null).catch(() => {});
+          }
+        }
+        if (!runtime.nativeAgyWorkers.has(worker.workerId) && worker.status !== 'stopped') {
+          this.store.updateWorker(projectId, worker.workerId, { status: 'stopped', lastError: null });
+        }
+        continue;
+      }
       if (!worker.hcomName) continue;
       const found = active.find(item => item.name === worker.hcomName);
       if (found) {
@@ -2857,6 +3147,7 @@ export class ProjectManager {
     const active = await runtime.hcom.listParticipants().catch(() => undefined);
     if (!active) return;
     for (const worker of this.store.listWorkers(projectId)) {
+      if (this.usesNativeAgyWorker(worker)) continue;
       if (!worker.hcomName) continue;
       const found = active.find(item => item.name === worker.hcomName);
       if (found) {
@@ -3561,6 +3852,52 @@ export class ProjectManager {
 
       active.delegatingWorkerIds.add(workerId);
       try {
+        if (this.usesNativeAgyWorker(worker)) {
+          let readyWorker: WorkerRecord;
+          try {
+            readyWorker = await this.startWorker(projectId, workerId);
+          } catch (startErr) {
+            const msg = startErr instanceof Error ? startErr.message : String(startErr);
+            return {
+              success: false,
+              contentItems: [{ type: 'inputText', text: `워커(${worker.name}) 시작 실패: ${msg}. 오케스트레이터가 직접 처리하거나 다른 워커에 위임할 수 있습니다.` }],
+            };
+          }
+          const reqEventId = this.nextNativeEventId();
+          const workerLabel = readyWorker.hcomName ?? `agy-${workerId.slice(0, 6)}`;
+          const target: Participant = {
+            projectId,
+            name: workerLabel,
+            sessionId: readyWorker.conversationId ?? '',
+            tool: readyWorker.aiEngine,
+            status: readyWorker.status,
+          };
+          this.store.updateWorker(projectId, readyWorker.workerId, { status: 'working', lastError: null });
+          this.emitEvent(projectId, 'worker.status', { workerId: readyWorker.workerId, status: 'working' });
+          const delegation = this.store.createDelegation({
+            projectId,
+            requestId: active.requestId,
+            workerId: readyWorker.workerId,
+            round: nextRound,
+            toolCallId: callId,
+            requestEventId: reqEventId,
+            prompt: task,
+          });
+          const receipt: Receipt = { eventId: reqEventId, deliveredTo: [workerLabel] };
+          active.delegations.push({ delegation, worker: readyWorker, target, receipt, toolName: tool, nativeAgy: true });
+          this.emitEvent(projectId, 'request.worker_working', {
+            requestId: active.requestId,
+            round: nextRound,
+            workerId: readyWorker.workerId,
+            workerName: readyWorker.name,
+            requestEventId: reqEventId,
+          });
+          return {
+            success: true,
+            contentItems: [{ type: 'inputText', text: `위임 완료 (${readyWorker.name}, ${nextRound}차, #${reqEventId})` }],
+          };
+        }
+
         let readyWorker: WorkerRecord;
         try {
           readyWorker = await this.ensureWorkerLiveForSend(projectId, runtime, worker);
