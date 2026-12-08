@@ -1269,7 +1269,7 @@ function createSafeExternalLink(href: string, label: string): HTMLAnchorElement 
   }
 }
 
-function appendInlineMarkdown(parent: HTMLElement, text: string): void {
+function appendInlineMarkdown(parent: HTMLElement, text: string, depth = 0): void {
   const regex = /(`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*]+\*\*|https?:\/\/[^\s<>"'`]+)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -1279,10 +1279,21 @@ function appendInlineMarkdown(parent: HTMLElement, text: string): void {
     }
     const token = match[0]!;
     if (token.startsWith('`') && token.endsWith('`')) {
+      const inner = token.slice(1, -1);
       const code = document.createElement('code');
       code.className = 'md-inline-code';
-      code.textContent = token.slice(1, -1);
-      parent.appendChild(code);
+      code.textContent = inner;
+      if (/^https?:\/\/\S+$/i.test(inner.trim())) {
+        const anchor = createSafeExternalLink(inner.trim(), '');
+        if (anchor) {
+          anchor.appendChild(code);
+          parent.appendChild(anchor);
+        } else {
+          parent.appendChild(code);
+        }
+      } else {
+        parent.appendChild(code);
+      }
     } else if (token.startsWith('[') && token.includes('](') && token.endsWith(')')) {
       const mdLink = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
       const anchor = mdLink ? createSafeExternalLink(mdLink[2]!, mdLink[1]!) : null;
@@ -1293,7 +1304,12 @@ function appendInlineMarkdown(parent: HTMLElement, text: string): void {
       }
     } else if (token.startsWith('**') && token.endsWith('**')) {
       const strong = document.createElement('strong');
-      strong.textContent = token.slice(2, -2);
+      const inner = token.slice(2, -2);
+      if (depth < 3) {
+        appendInlineMarkdown(strong, inner, depth + 1);
+      } else {
+        strong.textContent = inner;
+      }
       parent.appendChild(strong);
     } else if (/^https?:\/\//i.test(token)) {
       const { url, trailing } = splitTrailingUrlPunctuation(token);
@@ -1356,6 +1372,12 @@ function renderMarkdownSafe(text: string): HTMLElement {
     }
 
     if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // Codex 내부 UI 지시문(::browser-complete{title="..."}) 단독 줄은 숨긴다(코드블록 내부 및 일반 텍스트는 영향 없음).
+    if (/^\s*::[a-z][a-z0-9_-]*\{[^}]*\}\s*$/i.test(line)) {
       i++;
       continue;
     }
@@ -6326,7 +6348,7 @@ function executeBuiltinSlashCommand(commandName: string, projectId: string): boo
     input.value = '';
     autoResizePromptInput();
     syncComposerSendButton();
-    el<HTMLButtonElement>('codexModelEffortBtn').click();
+    window.setTimeout(() => { el<HTMLButtonElement>('codexModelEffortBtn').click(); }, 0);
     return true;
   }
   if (normalized === 'workers') {
@@ -6491,8 +6513,8 @@ async function handleSendPrompt(): Promise<void> {
   const prompt = input.value.trim();
   if (!prompt) return;
 
-  // 단일 앱 내장 슬래시 명령(/new, /model, /workers, /settings, /usage)은 즉시 로컬 액션으로 실행한다.
-  const directBuiltin = prompt.match(/^\/(new|model|workers|settings|usage)$/i);
+  // 단일 앱 내장 슬래시 명령(/new, /model, /workers, /settings, /usage, /review)은 즉시 로컬 액션으로 실행한다.
+  const directBuiltin = prompt.match(/^\/(new|model|workers|settings|usage|review)$/i);
   if (directBuiltin && executeBuiltinSlashCommand(directBuiltin[1]!, projectId)) {
     return;
   }

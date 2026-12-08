@@ -142,7 +142,7 @@ test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 
   assert.deepEqual(missingIds, []);
 
   // dist/ 빌드 유무와 무관하게 src/web/app.ts 에서 마크다운 렌더러를 추출해 경량 DOM 스텁에서 실행
-  const startIdx = appTs.indexOf('function appendInlineMarkdown(');
+  const startIdx = appTs.indexOf('function splitTrailingUrlPunctuation(');
   const endIdx = appTs.indexOf('function renderDiagnostics(');
   assert.ok(startIdx >= 0 && endIdx > startIdx, 'src/web/app.ts 에서 마크다운 렌더러를 찾을 수 있어야 합니다.');
   const snippet = stripTypeScriptTypes(appTs.slice(startIdx, endIdx), { mode: 'strip' });
@@ -180,6 +180,7 @@ test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 
     return node;
   };
   const sandbox = {
+    URL,
     document: {
       createElement: (tag: string) => makeNode(tag),
       createTextNode: (t: string) => makeNode('#text', t),
@@ -212,6 +213,26 @@ test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 
     for (const c of n.children) walk(c);
   };
   walk(rendered);
+
+  // 굵게(**...**) 안의 마크다운 링크, 백틱 URL, 일반 URL 변환 및 Codex 내부 지시문(::directive{...}) 숨김
+  const linkRendered = fn([
+    '::browser-complete{title="Attempted updated board verification"}',
+    '**1 → [게시판](http://127.0.0.1:3000/board/)에 반영했습니다.**',
+    '문서: `http://127.0.0.1:8000/docs` 및 https://example.com/test.',
+  ].join('\n'));
+  const anchors: Array<{ href?: string; textContent?: string }> = [];
+  const allTexts: string[] = [];
+  const collectAnchors = (n: StubNode & { href?: string }): void => {
+    if (n.tag === 'a') anchors.push({ href: n.href, textContent: n.textContent });
+    if (n.textContent) allTexts.push(n.textContent);
+    for (const c of n.children) collectAnchors(c as StubNode & { href?: string });
+  };
+  collectAnchors(linkRendered);
+  assert.equal(allTexts.join(' ').includes('browser-complete'), false);
+  assert.deepEqual(
+    anchors.map(a => a.href),
+    ['http://127.0.0.1:3000/board/', 'http://127.0.0.1:8000/docs', 'https://example.com/test'],
+  );
 
   assert.ok(allClasses.some(c => c.includes('md-h1')), 'md-h1 클래스가 생성되어야 합니다.');
   assert.ok(allClasses.some(c => c.includes('md-h2')), 'md-h2 클래스가 생성되어야 합니다.');
