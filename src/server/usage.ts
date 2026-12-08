@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { defaultAgyCandidates, defaultCodexCandidates, resolveExecutableAsync } from './diagnostics.ts';
+import { killProcessTree } from '../process-tree.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -181,7 +182,7 @@ async function fetchCodexRateLimitsLive(codexCommand?: string, timeoutMs = 8000)
       clearTimeout(globalTimer);
       rl.close();
       try { child.stdin.end(); } catch {}
-      try { child.kill(); } catch {}
+      killProcessTree(child);
       resolve(snapshot);
     };
 
@@ -470,7 +471,7 @@ export function buildProvidersFromCodexSnapshot(codex: CodexRateLimitsSnapshot):
 
 export function createUsageLoader(
   codexCommand?: string,
-  ttlMs = 30_000,
+  ttlMs = 120_000,
 ): (refresh?: boolean) => Promise<LoadedUsageData> {
   let cache: { data: LoadedUsageData; expiresAt: number } | undefined;
   let inflight: Promise<LoadedUsageData> | undefined;

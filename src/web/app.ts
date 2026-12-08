@@ -6816,9 +6816,6 @@ async function bootstrap(): Promise<void> {
   window.setInterval(() => {
     if (!document.hidden) tickLiveElapsedTimers();
   }, 1000);
-  window.setInterval(() => {
-    if (!document.hidden) void loadUsage(false);
-  }, 300_000);
 }
 
 void bootstrap();
