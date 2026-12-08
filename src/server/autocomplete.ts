@@ -26,7 +26,6 @@ const BUILTIN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
   { name: 'fast', description: '워커 위임 없이 오케스트레이터 단독으로 빠르게 처리', source: 'builtin' },
   { name: 'review', description: '현재 작업트리 변경 사항(git diff) 코드 리뷰 요청', source: 'builtin' },
   { name: 'compact', description: '현재 대화 맥락을 핵심 요약으로 압축해 새 세션으로 인계', source: 'builtin' },
-  { name: 'new', description: '새 대화 시작 (현재 프로젝트 오케스트레이터 세션 초기화)', source: 'builtin' },
   { name: 'model', description: '모델 및 추론 강도 선택 열기', source: 'builtin' },
   { name: 'workers', description: '새 워커 추가 창 열기', source: 'builtin' },
   { name: 'settings', description: '프로젝트 · CLI 설정 창 열기', source: 'builtin' },
