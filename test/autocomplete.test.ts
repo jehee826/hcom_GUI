@@ -38,7 +38,7 @@ test('parseSkillFrontmatter와 listProjectSlashCommands는 내장 명령 및 프
 
   try {
     const items = await listProjectSlashCommands(projDir, 'codex', { homeDir: fakeHome, refresh: true });
-    assert.ok(items.some(i => i.source === 'builtin' && i.name === 'new'));
+    assert.equal(items.some(i => i.source === 'builtin' && i.name === 'new'), false);
     assert.ok(items.some(i => i.source === 'builtin' && i.name === 'review'));
     const deploy = items.filter(i => i.name === 'deploy-helper');
     assert.equal(deploy.length, 1);
@@ -133,7 +133,7 @@ test('HTTP /api/projects/:id/commands 와 /files 엔드포인트 및 웹 자동�
     assert.ok(cmdJson.commands.some(c => c.name === 'fast' && c.source === 'builtin'));
     assert.ok(cmdJson.commands.some(c => c.name === 'review' && c.source === 'builtin'));
     assert.ok(cmdJson.commands.some(c => c.name === 'compact' && c.source === 'builtin'));
-    assert.ok(cmdJson.commands.some(c => c.name === 'new' && c.source === 'builtin'));
+    assert.equal(cmdJson.commands.some(c => c.name === 'new' && c.source === 'builtin'), false);
 
     // /btw 사이드 질문 API: 메인 requests DB를 오염시키지 않고 독립 응답을 반환한다.
     const btwRes = await fetch(`${srv.baseUrl}/api/projects/${pid}/btw`, {
