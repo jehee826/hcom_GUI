@@ -1110,6 +1110,17 @@ html[data-theme="dark"] .banner-notice {
   padding: 1px 5px;
 }
 
+.md-link {
+  color: var(--accent, #2563eb);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-all;
+}
+
+.md-link:hover {
+  opacity: 0.82;
+}
+
 /* Codex-style Code Block Card (`</> 일반 텍스트` + Copy button) */
 .md-code-card {
   border-radius: 12px;
@@ -1449,6 +1460,7 @@ html[data-theme="dark"] .banner-notice {
 }
 
 .composer-card {
+  position: relative;
   max-width: 740px;
   margin: 0 auto;
   border: 1px solid var(--border-strong);
@@ -1462,6 +1474,120 @@ html[data-theme="dark"] .banner-notice {
 .composer-card:focus-within {
   border-color: var(--text-muted);
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.08);
+}
+
+.composer-autocomplete {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 45;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: 280px;
+}
+
+.composer-ac-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border);
+}
+
+.composer-ac-hint {
+  font-weight: 400;
+  opacity: 0.85;
+}
+
+.composer-ac-list {
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.composer-ac-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+}
+
+.composer-ac-item:hover,
+.composer-ac-item.is-active {
+  background: var(--bg-hover);
+}
+
+.composer-ac-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.composer-ac-label {
+  font-weight: 600;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-ac-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-ac-badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+.composer-ac-badge.is-builtin {
+  color: var(--accent, #2563eb);
+}
+
+.composer-ac-badge.is-worker {
+  color: #16a34a;
+}
+
+.composer-ac-empty {
+  padding: 12px 14px;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .composer-input {

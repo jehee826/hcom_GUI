@@ -479,6 +479,24 @@ const state = {
   activeRefreshSeq: 0,
   fileDiffReqSeq: 0,
   usageReqSeq: 0,
+  slashCommandsCache: new Map<string, Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }>>(),
+  acOpen: false,
+  acKind: null as 'slash' | 'mention' | null,
+  acQuery: '',
+  acStart: 0,
+  acEnd: 0,
+  acActiveIndex: 0,
+  acItems: [] as Array<{
+    kind: 'builtin' | 'skill' | 'worker' | 'file';
+    label: string;
+    description: string;
+    badge: string;
+    insertText: string;
+    commandName?: string;
+  }>,
+  acLoading: false,
+  acReqSeq: 0,
+  acFileTimer: null as number | null,
 };
 
 function workerLedClass(status: string): 'led-on' | 'led-working' | 'led-off' {
@@ -1210,8 +1228,49 @@ function openModelEffortPopover(config: {
  * 100% XSS-safe Lightweight Markdown + Codex-style Code Block Renderer
  * ========================================================================== */
 
+function splitTrailingUrlPunctuation(rawUrl: string): { url: string; trailing: string } {
+  let url = rawUrl;
+  let trailing = '';
+  while (url.length > 0) {
+    const last = url[url.length - 1]!;
+    if (last === ')') {
+      const opens = (url.match(/\(/g) ?? []).length;
+      const closes = (url.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        url = url.slice(0, -1);
+        trailing = last + trailing;
+        continue;
+      }
+      break;
+    }
+    if ('.,;:!?]\'">}'.includes(last)) {
+      url = url.slice(0, -1);
+      trailing = last + trailing;
+      continue;
+    }
+    break;
+  }
+  return { url, trailing };
+}
+
+function createSafeExternalLink(href: string, label: string): HTMLAnchorElement | null {
+  try {
+    const parsed = new URL(href);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const a = document.createElement('a');
+    a.className = 'md-link';
+    a.href = parsed.toString();
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = label;
+    return a;
+  } catch {
+    return null;
+  }
+}
+
 function appendInlineMarkdown(parent: HTMLElement, text: string): void {
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  const regex = /(`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*]+\*\*|https?:\/\/[^\s<>"'`]+)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
@@ -1219,15 +1278,34 @@ function appendInlineMarkdown(parent: HTMLElement, text: string): void {
       parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
     }
     const token = match[0]!;
-    if (token.startsWith('**') && token.endsWith('**')) {
-      const strong = document.createElement('strong');
-      strong.textContent = token.slice(2, -2);
-      parent.appendChild(strong);
-    } else if (token.startsWith('`') && token.endsWith('`')) {
+    if (token.startsWith('`') && token.endsWith('`')) {
       const code = document.createElement('code');
       code.className = 'md-inline-code';
       code.textContent = token.slice(1, -1);
       parent.appendChild(code);
+    } else if (token.startsWith('[') && token.includes('](') && token.endsWith(')')) {
+      const mdLink = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      const anchor = mdLink ? createSafeExternalLink(mdLink[2]!, mdLink[1]!) : null;
+      if (anchor) {
+        parent.appendChild(anchor);
+      } else {
+        parent.appendChild(document.createTextNode(token));
+      }
+    } else if (token.startsWith('**') && token.endsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = token.slice(2, -2);
+      parent.appendChild(strong);
+    } else if (/^https?:\/\//i.test(token)) {
+      const { url, trailing } = splitTrailingUrlPunctuation(token);
+      const anchor = createSafeExternalLink(url, url);
+      if (anchor) {
+        parent.appendChild(anchor);
+        if (trailing) parent.appendChild(document.createTextNode(trailing));
+      } else {
+        parent.appendChild(document.createTextNode(token));
+      }
+    } else {
+      parent.appendChild(document.createTextNode(token));
     }
     lastIndex = match.index + token.length;
   }
@@ -4752,6 +4830,7 @@ async function handleLoadOlderRequests(): Promise<void> {
 
 async function selectProject(projectId: string): Promise<void> {
   closePopover();
+  closeComposerAutocomplete();
   hideLedTooltip();
   showNotice(null);
   state.unreadCompletedProjects.delete(projectId);
@@ -6111,12 +6190,312 @@ function syncAddWorkerModalLabels(): void {
     `${PERMISSION_SHORT_LABELS[permissionMode] ?? permissionMode} ▾`;
 }
 
+function closeComposerAutocomplete(): void {
+  if (state.acFileTimer !== null) {
+    window.clearTimeout(state.acFileTimer);
+    state.acFileTimer = null;
+  }
+  state.acOpen = false;
+  state.acKind = null;
+  state.acQuery = '';
+  state.acItems = [];
+  state.acActiveIndex = 0;
+  state.acLoading = false;
+  const box = document.getElementById('composerAutocomplete');
+  if (box) {
+    box.classList.add('hidden');
+    box.replaceChildren();
+  }
+}
+
+function detectComposerTrigger(value: string, cursorPos: number): { kind: 'slash' | 'mention'; query: string; start: number; end: number } | null {
+  const before = value.slice(0, cursorPos);
+  const slashMatch = before.match(/(?:^|\s)(\/([a-zA-Z0-9._-]*))$/);
+  if (slashMatch) {
+    const token = slashMatch[1] ?? '';
+    const query = slashMatch[2] ?? '';
+    return { kind: 'slash', query, start: cursorPos - token.length, end: cursorPos };
+  }
+  const mentionMatch = before.match(/(?:^|\s)(@([^\s@]*))$/);
+  if (mentionMatch) {
+    const token = mentionMatch[1] ?? '';
+    const query = mentionMatch[2] ?? '';
+    return { kind: 'mention', query, start: cursorPos - token.length, end: cursorPos };
+  }
+  return null;
+}
+
+function renderComposerAutocomplete(): void {
+  const box = document.getElementById('composerAutocomplete');
+  if (!box) return;
+  if (!state.acOpen || !state.acKind) {
+    box.classList.add('hidden');
+    box.replaceChildren();
+    return;
+  }
+
+  const header = document.createElement('div');
+  header.className = 'composer-ac-header';
+  const title = document.createElement('span');
+  title.textContent = state.acKind === 'slash' ? '슬래시 명령 · 스킬 (/)' : '워커 · 프로젝트 파일 멘션 (@)';
+  const hint = document.createElement('span');
+  hint.className = 'composer-ac-hint';
+  hint.textContent = '↑↓ 이동 · Enter/Tab 선택 · Esc 닫기';
+  header.append(title, hint);
+
+  const list = document.createElement('div');
+  list.className = 'composer-ac-list';
+
+  if (state.acLoading && state.acItems.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'composer-ac-empty';
+    empty.textContent = '목록 불러오는 중...';
+    list.append(empty);
+  } else if (state.acItems.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'composer-ac-empty';
+    empty.textContent = state.acKind === 'slash' ? '일치하는 명령이나 스킬이 없습니다.' : '일치하는 워커나 파일이 없습니다.';
+    list.append(empty);
+  } else {
+    state.acItems.forEach((item, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `composer-ac-item${idx === state.acActiveIndex ? ' is-active' : ''}`;
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', idx === state.acActiveIndex ? 'true' : 'false');
+      btn.addEventListener('mousedown', event => {
+        event.preventDefault();
+        applyComposerAutocompleteItem(idx);
+      });
+
+      const main = document.createElement('div');
+      main.className = 'composer-ac-main';
+      const label = document.createElement('span');
+      label.className = 'composer-ac-label';
+      label.textContent = item.label;
+      main.append(label);
+      if (item.description) {
+        const desc = document.createElement('span');
+        desc.className = 'composer-ac-desc';
+        desc.textContent = item.description;
+        main.append(desc);
+      }
+
+      const badge = document.createElement('span');
+      badge.className = `composer-ac-badge${item.kind === 'builtin' ? ' is-builtin' : item.kind === 'worker' ? ' is-worker' : ''}`;
+      badge.textContent = item.badge;
+
+      btn.append(main, badge);
+      list.append(btn);
+    });
+  }
+
+  box.replaceChildren(header, list);
+  box.classList.remove('hidden');
+  const activeEl = list.querySelector('.composer-ac-item.is-active') as HTMLElement | null;
+  activeEl?.scrollIntoView({ block: 'nearest' });
+}
+
+async function fetchProjectSlashCommands(projectId: string, engine: string): Promise<Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }>> {
+  const cacheKey = `${projectId}:${engine}`;
+  const cached = state.slashCommandsCache.get(cacheKey);
+  if (cached) return cached;
+  try {
+    const res = await api<{ commands?: Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/commands`,
+    );
+    const items = Array.isArray(res.commands) ? res.commands : [];
+    state.slashCommandsCache.set(cacheKey, items);
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+function executeBuiltinSlashCommand(commandName: string, projectId: string): boolean {
+  const normalized = commandName.trim().toLowerCase();
+  const input = el<HTMLTextAreaElement>('promptInput');
+  if (normalized === 'new') {
+    input.value = '';
+    autoResizePromptInput();
+    syncComposerSendButton();
+    void handleResetProjectSession(projectId);
+    return true;
+  }
+  if (normalized === 'model') {
+    input.value = '';
+    autoResizePromptInput();
+    syncComposerSendButton();
+    el<HTMLButtonElement>('codexModelEffortBtn').click();
+    return true;
+  }
+  if (normalized === 'workers') {
+    input.value = '';
+    autoResizePromptInput();
+    syncComposerSendButton();
+    el<HTMLButtonElement>('openAddWorkerBtn').click();
+    return true;
+  }
+  if (normalized === 'settings') {
+    input.value = '';
+    autoResizePromptInput();
+    syncComposerSendButton();
+    el<HTMLButtonElement>('settingsBtn').click();
+    return true;
+  }
+  if (normalized === 'usage') {
+    input.value = '';
+    autoResizePromptInput();
+    syncComposerSendButton();
+    el<HTMLButtonElement>('usageBtn').click();
+    return true;
+  }
+  if (normalized === 'review') {
+    input.value = '현재 작업트리의 변경 사항(git diff)을 검토하고 버그·회귀·개선점을 정리해줘.';
+    autoResizePromptInput();
+    syncComposerSendButton();
+    input.focus();
+    return true;
+  }
+  return false;
+}
+
+function applyComposerAutocompleteItem(index: number): void {
+  const item = state.acItems[index];
+  const projectId = state.selectedProjectId;
+  if (!item || !projectId) {
+    closeComposerAutocomplete();
+    return;
+  }
+  const input = el<HTMLTextAreaElement>('promptInput');
+  if (item.kind === 'builtin' && item.commandName) {
+    closeComposerAutocomplete();
+    executeBuiltinSlashCommand(item.commandName, projectId);
+    return;
+  }
+  const before = input.value.slice(0, state.acStart);
+  const after = input.value.slice(state.acEnd);
+  const nextVal = `${before}${item.insertText}${after}`;
+  const nextCursor = before.length + item.insertText.length;
+  input.value = nextVal;
+  input.setSelectionRange(nextCursor, nextCursor);
+  closeComposerAutocomplete();
+  autoResizePromptInput();
+  syncComposerSendButton();
+  input.focus();
+}
+
+function updateComposerAutocomplete(): void {
+  const projectId = state.selectedProjectId;
+  const input = document.getElementById('promptInput') as HTMLTextAreaElement | null;
+  if (!projectId || !input || input.disabled) {
+    closeComposerAutocomplete();
+    return;
+  }
+  const cursorPos = input.selectionStart ?? input.value.length;
+  const trigger = detectComposerTrigger(input.value, cursorPos);
+  if (!trigger) {
+    closeComposerAutocomplete();
+    return;
+  }
+
+  state.acOpen = true;
+  state.acKind = trigger.kind;
+  state.acQuery = trigger.query;
+  state.acStart = trigger.start;
+  state.acEnd = trigger.end;
+
+  const snap = state.projects.find(p => p.project.projectId === projectId);
+  const needle = trigger.query.toLowerCase();
+
+  if (trigger.kind === 'slash') {
+    const engine = snap?.codex.aiEngine ?? 'codex';
+    const seq = ++state.acReqSeq;
+    const cached = state.slashCommandsCache.get(`${projectId}:${engine}`);
+    const buildSlashItems = (raw: Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }>) => {
+      const filtered = raw.filter(c => !needle || c.name.toLowerCase().includes(needle) || c.description.toLowerCase().includes(needle));
+      state.acItems = filtered.slice(0, 25).map(c => ({
+        kind: c.source,
+        label: `/${c.name}`,
+        description: c.description,
+        badge: c.source === 'builtin' ? '앱 명령' : (c.scope === 'project' ? '프로젝트 스킬' : '스킬'),
+        insertText: `/${c.name} `,
+        commandName: c.source === 'builtin' ? c.name : undefined,
+      }));
+      state.acActiveIndex = Math.min(state.acActiveIndex, Math.max(0, state.acItems.length - 1));
+      state.acLoading = false;
+      renderComposerAutocomplete();
+    };
+    if (cached) {
+      buildSlashItems(cached);
+    } else {
+      state.acLoading = true;
+      renderComposerAutocomplete();
+      void fetchProjectSlashCommands(projectId, engine).then(raw => {
+        if (state.acReqSeq !== seq || !state.acOpen || state.acKind !== 'slash') return;
+        buildSlashItems(raw);
+      });
+    }
+    return;
+  }
+
+  // '@' 멘션: 현재 프로젝트 워커 + 프로젝트 파일 검색
+  const workers = snap?.workers ?? [];
+  const workerItems = workers
+    .filter(w => !needle || w.name.toLowerCase().includes(needle) || (w.hcomName?.toLowerCase().includes(needle) ?? false))
+    .map(w => ({
+      kind: 'worker' as const,
+      label: `@${w.name}`,
+      description: `${w.aiEngine === 'codex' ? 'Codex' : 'Antigravity'} 워커${w.hcomName ? ` · ${w.hcomName}` : ''}`,
+      badge: '워커',
+      insertText: `@${w.name} `,
+    }));
+
+  const seq = ++state.acReqSeq;
+  state.acItems = workerItems;
+  state.acActiveIndex = Math.min(state.acActiveIndex, Math.max(0, state.acItems.length - 1));
+  state.acLoading = true;
+  renderComposerAutocomplete();
+
+  if (state.acFileTimer !== null) window.clearTimeout(state.acFileTimer);
+  state.acFileTimer = window.setTimeout(() => {
+    state.acFileTimer = null;
+    void api<{ files?: Array<{ path: string }> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/files?q=${encodeURIComponent(trigger.query)}&limit=20`,
+    ).then(res => {
+      if (state.acReqSeq !== seq || !state.acOpen || state.acKind !== 'mention') return;
+      const fileItems = (res.files ?? []).map(f => ({
+        kind: 'file' as const,
+        label: `@${f.path}`,
+        description: '',
+        badge: '파일',
+        insertText: `@${f.path} `,
+      }));
+      state.acItems = [...workerItems, ...fileItems];
+      state.acActiveIndex = Math.min(state.acActiveIndex, Math.max(0, state.acItems.length - 1));
+      state.acLoading = false;
+      renderComposerAutocomplete();
+    }).catch(() => {
+      if (state.acReqSeq !== seq) return;
+      state.acLoading = false;
+      renderComposerAutocomplete();
+    });
+  }, 60);
+}
+
 async function handleSendPrompt(): Promise<void> {
   const projectId = state.selectedProjectId;
   if (!projectId) return;
+  closeComposerAutocomplete();
   const input = el<HTMLTextAreaElement>('promptInput');
   const prompt = input.value.trim();
   if (!prompt) return;
+
+  // 단일 앱 내장 슬래시 명령(/new, /model, /workers, /settings, /usage)은 즉시 로컬 액션으로 실행한다.
+  const directBuiltin = prompt.match(/^\/(new|model|workers|settings|usage)$/i);
+  if (directBuiltin && executeBuiltinSlashCommand(directBuiltin[1]!, projectId)) {
+    return;
+  }
 
   const target = state.composerTarget || 'codex';
   const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -6637,8 +7016,43 @@ function bindEvents(): void {
   promptInput.addEventListener('input', () => {
     autoResizePromptInput();
     syncComposerSendButton();
+    updateComposerAutocomplete();
+  });
+  promptInput.addEventListener('click', () => {
+    updateComposerAutocomplete();
+  });
+  promptInput.addEventListener('blur', () => {
+    window.setTimeout(() => { closeComposerAutocomplete(); }, 120);
   });
   promptInput.addEventListener('keydown', event => {
+    if (state.acOpen && state.acItems.length > 0 && !event.isComposing) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        state.acActiveIndex = (state.acActiveIndex + 1) % state.acItems.length;
+        renderComposerAutocomplete();
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        state.acActiveIndex = (state.acActiveIndex - 1 + state.acItems.length) % state.acItems.length;
+        renderComposerAutocomplete();
+        return;
+      }
+      if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+        event.preventDefault();
+        applyComposerAutocompleteItem(state.acActiveIndex);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeComposerAutocomplete();
+        return;
+      }
+    } else if (state.acOpen && event.key === 'Escape') {
+      event.preventDefault();
+      closeComposerAutocomplete();
+      return;
+    }
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       void handleSendPrompt();
