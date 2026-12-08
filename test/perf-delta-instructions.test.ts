@@ -1,9 +1,13 @@
 import { strict as assert } from 'node:assert';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { SessionOptions, ToolOutput, TurnResult } from '../src/codex/index.ts';
+import { captureWorkingTreeStatsAsync, computeWorkingTreeDelta, readFileDiffPreviewAsync } from '../src/projects/git.ts';
+import { formatCodexItemProgress, formatWorkerHcomEvent } from '../src/runtime/progress-format.ts';
+import { ProjectStore } from '../src/store/index.ts';
 import type {
   ActiveParticipant,
   HcomEvent,
@@ -197,6 +201,80 @@ test('최근 이력 페이지네이션, 비동기 진단 캐시, SSE delta, 사�
   } finally {
     await srv.close();
     await manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('경량 최적화: 비동기 Git diff·워킹트리 통계, SQLite 이벤트 상한 정리 및 진행 포맷터 모듈이 동작한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-gui-opt-'));
+  const repoDir = join(root, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    // 1. 비동기 Git 워킹트리 통계 및 Diff 미리보기
+    execFileSync('git', ['init', '-b', 'develop'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: repoDir, stdio: 'ignore' });
+    writeFileSync(join(repoDir, 'a.txt'), 'line1\n', 'utf8');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    const before = await captureWorkingTreeStatsAsync(repoDir);
+    assert.ok(before !== null);
+    writeFileSync(join(repoDir, 'a.txt'), 'line1\nline2\n', 'utf8');
+    writeFileSync(join(repoDir, 'b.txt'), 'new file\n', 'utf8');
+    const after = await captureWorkingTreeStatsAsync(repoDir);
+    const delta = computeWorkingTreeDelta(before, after);
+    assert.ok(delta.some(d => d.path === 'a.txt' && d.additions === 1));
+    assert.ok(delta.some(d => d.path === 'b.txt' && d.status === 'added'));
+
+    const diff = await readFileDiffPreviewAsync(repoDir, 'a.txt');
+    assert.match(diff.diff, /\+line2/);
+
+    // 2. SQLite project_events 프로젝트당 상한 자동 정리
+    const store = new ProjectStore(join(root, 'state.sqlite'), { maxProjectEvents: 5 });
+    try {
+      const reg = store.registerProject({
+        name: 'OptProj',
+        rootPath: repoDir,
+        gitCommonDir: join(repoDir, '.git'),
+        gitCommonDirKey: join(repoDir, '.git').toLowerCase(),
+        hcomDir: join(root, 'hcom'),
+        branchStatus: 'develop',
+        commitStatus: 'init',
+        projectId: 'p-opt',
+      });
+      for (let i = 1; i <= 12; i++) {
+        store.appendEvent(reg.project.projectId, 'test.tick', { i });
+      }
+      store.pruneProjectEvents(reg.project.projectId);
+      const remaining = store.listEvents(reg.project.projectId, 0);
+      assert.equal(remaining.length, 5);
+      assert.equal(remaining[0]!.payload.i, 8);
+      assert.equal(remaining[4]!.payload.i, 12);
+    } finally {
+      store.close();
+    }
+
+    // 3. 분리된 순수 포맷터 모듈 검증
+    const skillEv = formatWorkerHcomEvent({
+      projectId: 'p-opt',
+      id: 1,
+      type: 'status',
+      instance: 'w1',
+      data: { status: 'active', context: 'tool:read_file', detail: 'skills/release-workflow/SKILL.md' },
+    }, 'wid-1');
+    assert.equal(skillEv?.kind, 'explore');
+    assert.equal(skillEv?.workerId, 'wid-1');
+    assert.match(skillEv?.summary ?? '', /SKILL\.md 확인 중/);
+
+    const mcpEntry = formatCodexItemProgress('item/started', {
+      type: 'mcpToolCall',
+      server: 'github_personal',
+      tool: 'create_pull_request',
+    }, '2026-12-08T00:00:00Z');
+    assert.equal(mcpEntry?.kind, 'mcp');
+    assert.equal(mcpEntry?.summary, 'MCP · github_personal / create_pull_request');
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
