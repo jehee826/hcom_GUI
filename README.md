@@ -39,7 +39,7 @@ hcom_gui는 Windows에서 Codex와 Google Antigravity를 한 화면에서 실행
 
 ### 로컬 개발
 
-[아키텍처 상세](docs/design/architecture.md) · [인계 문서(Handoff)](docs/handoff.md) · [개발 로그(Devlog)](docs/devlog.md)
+[아키텍처 상세](docs/design/architecture.md)
 
 Node.js 24가 설치된 Windows 환경에서 실행합니다.
 
