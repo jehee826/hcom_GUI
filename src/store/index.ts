@@ -1010,6 +1010,23 @@ export class ProjectStore {
     return row ? asString(row.value) : null;
   }
 
+  /** 저장된 앱 언어를 반환한다. 값이 없거나 유효하지 않으면 기본값('ko')을 반환한다. */
+  getAppLanguage(): 'ko' | 'en' {
+    const row = this.db.prepare("SELECT value FROM app_state WHERE key = 'language'").get() as Row | undefined;
+    return row?.value === 'en' ? 'en' : 'ko';
+  }
+
+  /** 앱 언어를 검증해 app_state 테이블에 저장한다. */
+  setAppLanguage(language: 'ko' | 'en'): void {
+    if (language !== 'ko' && language !== 'en') {
+      throw new Error(`지원하지 않는 앱 언어입니다: ${String(language)}`);
+    }
+    this.db.prepare(`
+      INSERT INTO app_state (key, value) VALUES ('language', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(language);
+  }
+
   selectProject(projectId: string): ProjectRecord {
     const project = this.getProject(projectId);
     if (!project) throw new Error(`등록되지 않은 프로젝트입니다: ${projectId}`);

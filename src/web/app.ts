@@ -1,4 +1,4 @@
-export {};
+import { applyStaticTranslations, getLanguage, setLanguage, t } from './i18n.js';
 
 interface BridgeConfig {
   baseUrl: string;
@@ -402,9 +402,56 @@ function applyThemeMode(mode: ThemeMode): void {
   root.classList.remove('theme-switching');
 }
 
+async function applyLanguageChange(lang: 'ko' | 'en'): Promise<void> {
+  if (state.languageSaving) return;
+  state.languageSaving = true;
+  renderSettingsModal();
+  try {
+    // 설치 앱의 서버 포트가 바뀌어도 선택한 언어를 유지한다.
+    await api('/api/settings', { method: 'PATCH', body: JSON.stringify({ language: lang }) });
+  } catch {
+    state.languageSaving = false;
+    renderSettingsModal();
+    showNotice(t('언어 설정을 저장하지 못했습니다. 다시 시도해 주세요.'), true);
+    return;
+  }
+  state.languageSaving = false;
+  setLanguage(lang);
+  applyStaticTranslations(document);
+  renderAll();
+  renderUsage();
+  renderSettingsUpdateBadge();
+  if (!el<HTMLElement>('settingsModal').classList.contains('hidden')) {
+    renderSettingsModal();
+  }
+  if (!el<HTMLElement>('usageModal').classList.contains('hidden')) {
+    renderUsageModal();
+  }
+  if (!el<HTMLElement>('cliSetupModal').classList.contains('hidden')) {
+    renderCliSetupModal();
+  }
+  if (!el<HTMLElement>('addWorkerModal').classList.contains('hidden')) {
+    syncAddWorkerModalLabels();
+  }
+  if (!el<HTMLElement>('sectionNameModal').classList.contains('hidden')) {
+    const creating = state.sectionModal.mode === 'create';
+    el<HTMLElement>('sectionNameModalTitle').textContent = creating ? t('섹션 만들기') : t('섹션 이름 바꾸기');
+    el<HTMLButtonElement>('confirmSectionNameBtn').textContent = creating ? t('만들기') : t('저장');
+  }
+  if (!el<HTMLElement>('renameModal').classList.contains('hidden')) {
+    const project = state.renameModal.kind === 'project';
+    el<HTMLElement>('renameModalTitle').textContent = project ? t('프로젝트 이름 바꾸기') : t('워커 이름 바꾸기');
+    el<HTMLElement>('renameModalLabel').textContent = project ? t('프로젝트 이름') : t('워커 이름');
+  }
+  if (!el<HTMLElement>('usageHoverPopover').classList.contains('hidden')) {
+    renderUsageHoverPopover();
+  }
+}
+
 const state = {
   config: { baseUrl: window.location.origin, token: '', version: '1.0.0', dataDir: '' } as BridgeConfig,
   themeMode: loadSavedThemeMode(),
+  languageSaving: false,
   projects: [] as ProjectSnapshot[],
   sections: [] as ProjectSectionRecord[],
   projectSearch: '',
@@ -531,10 +578,10 @@ function workerLedClass(status: string): 'led-on' | 'led-working' | 'led-off' {
   return 'led-off';
 }
 
-function workerLedTooltipText(status: string): '켜짐' | '작업중' | '꺼짐' {
-  if (status === 'working' || status === 'starting' || status === 'needs_attention') return '작업중';
-  if (status === 'ready') return '켜짐';
-  return '꺼짐';
+function workerLedTooltipText(status: string): string {
+  if (status === 'working' || status === 'starting' || status === 'needs_attention') return t('작업중');
+  if (status === 'ready') return t('켜짐');
+  return t('꺼짐');
 }
 
 function showLedTooltip(target: HTMLElement): void {
@@ -592,7 +639,7 @@ function statusLabel(status: string): string {
     interrupted: '중단',
     needs_verification: '확인 필요',
   };
-  return labels[status] ?? status;
+  return labels[status] ? t(labels[status]!) : status;
 }
 
 function progressKindLabel(kind: string): string {
@@ -618,7 +665,7 @@ function progressKindLabel(kind: string): string {
     message: '메시지',
     approval: '승인',
   };
-  return labels[kind] ?? kind;
+  return labels[kind] ? t(labels[kind]!) : kind;
 }
 
 function shortTime(ts: string): string {
@@ -636,10 +683,12 @@ function formatWorkDuration(startIso: string, endIso: string): string | null {
   const e = Date.parse(endIso);
   if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
   const secs = Math.max(1, Math.round((e - s) / 1000));
-  if (secs < 60) return `${secs}초 작업함`;
+  if (secs < 60) return t('{secs}초 작업함', { secs });
   const mins = Math.floor(secs / 60);
   const remSecs = secs % 60;
-  return remSecs > 0 ? `${mins}분 ${remSecs}초 작업함` : `${mins}분 작업함`;
+  return remSecs > 0
+    ? t('{mins}분 {remSecs}초 작업함', { mins, remSecs })
+    : t('{mins}분 작업함', { mins });
 }
 
 function koreanClockTime(ts: string): string {
@@ -648,7 +697,7 @@ function koreanClockTime(ts: string): string {
     if (Number.isNaN(d.getTime())) return '';
     const h = d.getHours();
     const m = String(d.getMinutes()).padStart(2, '0');
-    const period = h < 12 ? '오전' : '오후';
+    const period = h < 12 ? t('오전') : t('오후');
     const hour12 = h % 12 === 0 ? 12 : h % 12;
     return `${period} ${hour12}:${m}`;
   } catch {
@@ -746,7 +795,7 @@ function resolveModelIdForEffort(option: ModelOption | undefined, fallbackModelI
 function shortModelLabel(modelId: string | null, catalog: ModelOption[]): string {
   const match = resolveModelOption(catalog, modelId);
   if (modelId) return match ? match.displayName : modelId;
-  return match ? match.displayName : '기본 모델';
+  return match ? match.displayName : t('기본 모델');
 }
 
 function effortDisplay(effort: string | null, catalog: ModelOption[], modelId: string | null): string {
@@ -782,7 +831,7 @@ function showNotice(text: string | null, isError = false, autoHideMs?: number): 
     return;
   }
   box.textContent = text;
-  box.title = '클릭하여 닫기';
+  box.title = t('클릭하여 닫기');
   box.classList.toggle('error', isError);
   box.classList.remove('hidden');
   if (autoHideMs && autoHideMs > 0) {
@@ -845,23 +894,23 @@ async function copyText(text: string, btn?: HTMLButtonElement): Promise<void> {
         btn.appendChild(createCheckSvg());
         btn.classList.add('is-copied');
         const prevTitle = btn.title;
-        btn.title = '복사됨';
+        btn.title = t('복사됨');
         window.setTimeout(() => {
           clearChildren(btn);
           btn.appendChild(createCopySvg());
           btn.classList.remove('is-copied');
-          btn.title = prevTitle || '복사';
+          btn.title = prevTitle || t('복사');
         }, 1400);
       } else {
         const prev = btn.textContent;
-        btn.textContent = '복사됨';
+        btn.textContent = t('복사됨');
         window.setTimeout(() => { btn.textContent = prev; }, 1400);
       }
     }
   } catch {}
 }
 
-function createCopyIconButton(text: string, title = '복사'): HTMLButtonElement {
+function createCopyIconButton(text: string, title = t('복사')): HTMLButtonElement {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'copy-icon-btn';
@@ -883,7 +932,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${state.config.baseUrl}${path}`, { ...init, headers });
   const data = await res.json().catch(() => ({})) as Record<string, unknown>;
   if (!res.ok) {
-    throw new Error(typeof data.error === 'string' ? data.error : `요청 실패 (${res.status})`);
+    throw new Error(typeof data.error === 'string' ? data.error : t('요청 실패 ({status})', { status: res.status }));
   }
   return data as T;
 }
@@ -1056,7 +1105,7 @@ function openModelEffortPopover(config: {
       const backBtn = document.createElement('button');
       backBtn.type = 'button';
       backBtn.className = 'pop-back-btn';
-      backBtn.textContent = '‹ 추론 강도';
+      backBtn.textContent = `‹ ${t('추론 강도')}`;
       backBtn.addEventListener('click', () => {
         view = 'effort';
         renderInner();
@@ -1079,7 +1128,7 @@ function openModelEffortPopover(config: {
       defMain.className = 'pop-item-main';
       const defTitle = document.createElement('span');
       defTitle.className = 'pop-item-title';
-      defTitle.textContent = 'CLI 기본 모델';
+      defTitle.textContent = t('CLI 기본 모델');
       defMain.appendChild(defTitle);
       defaultItem.appendChild(defMain);
       if (!selModel) {
@@ -1148,7 +1197,7 @@ function openModelEffortPopover(config: {
       fastBtn.type = 'button';
       fastBtn.className = `effort-fast-btn${isFast ? ' is-active' : ''}`;
       fastBtn.setAttribute('aria-pressed', String(isFast));
-      fastBtn.title = isFast ? 'Fast 모드 켜짐 (클릭하여 끄기)' : 'Fast 모드 꺼짐 (클릭하여 켜기)';
+      fastBtn.title = isFast ? t('Fast 모드 켜짐 (클릭하여 끄기)') : t('Fast 모드 꺼짐 (클릭하여 켜기)');
       fastBtn.appendChild(createBoltSvg(isFast));
       fastBtn.addEventListener('click', () => {
         isFast = !isFast;
@@ -1228,7 +1277,7 @@ function openModelEffortPopover(config: {
       applyRow.className = 'pop-apply-row';
       const hint = document.createElement('span');
       hint.className = 'pop-apply-hint';
-      hint.textContent = config.applyAction.hint ?? '실행 중 워커에 바로 반영';
+      hint.textContent = config.applyAction.hint ?? t('실행 중 워커에 바로 반영');
       const applyBtn = document.createElement('button');
       applyBtn.type = 'button';
       applyBtn.className = 'btn btn-accent btn-xs';
@@ -1367,7 +1416,7 @@ function renderMarkdownSafe(text: string): HTMLElement {
     const line = lines[i]!;
     const fence = line.match(/^```([^\n]*)$/);
     if (fence) {
-      const lang = fence[1]?.trim().split(/\s+/)[0] || '일반 텍스트';
+      const lang = fence[1]?.trim().split(/\s+/)[0] || t('일반 텍스트');
       const codeLines: string[] = [];
       i++;
       while (i < lines.length && !lines[i]!.startsWith('```')) {
@@ -1384,7 +1433,7 @@ function renderMarkdownSafe(text: string): HTMLElement {
       const langLabel = document.createElement('span');
       langLabel.className = 'md-code-lang';
       langLabel.textContent = `</> ${lang}`;
-      const copyBtn = createCopyIconButton(codeText, '코드 복사');
+      const copyBtn = createCopyIconButton(codeText, t('코드 복사'));
       head.append(langLabel, copyBtn);
 
       const pre = document.createElement('pre');
@@ -1584,13 +1633,13 @@ function getRoleCapability(role: 'orchestrator' | 'worker', engine: AiEngine): R
   }
   const cli = engine === 'codex' ? state.diagnostics.codex : state.diagnostics.agy;
   if (!cli.ok) {
-    return { engine, label: engineLabel(engine), available: false, verified: true, reason: cli.error || `${engineLabel(engine)} CLI가 설치되어 있지 않습니다.` };
+    return { engine, label: engineLabel(engine), available: false, verified: true, reason: cli.error || t('{engine} CLI가 설치되어 있지 않습니다.', { engine: engineLabel(engine) }) };
   }
   if (cli.authenticated === false) {
-    return { engine, label: engineLabel(engine), available: false, verified: true, reason: cli.authReason || `${engineLabel(engine)} 로그인이 필요합니다.` };
+    return { engine, label: engineLabel(engine), available: false, verified: true, reason: cli.authReason || t('{engine} 로그인이 필요합니다.', { engine: engineLabel(engine) }) };
   }
   if (role === 'worker' && !state.diagnostics.hcom.ok) {
-    return { engine, label: engineLabel(engine), available: false, verified: true, reason: state.diagnostics.hcom.error || 'hcom CLI가 필요합니다.' };
+    return { engine, label: engineLabel(engine), available: false, verified: true, reason: state.diagnostics.hcom.error || t('hcom CLI가 필요합니다.') };
   }
   return { engine, label: engineLabel(engine), available: true, verified: true };
 }
@@ -1665,8 +1714,8 @@ function openSectionNameModal(mode: 'create' | 'rename', options?: { sectionId?:
     sectionId: options?.sectionId ?? null,
     assignProjectId: options?.assignProjectId ?? null,
   };
-  el<HTMLElement>('sectionNameModalTitle').textContent = mode === 'create' ? '섹션 만들기' : '섹션 이름 바꾸기';
-  el<HTMLButtonElement>('confirmSectionNameBtn').textContent = mode === 'create' ? '만들기' : '저장';
+  el<HTMLElement>('sectionNameModalTitle').textContent = mode === 'create' ? t('섹션 만들기') : t('섹션 이름 바꾸기');
+  el<HTMLButtonElement>('confirmSectionNameBtn').textContent = mode === 'create' ? t('만들기') : t('저장');
   const input = el<HTMLInputElement>('sectionNameInput');
   input.value = options?.initialName ?? '';
   el<HTMLDivElement>('sectionNameError').classList.add('hidden');
@@ -1682,7 +1731,7 @@ async function handleSaveSectionName(): Promise<void> {
   const errBox = el<HTMLDivElement>('sectionNameError');
   const name = input.value.trim();
   if (!name) {
-    errBox.textContent = '섹션 이름을 입력해 주세요.';
+    errBox.textContent = t('섹션 이름을 입력해 주세요.');
     errBox.classList.remove('hidden');
     return;
   }
@@ -1720,8 +1769,8 @@ function openRenameModal(options: { kind: 'project' | 'worker'; projectId: strin
     projectId: options.projectId,
     workerId: options.workerId ?? null,
   };
-  el<HTMLElement>('renameModalTitle').textContent = options.kind === 'project' ? '프로젝트 이름 바꾸기' : '워커 이름 바꾸기';
-  el<HTMLElement>('renameModalLabel').textContent = options.kind === 'project' ? '프로젝트 이름' : '워커 이름';
+  el<HTMLElement>('renameModalTitle').textContent = options.kind === 'project' ? t('프로젝트 이름 바꾸기') : t('워커 이름 바꾸기');
+  el<HTMLElement>('renameModalLabel').textContent = options.kind === 'project' ? t('프로젝트 이름') : t('워커 이름');
   const input = el<HTMLInputElement>('renameModalInput');
   input.value = options.initialName;
   el<HTMLDivElement>('renameModalError').classList.add('hidden');
@@ -1739,7 +1788,7 @@ async function handleSaveRename(): Promise<void> {
   const name = input.value.trim();
   if (!projectId) return;
   if (!name) {
-    errBox.textContent = '이름을 입력해 주세요.';
+    errBox.textContent = t('이름을 입력해 주세요.');
     errBox.classList.remove('hidden');
     return;
   }
@@ -1754,7 +1803,7 @@ async function handleSaveRename(): Promise<void> {
         if (idx >= 0) state.projects[idx] = res.snapshot;
         renderProjectList();
       }
-      showNotice(`프로젝트 이름을 '${res.snapshot.project.name}'(으)로 변경했습니다.`, false, 2000);
+      showNotice(t("프로젝트 이름을 '{name}'(으)로 변경했습니다.", { name: res.snapshot.project.name }), false, 2000);
     } else if (workerId) {
       const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/settings`, {
         method: 'PATCH',
@@ -1764,7 +1813,7 @@ async function handleSaveRename(): Promise<void> {
         await refreshProjectsList();
         renderProjectList();
       }
-      showNotice(`워커 이름을 '${res.worker.name}'(으)로 변경했습니다.`, false, 2000);
+      showNotice(t("워커 이름을 '{name}'(으)로 변경했습니다.", { name: res.worker.name }), false, 2000);
     }
     closeModal('renameModal');
   } catch (error) {
@@ -1787,7 +1836,7 @@ async function assignProjectFolder(projectId: string, folderPath: string): Promi
     schedulePartialRender();
   }
   renderProjectList();
-  showNotice(`작업 폴더를 할당했습니다: ${res.snapshot.project.rootPath}`, false, 2600);
+  showNotice(t('작업 폴더를 할당했습니다: {path}', { path: res.snapshot.project.rootPath }), false, 2600);
 }
 
 async function openAssignProjectFolderFlow(snap: ProjectSnapshot): Promise<void> {
@@ -1820,7 +1869,7 @@ async function handleSaveAssignFolder(): Promise<void> {
   if (!projectId) return;
   const folderPath = input.value.trim();
   if (!folderPath) {
-    errBox.textContent = '작업 폴더 경로를 입력해 주세요.';
+    errBox.textContent = t('작업 폴더 경로를 입력해 주세요.');
     errBox.classList.remove('hidden');
     return;
   }
@@ -1843,14 +1892,14 @@ async function handleResetProjectSession(projectId: string): Promise<void> {
       if (idx >= 0) state.projects[idx] = res.snapshot;
       renderProjectList();
     }
-    showNotice('새 대화 세션을 시작했습니다. 다음 메시지부터 새 스레드로 진행됩니다.', false, 2400);
+    showNotice(t('새 대화 세션을 시작했습니다. 다음 메시지부터 새 스레드로 진행됩니다.'), false, 2400);
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
 }
 
 async function handleDeleteProject(projectId: string, projectName: string): Promise<void> {
-  if (!window.confirm(`'${projectName}' 프로젝트를 목록에서 삭제할까요?\n(실제 로컬 폴더와 파일은 삭제되지 않습니다.)`)) {
+  if (!window.confirm(t("'{name}' 프로젝트를 목록에서 삭제할까요?\n(실제 로컬 폴더와 파일은 삭제되지 않습니다.)", { name: projectName }))) {
     return;
   }
   try {
@@ -1880,7 +1929,7 @@ async function handleDeleteProject(projectId: string, projectName: string): Prom
     } else {
       renderProjectList();
     }
-    showNotice(`'${projectName}' 프로젝트를 삭제했습니다.`, false, 2200);
+    showNotice(t("'{name}' 프로젝트를 삭제했습니다.", { name: projectName }), false, 2200);
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
@@ -1962,23 +2011,23 @@ function buildProjectItemButton(snap: ProjectSnapshot): HTMLElement {
     const entries: ContextMenuEntry[] = [
       {
         kind: 'item',
-        label: '작업 폴더 할당...',
+        label: t('작업 폴더 할당...'),
         onClick: () => { void openAssignProjectFolderFlow(snap); },
       },
       {
         kind: 'item',
-        label: '프로젝트 이름 바꾸기',
+        label: t('프로젝트 이름 바꾸기'),
         onClick: () => { openRenameModal({ kind: 'project', projectId: snap.project.projectId, initialName: snap.project.name }); },
       },
       {
         kind: 'item',
-        label: '새 대화 시작 (세션 초기화)',
+        label: t('새 대화 시작 (세션 초기화)'),
         onClick: () => { void handleResetProjectSession(snap.project.projectId); },
       },
       { kind: 'separator' },
     ];
     if (state.sections.length > 0) {
-      entries.push({ kind: 'label', label: '섹션으로 이동' });
+      entries.push({ kind: 'label', label: t('섹션으로 이동') });
       for (const sec of state.sections) {
         entries.push({
           kind: 'item',
@@ -1992,19 +2041,19 @@ function buildProjectItemButton(snap: ProjectSnapshot): HTMLElement {
     if (currentSectionId) {
       entries.push({
         kind: 'item',
-        label: '섹션에서 빼기',
+        label: t('섹션에서 빼기'),
         onClick: () => { void handleMoveProjectToSection(snap.project.projectId, null); },
       });
     }
     entries.push({
       kind: 'item',
-      label: '새 섹션 만들기',
+      label: t('새 섹션 만들기'),
       onClick: () => { openSectionNameModal('create', { assignProjectId: snap.project.projectId }); },
     });
     entries.push({ kind: 'separator' });
     entries.push({
       kind: 'item',
-      label: '프로젝트 삭제',
+      label: t('프로젝트 삭제'),
       danger: true,
       onClick: () => { void handleDeleteProject(snap.project.projectId, snap.project.name); },
     });
@@ -2021,8 +2070,8 @@ function buildProjectItemButton(snap: ProjectSnapshot): HTMLElement {
   const renameBtn = document.createElement('button');
   renameBtn.type = 'button';
   renameBtn.className = 'rename-icon-btn';
-  renameBtn.title = '프로젝트 이름 바꾸기';
-  renameBtn.setAttribute('aria-label', '프로젝트 이름 바꾸기');
+  renameBtn.title = t('프로젝트 이름 바꾸기');
+  renameBtn.setAttribute('aria-label', t('프로젝트 이름 바꾸기'));
   renameBtn.appendChild(createEditIconSvg());
   renameBtn.addEventListener('click', event => {
     event.stopPropagation();
@@ -2043,12 +2092,12 @@ function buildProjectItemButton(snap: ProjectSnapshot): HTMLElement {
   if (isProjectBusy) {
     const spinner = document.createElement('span');
     spinner.className = 'project-spinner';
-    spinner.title = `${engineLabel(orchEngine)} 작업 진행 중`;
+    spinner.title = t('{engine} 작업 진행 중', { engine: engineLabel(orchEngine) });
     rightIndicator.appendChild(spinner);
   } else if (isUnread) {
     const unreadDot = document.createElement('span');
     unreadDot.className = 'project-unread-dot';
-    unreadDot.title = '새 응답 완료';
+    unreadDot.title = t('새 응답 완료');
     rightIndicator.appendChild(unreadDot);
   }
   top.append(left, rightIndicator);
@@ -2060,7 +2109,7 @@ function buildProjectItemButton(snap: ProjectSnapshot): HTMLElement {
   branch.textContent = snap.handoff.branchStatus;
   const workerCount = document.createElement('span');
   const activeWorkers = snap.workers.filter(w => w.status === 'ready' || w.status === 'working').length;
-  workerCount.textContent = `워커 ${activeWorkers}/${snap.workers.length}`;
+  workerCount.textContent = t('워커 {active}/{total}', { active: activeWorkers, total: snap.workers.length });
   sub.append(branch, workerCount);
 
   btn.append(top, sub);
@@ -2084,7 +2133,7 @@ function renderProjectList(): void {
     empty.className = 'muted-text';
     empty.style.padding = '12px 8px';
     empty.style.fontSize = '12px';
-    empty.textContent = query ? '검색된 프로젝트가 없습니다.' : '등록된 프로젝트가 없습니다.';
+    empty.textContent = query ? t('검색된 프로젝트가 없습니다.') : t('등록된 프로젝트가 없습니다.');
     container.appendChild(empty);
     return;
   }
@@ -2114,13 +2163,13 @@ function renderProjectList(): void {
       openContextMenu(event.clientX, event.clientY, [
         {
           kind: 'item',
-          label: '이름 바꾸기',
+          label: t('이름 바꾸기'),
           onClick: () => { openSectionNameModal('rename', { sectionId: section.sectionId, initialName: section.name }); },
         },
         { kind: 'separator' },
         {
           kind: 'item',
-          label: '섹션 삭제',
+          label: t('섹션 삭제'),
           danger: true,
           onClick: () => { void handleDeleteSection(section.sectionId); },
         },
@@ -2149,7 +2198,7 @@ function renderProjectList(): void {
       if (members.length === 0) {
         const emptySec = document.createElement('div');
         emptySec.className = 'project-section-empty';
-        emptySec.textContent = '프로젝트를 우클릭해 이동하세요';
+        emptySec.textContent = t('프로젝트를 우클릭해 이동하세요');
         itemsWrap.appendChild(emptySec);
       } else {
         for (const snap of members) {
@@ -2242,8 +2291,8 @@ function syncComposerSendButton(): void {
     sendBtn.disabled = true;
     sendBtn.classList.remove('is-stop');
     sendBtn.dataset.mode = 'send';
-    sendBtn.title = '전송 (Enter)';
-    sendBtn.setAttribute('aria-label', '전송');
+    sendBtn.title = t('전송 (Enter)');
+    sendBtn.setAttribute('aria-label', t('전송'));
     arrowIcon?.classList.remove('hidden');
     stopIcon?.classList.add('hidden');
     return;
@@ -2257,8 +2306,8 @@ function syncComposerSendButton(): void {
   sendBtn.disabled = !showStop && !hasDraft;
   sendBtn.classList.toggle('is-stop', showStop);
   sendBtn.dataset.mode = showStop ? 'stop' : 'send';
-  sendBtn.title = showStop ? '작업 취소' : '전송 (Enter)';
-  sendBtn.setAttribute('aria-label', showStop ? '작업 취소' : '전송');
+  sendBtn.title = showStop ? t('작업 취소') : t('전송 (Enter)');
+  sendBtn.setAttribute('aria-label', showStop ? t('작업 취소') : t('전송'));
   arrowIcon?.classList.toggle('hidden', showStop);
   stopIcon?.classList.toggle('hidden', !showStop);
 }
@@ -2281,7 +2330,7 @@ function renderHeaderAndComposer(): void {
   const addSideChatBtn = document.getElementById('addSideChatBtn') as HTMLButtonElement | null;
 
   if (!detail) {
-    headerName.textContent = '프로젝트를 선택하세요';
+    headerName.textContent = t('프로젝트를 선택하세요');
     renameProjectBtn?.classList.add('hidden');
     branchBadge?.classList.add('hidden');
     resetSessionBtn?.classList.add('hidden');
@@ -2311,7 +2360,7 @@ function renderHeaderAndComposer(): void {
     const bText = handoff.branchStatus?.trim();
     if (bText && bText !== 'Git 없음' && bText !== '확인 필요') {
       branchBadge.textContent = bText;
-      branchBadge.title = `현재 브랜치: ${bText}`;
+      branchBadge.title = t('현재 브랜치: {branch}', { branch: bText });
       branchBadge.classList.remove('hidden');
     } else {
       branchBadge.classList.add('hidden');
@@ -2337,7 +2386,9 @@ function renderHeaderAndComposer(): void {
   const orchCatalog = catalogForEngine(orchEngine);
 
   targetBtn.disabled = false;
-  el<HTMLSpanElement>('targetPickerLabel').textContent = activeTargetWorker ? `직접 · ${activeTargetWorker.name}` : '오케스트레이터';
+  el<HTMLSpanElement>('targetPickerLabel').textContent = activeTargetWorker
+    ? t('직접 · {name}', { name: activeTargetWorker.name })
+    : t('오케스트레이터');
 
   if (engineBtn) {
     engineBtn.disabled = Boolean(activeTargetWorker);
@@ -2345,16 +2396,16 @@ function renderHeaderAndComposer(): void {
     const lbl = document.getElementById('orchEngineLabel');
     if (lbl) lbl.textContent = orchName;
     engineBtn.title = isOrchestratorBusy(detail)
-      ? '작업 완료 후 오케스트레이터 AI를 전환할 수 있습니다'
-      : '오케스트레이터 AI 빠른 전환';
+      ? t('작업 완료 후 오케스트레이터 AI를 전환할 수 있습니다')
+      : t('오케스트레이터 AI 빠른 전환');
   }
 
   permBtn.disabled = false;
-  permBtn.title = `${orchName} 권한 범위`;
-  el<HTMLSpanElement>('codexPermPickerLabel').textContent = CODEX_SANDBOX_LABELS[codex.sandboxMode] ?? codex.sandboxMode;
+  permBtn.title = t('{engine} 권한 범위', { engine: orchName });
+  el<HTMLSpanElement>('codexPermPickerLabel').textContent = t(CODEX_SANDBOX_LABELS[codex.sandboxMode] ?? codex.sandboxMode);
 
   modelBtn.disabled = false;
-  modelBtn.title = `${orchName} 모델 및 추론 강도`;
+  modelBtn.title = t('{engine} 모델 및 추론 강도', { engine: orchName });
   const isFastOn = orchEngine === 'codex' && (codex.serviceTier === 'priority' || codex.serviceTier === 'fast');
   document.getElementById('codexFastIcon')?.classList.toggle('hidden', !isFastOn);
   el<HTMLSpanElement>('codexModelLabel').textContent = shortModelLabel(codex.model, orchCatalog);
@@ -2364,16 +2415,16 @@ function renderHeaderAndComposer(): void {
   autoResizePromptInput();
   syncComposerSendButton();
   const modePlaceholders: Record<'btw' | 'plan' | 'fast' | 'review', string> = {
-    btw: '사이드 채팅으로 보낼 질문을 입력하세요',
-    plan: '코드 수정 없이 설계·계획을 세울 작업을 입력하세요',
-    fast: '워커 위임 없이 오케스트레이터가 빠르게 처리할 작업을 입력하세요',
-    review: '바로 Enter(전체 Git diff 리뷰) 또는 집중 검토 조건 입력',
+    btw: t('사이드 채팅으로 보낼 질문을 입력하세요'),
+    plan: t('코드 수정 없이 설계·계획을 세울 작업을 입력하세요'),
+    fast: t('워커 위임 없이 오케스트레이터가 빠르게 처리할 작업을 입력하세요'),
+    review: t('바로 Enter(전체 Git diff 리뷰) 또는 집중 검토 조건 입력'),
   };
   input.placeholder = state.composerModeChip
     ? modePlaceholders[state.composerModeChip]
     : activeTargetWorker
-      ? `${activeTargetWorker.name}에게 직접 메시지를 보내세요`
-      : `${orchName}와 함께 작업하세요`;
+      ? t('{name}에게 직접 메시지를 보내세요', { name: activeTargetWorker.name })
+      : t('{engine}와 함께 작업하세요', { engine: orchName });
 
   addWorkerBtn.disabled = false;
   if (addSideChatBtn) addSideChatBtn.disabled = false;
@@ -2391,18 +2442,18 @@ function formatElapsedSeconds(startIso: string, nowMs = Date.now()): string {
   const startMs = Date.parse(startIso);
   if (!Number.isFinite(startMs)) return '';
   const secs = Math.max(0, Math.floor((nowMs - startMs) / 1000));
-  if (secs < 60) return `${secs}초`;
+  if (secs < 60) return t('{secs}초', { secs });
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
-  return rem > 0 ? `${mins}분 ${rem}초` : `${mins}분`;
+  return rem > 0 ? t('{mins}분 {rem}초', { mins, rem }) : t('{mins}분', { mins });
 }
 
 function activePhaseLabel(status: string): string {
-  if (status === 'worker_working') return '워커 작업 중';
-  if (status === 'codex_reviewing') return '결과 검수 중';
-  if (status === 'waiting_approval') return '명령 승인 대기 중';
-  if (status === 'waiting_user') return '답변 대기 중';
-  return '생각하는 중';
+  if (status === 'worker_working') return t('워커 작업 중');
+  if (status === 'codex_reviewing') return t('결과 검수 중');
+  if (status === 'waiting_approval') return t('명령 승인 대기 중');
+  if (status === 'waiting_user') return t('답변 대기 중');
+  return t('생각하는 중');
 }
 
 function pickCodexHeadline(entries: readonly ProgressLogEntry[], status: string): string {
@@ -2437,12 +2488,12 @@ function formatCompletedWorkSummary(entries: readonly ProgressLogEntry[], durati
     }
   }
   const metrics: string[] = [];
-  if (exploreCount > 0) metrics.push(`탐색 ${exploreCount}`);
-  if (commandCount > 0) metrics.push(`명령 ${commandCount}`);
-  if (fileCount > 0) metrics.push(`파일 ${fileCount} 수정`);
-  if (toolCount > 0) metrics.push(`도구 ${toolCount}`);
+  if (exploreCount > 0) metrics.push(t('탐색 {count}', { count: exploreCount }));
+  if (commandCount > 0) metrics.push(t('명령 {count}', { count: commandCount }));
+  if (fileCount > 0) metrics.push(t('파일 {count} 수정', { count: fileCount }));
+  if (toolCount > 0) metrics.push(t('도구 {count}', { count: toolCount }));
 
-  const base = duration ?? (status === 'completed' ? '작업 완료' : statusLabel(status));
+  const base = duration ?? (status === 'completed' ? t('작업 완료') : statusLabel(status));
   if (status === 'completed') {
     return metrics.length > 0 ? `${base} · ${metrics.join(', ')}` : base;
   }
@@ -2533,12 +2584,12 @@ async function openFileDiffModal(projectId: string, relPath: string): Promise<vo
   const reqSeq = ++state.fileDiffReqSeq;
   el<HTMLElement>('fileDiffModalTitle').textContent = relPath;
   const pre = el<HTMLPreElement>('fileDiffPre');
-  pre.textContent = '변경 내역을 불러오는 중...';
+  pre.textContent = t('변경 내역을 불러오는 중...');
   openModal('fileDiffModal');
   try {
     const res = await api<{ path: string; diff: string }>(`/api/projects/${encodeURIComponent(projectId)}/file-diff?path=${encodeURIComponent(relPath)}`);
     if (state.fileDiffReqSeq !== reqSeq) return;
-    pre.textContent = res.diff || '(표시할 변경 내역이 없습니다.)';
+    pre.textContent = res.diff || t('(표시할 변경 내역이 없습니다.)');
   } catch (error) {
     if (state.fileDiffReqSeq !== reqSeq) return;
     pre.textContent = error instanceof Error ? error.message : String(error);
@@ -2566,8 +2617,8 @@ function buildCodexTimelinePanel(
     empty.className = 'muted-text';
     empty.style.fontSize = '12px';
     empty.textContent = opts.isActive
-      ? (opts.emptyActiveText ?? '세부 작업 단계가 기록되면 여기에 순서대로 표시됩니다.')
-      : (opts.emptyDoneText ?? '기록된 세부 작업 단계가 없습니다.');
+      ? (opts.emptyActiveText ?? t('세부 작업 단계가 기록되면 여기에 순서대로 표시됩니다.'))
+      : (opts.emptyDoneText ?? t('기록된 세부 작업 단계가 없습니다.'));
     panel.appendChild(empty);
     return panel;
   }
@@ -2597,7 +2648,7 @@ function buildCodexTimelinePanel(
       icon.textContent = '⌕';
       const txt = document.createElement('span');
       txt.className = 'codex-timeline-text';
-      txt.textContent = `파일·코드 ${item.items.length}건 탐색 ${open ? '▾' : '›'}`;
+      txt.textContent = t('파일·코드 {count}건 탐색 {arrow}', { count: item.items.length, arrow: open ? '▾' : '›' });
       main.append(icon, txt);
 
       const tm = document.createElement('span');
@@ -2704,7 +2755,7 @@ function buildCodexTimelinePanel(
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'codex-timeline-btn';
-      btn.title = '클릭하여 변경 파일 Diff 보기';
+      btn.title = t('클릭하여 변경 파일 Diff 보기');
       btn.addEventListener('click', () => { void openFileDiffModal(pid, targetPath); });
       const main = document.createElement('span');
       main.className = 'codex-timeline-main';
@@ -2810,7 +2861,7 @@ function tickLiveElapsedTimers(): void {
     const startedMs = Number(node.dataset.sidechatStarted);
     if (!Number.isFinite(startedMs)) continue;
     const sec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
-    node.textContent = `답변 생성 중 · ${sec}초`;
+    node.textContent = t('답변 생성 중 · {sec}초', { sec });
   }
 }
 
@@ -2870,8 +2921,8 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
     box.appendChild(buildCodexTimelinePanel(entries, `req:${req.requestId}`, {
       projectId: req.projectId,
       isActive,
-      emptyActiveText: '작업 단계가 기록되면 여기에 순서대로 표시됩니다.',
-      emptyDoneText: '기록된 작업 단계가 없습니다.',
+      emptyActiveText: t('작업 단계가 기록되면 여기에 순서대로 표시됩니다.'),
+      emptyDoneText: t('기록된 작업 단계가 없습니다.'),
       onRerender: () => { patchRequestThinkingSlot(req.requestId); },
     }));
   }
@@ -2879,13 +2930,13 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
 }
 
 function delegationStatusText(status: string): string {
-  if (status === 'sent') return '작업중';
-  if (status === 'replied') return '회신 완료';
-  if (status === 'reviewed') return '검수 완료';
-  if (status === 'timed_out') return '시간 초과';
-  if (status === 'cancelled') return '취소됨';
-  if (status === 'needs_attention') return '확인 필요';
-  if (status === 'failed') return '실패';
+  if (status === 'sent') return t('작업중');
+  if (status === 'replied') return t('회신 완료');
+  if (status === 'reviewed') return t('검수 완료');
+  if (status === 'timed_out') return t('시간 초과');
+  if (status === 'cancelled') return t('취소됨');
+  if (status === 'needs_attention') return t('확인 필요');
+  if (status === 'failed') return t('실패');
   return status;
 }
 
@@ -2919,7 +2970,7 @@ function buildInlineDelegationsElement(
   wrap.className = 'inline-delegations-wrap';
 
   for (const del of delegations) {
-    const workerName = workerById.get(del.workerId)?.name ?? '워커';
+    const workerName = workerById.get(del.workerId)?.name ?? t('워커');
     const card = document.createElement('div');
     card.className = `inline-delegation-card is-${del.status}`;
 
@@ -2932,7 +2983,7 @@ function buildInlineDelegationsElement(
     nameEl.textContent = workerName;
     const roundEl = document.createElement('span');
     roundEl.className = 'inline-delegation-round';
-    roundEl.textContent = `${del.round}차`;
+    roundEl.textContent = t('{round}차', { round: del.round });
     left.append(nameEl, roundEl);
 
     const statusEl = document.createElement('span');
@@ -2945,7 +2996,7 @@ function buildInlineDelegationsElement(
     if (promptText) {
       const promptEl = document.createElement('div');
       promptEl.className = 'inline-delegation-prompt';
-      promptEl.textContent = `지시 · ${promptText}`;
+      promptEl.textContent = t('지시 · {text}', { text: promptText });
       card.appendChild(promptEl);
     }
 
@@ -2983,7 +3034,7 @@ function buildInlineDelegationsElement(
       summaryEl.className = 'thinking-summary is-shimmer';
       summaryEl.textContent = workerEntries.length > 0
         ? pickCodexHeadline(workerEntries, 'worker_working')
-        : '워커가 작업을 시작하는 중';
+        : t('워커가 작업을 시작하는 중');
       const elapsed = document.createElement('span');
       elapsed.className = 'thinking-elapsed';
       const delStartIso = del.createdAt ?? req.createdAt;
@@ -2999,7 +3050,7 @@ function buildInlineDelegationsElement(
         actBox.appendChild(buildCodexTimelinePanel(workerEntries, delLogKey, {
           projectId: req.projectId,
           isActive: true,
-          emptyActiveText: '워커 활동 로그를 수신하는 중입니다...',
+          emptyActiveText: t('워커 활동 로그를 수신하는 중입니다...'),
           onRerender: () => { patchRequestGroup(req.requestId); },
         }));
       }
@@ -3014,7 +3065,7 @@ function buildInlineDelegationsElement(
         const termBtn = document.createElement('button');
         termBtn.type = 'button';
         termBtn.className = 'btn btn-outline btn-xs';
-        termBtn.textContent = '터미널 보기';
+        termBtn.textContent = t('터미널 보기');
         termBtn.addEventListener('click', () => { openWorkerTerminalPanel(req.projectId, del.workerId); });
         warnBar.append(warnTxt, termBtn);
         actWrap.appendChild(warnBar);
@@ -3063,8 +3114,8 @@ function buildInlineDelegationsElement(
       const fallbackEl = document.createElement('div');
       fallbackEl.className = 'inline-delegation-waiting';
       fallbackEl.textContent = del.status === 'timed_out'
-        ? '워커 응답 시간 초과 — 오케스트레이터가 이어서 처리합니다.'
-        : '워커 실행 실패 — 오케스트레이터가 이어서 처리합니다.';
+        ? t('워커 응답 시간 초과 — 오케스트레이터가 이어서 처리합니다.')
+        : t('워커 실행 실패 — 오케스트레이터가 이어서 처리합니다.');
       card.appendChild(fallbackEl);
     }
 
@@ -3088,7 +3139,7 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
   const userTime = document.createElement('span');
   userTime.className = 'user-bubble-time';
   userTime.textContent = koreanClockTime(req.createdAt);
-  userActions.append(userTime, createCopyIconButton(req.prompt, '메시지 복사'));
+  userActions.append(userTime, createCopyIconButton(req.prompt, t('메시지 복사')));
   userWrap.append(bubble, userActions);
   group.appendChild(userWrap);
 
@@ -3124,7 +3175,10 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     appBox.className = 'approval-box';
     const appTitle = document.createElement('div');
     appTitle.className = 'approval-title';
-    appTitle.textContent = `워커(${approval.workerName}) 승인 대기 · ${approval.context || '명령/도구 실행 확인'}`;
+    appTitle.textContent = t('워커({name}) 승인 대기 · {context}', {
+      name: approval.workerName,
+      context: approval.context || t('명령/도구 실행 확인'),
+    });
     appBox.appendChild(appTitle);
 
     if (approval.detail) {
@@ -3139,12 +3193,12 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     const approveBtn = document.createElement('button');
     approveBtn.type = 'button';
     approveBtn.className = 'btn btn-primary btn-xs';
-    approveBtn.textContent = '승인하고 계속';
+    approveBtn.textContent = t('승인하고 계속');
     approveBtn.addEventListener('click', () => { void handleResolveApproval(projectId, req.requestId, 'approve'); });
     const denyBtn = document.createElement('button');
     denyBtn.type = 'button';
     denyBtn.className = 'btn btn-outline btn-xs';
-    denyBtn.textContent = '거절';
+    denyBtn.textContent = t('거절');
     denyBtn.addEventListener('click', () => { void handleResolveApproval(projectId, req.requestId, 'deny'); });
     appActions.append(approveBtn, denyBtn);
     appBox.appendChild(appActions);
@@ -3163,7 +3217,7 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     qBox.className = 'question-box';
     const qTitle = document.createElement('div');
     qTitle.className = 'question-title';
-    qTitle.textContent = '사용자 판단 필요 · 답변하면 같은 요청에서 이어집니다';
+    qTitle.textContent = t('사용자 판단 필요 · 답변하면 같은 요청에서 이어집니다');
     const qText = document.createElement('div');
     qText.className = 'question-text';
     qText.textContent = req.pendingQuestion;
@@ -3188,7 +3242,7 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     const replyInput = document.createElement('input');
     replyInput.className = 'input';
     replyInput.type = 'text';
-    replyInput.placeholder = '판단 내용을 입력하고 Enter 또는 버튼을 누르세요';
+    replyInput.placeholder = t('판단 내용을 입력하고 Enter 또는 버튼을 누르세요');
     replyInput.value = state.questionDrafts.get(req.requestId) ?? '';
     replyInput.addEventListener('input', () => {
       state.questionDrafts.set(req.requestId, replyInput.value);
@@ -3196,7 +3250,7 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     const replyBtn = document.createElement('button');
     replyBtn.className = 'btn btn-primary btn-xs';
     replyBtn.type = 'button';
-    replyBtn.textContent = '답변하고 계속';
+    replyBtn.textContent = t('답변하고 계속');
     const submitAnswer = () => {
       const ans = replyInput.value.trim();
       if (!ans) return;
@@ -3231,7 +3285,7 @@ function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange
     const head = document.createElement('div');
     head.className = 'changed-files-head';
     const lbl = document.createElement('span');
-    lbl.textContent = `변경된 파일 ${fileChanges.length}개`;
+    lbl.textContent = t('변경된 파일 {count}개', { count: fileChanges.length });
     const totals = fileChanges.reduce(
       (acc, f) => ({ add: acc.add + f.additions, del: acc.del + f.deletions }),
       { add: 0, del: 0 },
@@ -3267,7 +3321,7 @@ function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange
 
     const name = document.createElement('span');
     name.className = 'changed-file-name mono-text';
-    const statusTxt = fc.status === 'added' ? '추가됨' : fc.status === 'deleted' ? '삭제됨' : '수정됨';
+    const statusTxt = fc.status === 'added' ? t('추가됨') : fc.status === 'deleted' ? t('삭제됨') : t('수정됨');
     name.textContent = `${fc.path} ${statusTxt}`;
     left.append(badge, name);
 
@@ -3284,7 +3338,7 @@ function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange
     }
     const viewTag = document.createElement('span');
     viewTag.className = 'changed-file-action';
-    viewTag.textContent = '변경 사항 보기';
+    viewTag.textContent = t('변경 사항 보기');
     right.appendChild(viewTag);
 
     row.append(left, right);
@@ -3305,7 +3359,7 @@ function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange
     || commentaryEntries.map(c => (c.detail ?? c.summary).trim()).filter(Boolean).join('\n\n')
     || '';
   if (copyPayload) {
-    footer.appendChild(createCopyIconButton(copyPayload, '응답 복사'));
+    footer.appendChild(createCopyIconButton(copyPayload, t('응답 복사')));
   }
 
   const showStagePill = req.status !== 'completed' || req.mode === 'direct_worker' || req.round > 1;
@@ -3317,7 +3371,7 @@ function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange
         ? 'failed'
         : '';
     stagePill.className = `stage-pill${pillVariant ? ` ${pillVariant}` : ''}`;
-    stagePill.textContent = `${req.mode === 'direct_worker' ? '직접 · ' : ''}${statusLabel(req.status)}${req.round > 1 ? ` (${req.round}차)` : ''}`;
+    stagePill.textContent = `${req.mode === 'direct_worker' ? `${t('직접')} · ` : ''}${statusLabel(req.status)}${req.round > 1 ? ` (${t('{round}차', { round: req.round })})` : ''}`;
     footer.appendChild(stagePill);
   }
 
@@ -3401,8 +3455,8 @@ function renderMessages(): void {
     loadOlderWrap.classList.remove('hidden');
     loadOlderBtn.disabled = state.loadingOlder;
     loadOlderBtn.textContent = state.loadingOlder
-      ? '불러오는 중...'
-      : `이전 대화 더 불러오기 (${detail.requests.length}/${detail.totalRequests})`;
+      ? t('불러오는 중...')
+      : t('이전 대화 더 불러오기 ({loaded}/{total})', { loaded: detail.requests.length, total: detail.totalRequests });
   } else {
     loadOlderWrap.classList.add('hidden');
   }
@@ -3415,7 +3469,7 @@ function renderMessages(): void {
     const title = document.createElement('h1');
     title.textContent = `${detail.snapshot.project.name}`;
     const desc = document.createElement('p');
-    desc.textContent = '아래 입력창에서 바로 Codex에게 지시하거나, 우측 워커를 펼쳐 직접 대화 및 로그 확인을 진행할 수 있습니다.';
+    desc.textContent = t('아래 입력창에서 바로 Codex에게 지시하거나, 우측 워커를 펼쳐 직접 대화 및 로그 확인을 진행할 수 있습니다.');
     placeholder.append(title, desc);
     feed.appendChild(placeholder);
     renderTurnMinimap();
@@ -3453,23 +3507,23 @@ function extractTranscriptEntries(transcript: unknown): Array<{ label: string; t
 
     for (const tool of tools.slice(0, 5)) {
       if (tool && typeof tool === 'object') {
-        const t = tool as Record<string, unknown>;
-        const tName = typeof t.name === 'string' ? t.name : 'tool';
-        const tDetail = typeof t.input === 'string'
-          ? t.input
-          : (typeof t.command === 'string' ? t.command : (typeof t.output === 'string' ? t.output : ''));
-        out.push({ label: `도구 · ${tName}`, time: ts, text: (tDetail || tName).slice(0, 200) });
+        const toolInfo = tool as Record<string, unknown>;
+        const tName = typeof toolInfo.name === 'string' ? toolInfo.name : 'tool';
+        const tDetail = typeof toolInfo.input === 'string'
+          ? toolInfo.input
+          : (typeof toolInfo.command === 'string' ? toolInfo.command : (typeof toolInfo.output === 'string' ? toolInfo.output : ''));
+        out.push({ label: t('도구 · {name}', { name: tName }), time: ts, text: (tDetail || tName).slice(0, 200) });
       }
     }
     if (edits.length > 0) {
       const files = edits
         .map(e => (e && typeof e === 'object' && typeof (e as Record<string, unknown>).file === 'string') ? String((e as Record<string, unknown>).file) : '')
         .filter(Boolean);
-      if (files.length > 0) out.push({ label: '파일 수정', time: ts, text: files.join(', ') });
+      if (files.length > 0) out.push({ label: t('파일 수정'), time: ts, text: files.join(', ') });
     }
-    if (errors.length > 0) out.push({ label: '오류', time: ts, text: errors.map(String).join('\n').slice(0, 200) });
+    if (errors.length > 0) out.push({ label: t('오류'), time: ts, text: errors.map(String).join('\n').slice(0, 200) });
     const body = action || assistantText;
-    if (body) out.push({ label: '워커 생각·응답', time: ts, text: body.slice(0, 280) });
+    if (body) out.push({ label: t('워커 생각·응답'), time: ts, text: body.slice(0, 280) });
   }
   return out;
 }
@@ -3610,7 +3664,7 @@ function buildWorkerInternalLogPanel(
     const loading = document.createElement('div');
     loading.className = 'muted-text';
     loading.style.fontSize = '11.5px';
-    loading.textContent = '도구·명령·파일 변경 로그 불러오는 중...';
+    loading.textContent = t('도구·명령·파일 변경 로그 불러오는 중...');
     panel.appendChild(loading);
     return panel;
   }
@@ -3657,7 +3711,7 @@ function buildWorkerInternalLogPanel(
     const empty = document.createElement('div');
     empty.className = 'muted-text';
     empty.style.fontSize = '11.5px';
-    empty.textContent = '기록된 도구 호출 · 명령어 · 파일 변경 로그가 없습니다.';
+    empty.textContent = t('기록된 도구 호출 · 명령어 · 파일 변경 로그가 없습니다.');
     panel.appendChild(empty);
   }
 
@@ -3669,7 +3723,7 @@ function buildWorkerInternalLogPanel(
   const refreshBtn = document.createElement('button');
   refreshBtn.type = 'button';
   refreshBtn.className = 'footer-icon-btn';
-  refreshBtn.textContent = '새로고침';
+  refreshBtn.textContent = t('새로고침');
   refreshBtn.addEventListener('click', () => { void fetchWorkerLogs(projectId, workerId); });
   toolsFoot.appendChild(refreshBtn);
 
@@ -3677,7 +3731,7 @@ function buildWorkerInternalLogPanel(
     const rawBtn = document.createElement('button');
     rawBtn.type = 'button';
     rawBtn.className = 'footer-icon-btn';
-    rawBtn.textContent = showRawTerm ? '원본 터미널 숨기기 ▴' : '원본 터미널 보기 ▾';
+    rawBtn.textContent = showRawTerm ? t('원본 터미널 숨기기 ▴') : t('원본 터미널 보기 ▾');
     rawBtn.addEventListener('click', () => {
       state.workerLogTabs.set(logKey, showRawTerm ? 'events' : 'terminal');
       patchWorkerLogSlot(projectId, workerId, false);
@@ -3736,18 +3790,18 @@ function populateWorkerReportAndLogs(
     blockedBar.className = 'worker-blocked-bar';
     const bTxt = document.createElement('div');
     bTxt.className = 'worker-blocked-text';
-    bTxt.textContent = '워커가 명령 승인 대기 중입니다';
+    bTxt.textContent = t('워커가 명령 승인 대기 중입니다');
     const bActs = document.createElement('div');
     bActs.className = 'worker-blocked-actions';
     const appBtn = document.createElement('button');
     appBtn.type = 'button';
     appBtn.className = 'btn btn-primary btn-xs';
-    appBtn.textContent = '승인 (Enter)';
+    appBtn.textContent = t('승인 (Enter)');
     appBtn.addEventListener('click', () => { void handleWorkerTerminalInput(projectId, workerId, 'approve'); });
     const denyBtn = document.createElement('button');
     denyBtn.type = 'button';
     denyBtn.className = 'btn btn-outline btn-xs';
-    denyBtn.textContent = '거절 (Esc)';
+    denyBtn.textContent = t('거절 (Esc)');
     denyBtn.addEventListener('click', () => { void handleWorkerTerminalInput(projectId, workerId, 'deny'); });
     bActs.append(appBtn, denyBtn);
     blockedBar.append(bTxt, bActs);
@@ -3769,14 +3823,14 @@ function populateWorkerReportAndLogs(
       const dot = document.createElement('span');
       dot.className = 'thinking-dot active';
       const txt = document.createElement('span');
-      txt.textContent = latestProgress?.summary ? `작업 중 · ${latestProgress.summary}` : '작업을 진행하고 있습니다...';
+      txt.textContent = latestProgress?.summary ? t('작업 중 · {summary}', { summary: latestProgress.summary }) : t('작업을 진행하고 있습니다...');
       empty.append(dot, txt);
     } else if (worker?.status === 'ready') {
-      empty.textContent = '작동 중 · Codex가 위임하거나 직접 메시지를 보내면 대화가 여기에 표시됩니다.';
+      empty.textContent = t('작동 중 · Codex가 위임하거나 직접 메시지를 보내면 대화가 여기에 표시됩니다.');
     } else if (worker?.status === 'starting') {
-      empty.textContent = '워커를 시작하는 중입니다...';
+      empty.textContent = t('워커를 시작하는 중입니다...');
     } else {
-      empty.textContent = '대화 기록이 없습니다.';
+      empty.textContent = t('대화 기록이 없습니다.');
     }
     emptyWrap.appendChild(empty);
 
@@ -3787,7 +3841,7 @@ function populateWorkerReportAndLogs(
     emptyToggle.type = 'button';
     emptyToggle.className = 'worker-work-toggle';
     emptyToggle.setAttribute('aria-expanded', String(isEmptyLogOpen));
-    emptyToggle.textContent = isEmptyLogOpen ? '내부 로그 ▾' : '내부 로그 ›';
+    emptyToggle.textContent = isEmptyLogOpen ? t('내부 로그 ▾') : t('내부 로그 ›');
     emptyToggle.addEventListener('click', () => toggleInlineLog(emptyLogKey));
     emptyWrap.appendChild(emptyToggle);
 
@@ -3813,7 +3867,7 @@ function populateWorkerReportAndLogs(
         if (item.sender === 'codex') {
           const origin = document.createElement('div');
           origin.className = 'worker-incoming-origin';
-          origin.textContent = '↗ Codex가 보냄';
+          origin.textContent = t('↗ Codex가 보냄');
           incomingWrap.appendChild(origin);
         }
 
@@ -3832,7 +3886,7 @@ function populateWorkerReportAndLogs(
           const moreBtn = document.createElement('button');
           moreBtn.type = 'button';
           moreBtn.className = 'worker-more-btn';
-          moreBtn.textContent = isPromptOpen ? '접기 ▴' : '더 보기 ▾';
+          moreBtn.textContent = isPromptOpen ? t('접기 ▴') : t('더 보기 ▾');
           moreBtn.addEventListener('click', () => {
             if (state.expandedWorkerPrompts.has(promptKey)) state.expandedWorkerPrompts.delete(promptKey);
             else state.expandedWorkerPrompts.add(promptKey);
@@ -3851,7 +3905,7 @@ function populateWorkerReportAndLogs(
           tSpan.textContent = item.time;
           incomingActions.appendChild(tSpan);
         }
-        incomingActions.appendChild(createCopyIconButton(item.prompt, '메시지 복사'));
+        incomingActions.appendChild(createCopyIconButton(item.prompt, t('메시지 복사')));
         incomingWrap.appendChild(incomingActions);
         turnGroup.appendChild(incomingWrap);
       }
@@ -3874,13 +3928,15 @@ function populateWorkerReportAndLogs(
         const dot = document.createElement('span');
         dot.className = 'thinking-dot active';
         const lbl = document.createElement('span');
-        lbl.textContent = latestProgress?.summary ? `작업 중 · ${latestProgress.summary} ${arrow}` : `작업 중... ${arrow}`;
+        lbl.textContent = latestProgress?.summary
+          ? `${t('작업 중 · {summary}', { summary: latestProgress.summary })} ${arrow}`
+          : `${t('작업 중...')} ${arrow}`;
         workToggle.append(dot, lbl);
       } else {
         const lbl = document.createElement('span');
-        const stepBadge = turnStepsCount > 0 ? ` (${turnStepsCount}단계)` : '';
+        const stepBadge = turnStepsCount > 0 ? ` (${t('{count}단계', { count: turnStepsCount })})` : '';
         lbl.textContent = item.status === 'completed'
-          ? `작업 완료${stepBadge} ${arrow}`
+          ? `${t('작업 완료')}${stepBadge} ${arrow}`
           : `${statusLabel(item.status)}${stepBadge} ${arrow}`;
         workToggle.appendChild(lbl);
       }
@@ -3899,7 +3955,7 @@ function populateWorkerReportAndLogs(
 
         const foot = document.createElement('div');
         foot.className = 'worker-reply-footer';
-        foot.appendChild(createCopyIconButton(item.report, '응답 복사'));
+        foot.appendChild(createCopyIconButton(item.report, t('응답 복사')));
         if (item.time) {
           const tm = document.createElement('span');
           tm.textContent = item.time;
@@ -4088,8 +4144,8 @@ function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLEl
   renameBtn.type = 'button';
   renameBtn.className = 'rename-icon-btn';
   renameBtn.dataset.role = 'worker-rename-btn';
-  renameBtn.title = '워커 이름 바꾸기';
-  renameBtn.setAttribute('aria-label', '워커 이름 바꾸기');
+  renameBtn.title = t('워커 이름 바꾸기');
+  renameBtn.setAttribute('aria-label', t('워커 이름 바꾸기'));
   renameBtn.appendChild(createEditIconSvg());
   renameBtn.addEventListener('click', event => {
     event.stopPropagation();
@@ -4100,7 +4156,7 @@ function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLEl
   if (worker.isDefault) {
     const def = document.createElement('span');
     def.className = 'chip';
-    def.textContent = '기본';
+    def.textContent = t('기본');
     nameWrap.appendChild(def);
   }
   const engineChip = document.createElement('span');
@@ -4122,7 +4178,7 @@ function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLEl
   modelSummaryBtn.type = 'button';
   modelSummaryBtn.className = 'worker-sub-picker';
   modelSummaryBtn.dataset.role = 'worker-model-btn';
-  modelSummaryBtn.title = '클릭하여 워커 모델·추론 강도 변경';
+  modelSummaryBtn.title = t('클릭하여 워커 모델·추론 강도 변경');
   modelSummaryBtn.addEventListener('click', event => {
     event.stopPropagation();
     const current = getCurrentWorkerRecord(projectId, worker.workerId);
@@ -4133,15 +4189,15 @@ function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLEl
   permBadge.type = 'button';
   permBadge.className = 'worker-sub-picker';
   permBadge.dataset.role = 'worker-perm-badge';
-  permBadge.title = '클릭하여 워커 권한 수준 변경';
+  permBadge.title = t('클릭하여 워커 권한 수준 변경');
   permBadge.addEventListener('click', event => {
     event.stopPropagation();
     const current = getCurrentWorkerRecord(projectId, worker.workerId);
     if (!current) return;
     openOptionPopover({
       anchor: permBadge,
-      title: '워커 권한 수준',
-      options: WORKER_PERMISSION_OPTIONS,
+      title: t('워커 권한 수준'),
+      options: WORKER_PERMISSION_OPTIONS.map(o => ({ ...o, title: t(o.title), subtitle: o.subtitle ? t(o.subtitle) : undefined })),
       currentValue: current.permissionMode,
       preferAbove: false,
       onSelect: nextPerm => {
@@ -4180,7 +4236,7 @@ function patchWorkerCardElement(
   const workerEngine = getWorkerEngine(worker);
   const workerCatalog = catalogForEngine(workerEngine);
   const modelLabelText = `${shortModelLabel(worker.model, workerCatalog)} · ${effortDisplay(worker.reasoningEffort, workerCatalog, worker.model)} ▾`;
-  const permShort = PERMISSION_SHORT_LABELS[worker.permissionMode] ?? worker.permissionMode;
+  const permShort = t(PERMISSION_SHORT_LABELS[worker.permissionMode] ?? worker.permissionMode);
 
   card.classList.toggle('expanded', isExpanded);
   const headerBtn = card.querySelector<HTMLElement>('[data-role="worker-header"]');
@@ -4246,21 +4302,21 @@ function patchWorkerCardElement(
       const stopBtn = document.createElement('button');
       stopBtn.type = 'button';
       stopBtn.className = 'btn btn-subtle btn-xs';
-      stopBtn.textContent = '정지';
+      stopBtn.textContent = t('정지');
       stopBtn.addEventListener('click', () => { void runWorkerAction(projectId, worker.workerId, 'stop'); });
       actions.append(stopBtn);
     } else if (nextActState === 'starting') {
       const startingBtn = document.createElement('button');
       startingBtn.type = 'button';
       startingBtn.className = 'btn btn-outline btn-xs';
-      startingBtn.textContent = '시작 중';
+      startingBtn.textContent = t('시작 중');
       startingBtn.disabled = true;
       actions.appendChild(startingBtn);
     } else {
       const startBtn = document.createElement('button');
       startBtn.type = 'button';
       startBtn.className = 'btn btn-outline btn-xs';
-      startBtn.textContent = '시작';
+      startBtn.textContent = t('시작');
       startBtn.addEventListener('click', () => { void runWorkerAction(projectId, worker.workerId, 'start'); });
       actions.appendChild(startBtn);
     }
@@ -4293,7 +4349,7 @@ function renderWorkersPanel(): void {
     const empty = document.createElement('div');
     empty.className = 'muted-text';
     empty.style.fontSize = '12px';
-    empty.textContent = '프로젝트를 선택하면 워커가 표시됩니다.';
+    empty.textContent = t('프로젝트를 선택하면 워커가 표시됩니다.');
     workerList.appendChild(empty);
     return;
   }
@@ -4406,7 +4462,7 @@ function renderSideChatPanel(focusThreadId?: string): void {
     const isPending = thread.messages.some(m => m.pending);
     const title = document.createElement('span');
     title.className = 'sidechat-card-title';
-    title.textContent = thread.title || '새 사이드 채팅';
+    title.textContent = thread.title === '새 사이드 채팅' || !thread.title ? t('새 사이드 채팅') : thread.title;
 
     const actions = document.createElement('div');
     actions.className = 'sidechat-card-actions';
@@ -4414,8 +4470,8 @@ function renderSideChatPanel(focusThreadId?: string): void {
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'icon-btn-sm';
-    delBtn.title = '사이드 채팅 닫기';
-    delBtn.setAttribute('aria-label', '사이드 채팅 닫기');
+    delBtn.title = t('사이드 채팅 닫기');
+    delBtn.setAttribute('aria-label', t('사이드 채팅 닫기'));
     delBtn.textContent = '×';
     delBtn.addEventListener('click', ev => {
       ev.stopPropagation();
@@ -4453,7 +4509,7 @@ function renderSideChatPanel(focusThreadId?: string): void {
             const startedAt = msg.startedAt ?? nowMs;
             elapsed.dataset.sidechatStarted = String(startedAt);
             const sec = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
-            elapsed.textContent = `답변 생성 중 · ${sec}초`;
+            elapsed.textContent = t('답변 생성 중 · {sec}초', { sec });
             pEl.append(spin, elapsed);
             turn.appendChild(pEl);
           } else if (msg.error) {
@@ -4465,7 +4521,7 @@ function renderSideChatPanel(focusThreadId?: string): void {
             const retryBtn = document.createElement('button');
             retryBtn.type = 'button';
             retryBtn.className = 'sidechat-retry-btn';
-            retryBtn.textContent = '다시 시도';
+            retryBtn.textContent = t('다시 시도');
             retryBtn.addEventListener('click', () => {
               const msgIdx = thread.messages.indexOf(msg);
               if (msgIdx >= 0) thread.messages.splice(msgIdx, 1);
@@ -4480,7 +4536,7 @@ function renderSideChatPanel(focusThreadId?: string): void {
             if (typeof msg.durationSec === 'number') {
               const meta = document.createElement('div');
               meta.className = 'sidechat-meta';
-              meta.textContent = `완료 · ${msg.durationSec}초`;
+              meta.textContent = t('완료 · {sec}초', { sec: msg.durationSec });
               aEl.appendChild(meta);
             }
             turn.appendChild(aEl);
@@ -4499,7 +4555,7 @@ function renderSideChatPanel(focusThreadId?: string): void {
       inputEl.type = 'text';
       inputEl.className = 'sidechat-input';
       inputEl.dataset.sidechatInputId = thread.id;
-      inputEl.placeholder = thread.messages.length === 0 ? '사이드 질문 입력 후 Enter...' : '추가 질문...';
+      inputEl.placeholder = thread.messages.length === 0 ? t('사이드 질문 입력 후 Enter...') : t('추가 질문...');
       inputEl.value = thread.draft;
       inputEl.disabled = isPending;
       inputEl.addEventListener('input', () => {
@@ -4516,7 +4572,7 @@ function renderSideChatPanel(focusThreadId?: string): void {
       const sendBtn = document.createElement('button');
       sendBtn.type = 'button';
       sendBtn.className = 'sidechat-send-btn';
-      sendBtn.textContent = '전송';
+      sendBtn.textContent = t('전송');
       sendBtn.disabled = isPending;
       sendBtn.addEventListener('click', () => {
         const q = inputEl.value.trim();
@@ -4571,7 +4627,7 @@ async function askInSideChat(projectId: string, threadId: string, question: stri
       body: JSON.stringify({ question: trimmed, history }),
     });
     entry.pending = false;
-    entry.answer = (res.answer ?? '').trim() || '(응답 없음)';
+    entry.answer = (res.answer ?? '').trim() || t('(응답 없음)');
     entry.durationSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
     thread.highlightUntil = Date.now() + 1200;
   } catch (error) {
@@ -5102,7 +5158,7 @@ async function handleLoadOlderRequests(): Promise<void> {
   state.loadingOlder = true;
   const loadBtn = el<HTMLButtonElement>('loadOlderBtn');
   loadBtn.disabled = true;
-  loadBtn.textContent = '불러오는 중...';
+  loadBtn.textContent = t('불러오는 중...');
 
   const scroller = el<HTMLElement>('conversationScroll');
   const prevHeight = scroller.scrollHeight;
@@ -5144,9 +5200,9 @@ async function handleLoadOlderRequests(): Promise<void> {
     state.loadingOlder = false;
     loadBtn.disabled = false;
     if (state.activeDetail) {
-      loadBtn.textContent = `이전 대화 더 불러오기 (${state.activeDetail.requests.length}/${state.activeDetail.totalRequests})`;
+      loadBtn.textContent = t('이전 대화 더 불러오기 ({loaded}/{total})', { loaded: state.activeDetail.requests.length, total: state.activeDetail.totalRequests });
     } else {
-      loadBtn.textContent = '이전 대화 더 불러오기';
+      loadBtn.textContent = t('이전 대화 더 불러오기');
     }
   }
 }
@@ -5195,35 +5251,35 @@ function remainingSeverityClass(remainingPct: number): string {
 }
 
 function formatWindowDuration(mins: number): string {
-  if (mins >= 10080) return '주간 한도';
-  if (mins >= 1440) return `${Math.round(mins / 1440)}일 한도`;
-  if (mins >= 60) return `${Math.round(mins / 60)}시간 한도`;
-  return `${mins}분 한도`;
+  if (mins >= 10080) return t('주간 한도');
+  if (mins >= 1440) return t('{count}일 한도', { count: Math.round(mins / 1440) });
+  if (mins >= 60) return t('{count}시간 한도', { count: Math.round(mins / 60) });
+  return t('{count}분 한도', { count: mins });
 }
 
 function formatWindowShortLabel(mins: number): string {
-  if (mins >= 10080) return '주간 한도';
-  if (mins >= 1440) return `${Math.round(mins / 1440)}일 한도`;
-  if (mins >= 60) return `${Math.round(mins / 60)}시간 한도`;
-  return `${mins}분 한도`;
+  if (mins >= 10080) return t('주간 한도');
+  if (mins >= 1440) return t('{count}일 한도', { count: Math.round(mins / 1440) });
+  if (mins >= 60) return t('{count}시간 한도', { count: Math.round(mins / 60) });
+  return t('{count}분 한도', { count: mins });
 }
 
 function formatResetCountdown(iso: string | null): string {
-  if (!iso) return '미사용';
+  if (!iso) return t('미사용');
   const target = new Date(iso);
-  if (Number.isNaN(target.getTime())) return '미사용';
+  if (Number.isNaN(target.getTime())) return t('미사용');
   const diffMs = target.getTime() - Date.now();
-  const clock = target.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  if (diffMs <= 0) return `곧 초기화 (${clock})`;
+  const clock = target.toLocaleString(getLanguage() === 'en' ? 'en-US' : 'ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  if (diffMs <= 0) return t('곧 초기화 ({clock})', { clock });
   const totalMins = Math.ceil(diffMs / 60_000);
   const days = Math.floor(totalMins / 1440);
   const hours = Math.floor((totalMins % 1440) / 60);
   const mins = totalMins % 60;
   const parts: string[] = [];
-  if (days > 0) parts.push(`${days}일`);
-  if (hours > 0) parts.push(`${hours}시간`);
-  if (days === 0 && mins > 0) parts.push(`${mins}분`);
-  return `${parts.join(' ') || '1분 미만'} 후 초기화 · ${clock}`;
+  if (days > 0) parts.push(t('{count}일', { count: days }));
+  if (hours > 0) parts.push(t('{count}시간', { count: hours }));
+  if (days === 0 && mins > 0) parts.push(t('{count}분', { count: mins }));
+  return t('{time} 후 초기화 · {clock}', { time: parts.join(' ') || t('1분 미만'), clock });
 }
 
 function formatTokenCount(count: number): string {
@@ -5331,27 +5387,27 @@ function renderUsageHoverPopover(): void {
     head.className = 'usage-hover-head';
     const title = document.createElement('span');
     title.className = 'usage-hover-title';
-    title.textContent = '남은 사용량';
+    title.textContent = t('남은 사용량');
     const badge = document.createElement('span');
     badge.className = 'usage-hover-badge';
-    badge.textContent = state.usageLoading ? '확인 중' : '-';
+    badge.textContent = state.usageLoading ? t('확인 중') : '-';
     head.append(title, badge);
     pop.appendChild(head);
     const note = document.createElement('div');
     note.className = 'usage-hover-sub';
-    note.textContent = state.usageLoading ? '연동된 AI 사용량을 불러오는 중...' : '사용량 정보를 불러올 수 없습니다.';
+    note.textContent = state.usageLoading ? t('연동된 AI 사용량을 불러오는 중...') : t('사용량 정보를 불러올 수 없습니다.');
     pop.appendChild(note);
   } else if (connected.length === 0) {
     const head = document.createElement('div');
     head.className = 'usage-hover-head';
     const title = document.createElement('span');
     title.className = 'usage-hover-title';
-    title.textContent = '남은 사용량';
+    title.textContent = t('남은 사용량');
     head.appendChild(title);
     pop.appendChild(head);
     const note = document.createElement('div');
     note.className = 'usage-hover-sub';
-    note.textContent = '연동된 AI 계정이 없습니다.';
+    note.textContent = t('연동된 AI 계정이 없습니다.');
     pop.appendChild(note);
   } else {
     const provider = resolveActiveUsageProvider(connected)!;
@@ -5373,7 +5429,7 @@ function renderUsageHoverPopover(): void {
     title.textContent = provider.label;
     const badge = document.createElement('span');
     badge.className = 'usage-hover-badge';
-    badge.textContent = provider.planType ? provider.planType.toUpperCase() : '연동됨';
+    badge.textContent = provider.planType ? provider.planType.toUpperCase() : t('연동됨');
     head.append(title, badge);
     sec.appendChild(head);
 
@@ -5404,7 +5460,7 @@ function renderUsageHoverPopover(): void {
           lbl.textContent = formatWindowShortLabel(win.windowDurationMins);
           const pct = document.createElement('span');
           pct.className = `mono-text ${sev}`.trim();
-          pct.textContent = `${rem}% 남음`;
+          pct.textContent = t('{rem}% 남음', { rem });
           top.append(lbl, pct);
 
           const track = document.createElement('div');
@@ -5430,8 +5486,8 @@ function renderUsageHoverPopover(): void {
       const sub = document.createElement('div');
       sub.className = 'usage-hover-sub';
       sub.textContent = tok
-        ? `현재 세션 ${formatTokenCount(tok.totalTokens)} tok 사용`
-        : (provider.note ?? '연동됨 · 세션 토큰 대기 중');
+        ? t('현재 세션 {tokens} tok 사용', { tokens: formatTokenCount(tok.totalTokens) })
+        : (provider.note ?? t('연동됨 · 세션 토큰 대기 중'));
       sec.appendChild(sub);
     }
     pop.appendChild(sec);
@@ -5440,7 +5496,7 @@ function renderUsageHoverPopover(): void {
   const foot = document.createElement('div');
   foot.className = 'usage-hover-foot';
   const hint = document.createElement('span');
-  hint.textContent = '클릭하여 상세 보기';
+  hint.textContent = t('클릭하여 상세 보기');
   const time = document.createElement('span');
   time.textContent = usage?.fetchedAt ? shortTime(usage.fetchedAt) : '';
   foot.append(hint, time);
@@ -5508,7 +5564,7 @@ function renderUsageModal(): void {
     const loading = document.createElement('div');
     loading.className = 'muted-text';
     loading.style.fontSize = '12.5px';
-    loading.textContent = state.usageLoading ? '실시간 사용량을 불러오는 중입니다...' : '사용량 정보를 불러올 수 없습니다.';
+    loading.textContent = state.usageLoading ? t('실시간 사용량을 불러오는 중입니다...') : t('사용량 정보를 불러올 수 없습니다.');
     container.appendChild(loading);
     return;
   }
@@ -5519,7 +5575,7 @@ function renderUsageModal(): void {
     emptyCard.className = 'settings-card';
     const note = document.createElement('div');
     note.className = 'settings-hint';
-    note.textContent = '연동된 AI 계정이 없습니다. 사용할 AI CLI에 로그인하면 실시간 사용량이 자동으로 표시됩니다.';
+    note.textContent = t('연동된 AI 계정이 없습니다. 사용할 AI CLI에 로그인하면 실시간 사용량이 자동으로 표시됩니다.');
     emptyCard.appendChild(note);
     container.appendChild(emptyCard);
     return;
@@ -5556,7 +5612,7 @@ function renderUsageModal(): void {
     const fetched = document.createElement('span');
     fetched.className = 'muted-text';
     fetched.style.fontSize = '11px';
-    fetched.textContent = `${shortTime(usage.fetchedAt)} 기준`;
+    fetched.textContent = t('{time} 기준', { time: shortTime(usage.fetchedAt) });
     head.append(titleWrap, fetched);
     card.appendChild(head);
 
@@ -5587,7 +5643,7 @@ function renderUsageModal(): void {
         lbl.textContent = formatWindowDuration(win.windowDurationMins);
         const pct = document.createElement('span');
         pct.className = `usage-meter-pct ${sev}`.trim();
-        pct.textContent = `${rem}% 남음`;
+        pct.textContent = t('{rem}% 남음', { rem });
         top.append(lbl, pct);
 
         const track = document.createElement('div');
@@ -5602,7 +5658,7 @@ function renderUsageModal(): void {
         const resetTxt = document.createElement('span');
         resetTxt.textContent = formatResetCountdown(win.resetsAt);
         const usedTxt = document.createElement('span');
-        usedTxt.textContent = `${win.usedPercent}% 사용됨`;
+        usedTxt.textContent = t('{pct}% 사용됨', { pct: win.usedPercent });
         sub.append(resetTxt, usedTxt);
 
         block.append(top, track, sub);
@@ -5615,12 +5671,12 @@ function renderUsageModal(): void {
       creditHint.className = 'settings-hint';
       const notes: string[] = [];
       if (provider.resetCreditsAvailable > 0) {
-        notes.push(`한도 초기화 크레딧 ${provider.resetCreditsAvailable}회 보유`);
+        notes.push(t('한도 초기화 크레딧 {count}회 보유', { count: provider.resetCreditsAvailable }));
       }
       if (provider.creditsUnlimited) {
-        notes.push('추가 크레딧 무제한');
+        notes.push(t('추가 크레딧 무제한'));
       } else if (provider.creditsBalance && provider.creditsBalance !== '0') {
-        notes.push(`추가 크레딧 잔액: ${provider.creditsBalance}`);
+        notes.push(t('추가 크레딧 잔액: {balance}', { balance: provider.creditsBalance }));
       }
       creditHint.textContent = notes.join(' · ');
       card.appendChild(creditHint);
@@ -5631,10 +5687,10 @@ function renderUsageModal(): void {
       const grid = document.createElement('div');
       grid.className = 'usage-token-grid';
       const cells: Array<[string, string]> = [
-        ['세션 합계', formatTokenCount(tok.totalTokens)],
-        ['입력 토큰', `${formatTokenCount(tok.inputTokens)}${tok.cachedInputTokens > 0 ? ` (캐시 ${formatTokenCount(tok.cachedInputTokens)})` : ''}`],
-        ['출력 토큰', formatTokenCount(tok.outputTokens)],
-        ['추론 토큰', formatTokenCount(tok.reasoningTokens)],
+        [t('세션 합계'), formatTokenCount(tok.totalTokens)],
+        [t('입력 토큰'), `${formatTokenCount(tok.inputTokens)}${tok.cachedInputTokens > 0 ? ` (${t('캐시 {count}', { count: formatTokenCount(tok.cachedInputTokens) })})` : ''}`],
+        [t('출력 토큰'), formatTokenCount(tok.outputTokens)],
+        [t('추론 토큰'), formatTokenCount(tok.reasoningTokens)],
       ];
       for (const [k, v] of cells) {
         const cell = document.createElement('div');
@@ -5658,10 +5714,10 @@ function renderUsageModal(): void {
         const ctxTop = document.createElement('div');
         ctxTop.className = 'usage-meter-sub';
         const ctxLbl = document.createElement('span');
-        ctxLbl.textContent = `컨텍스트 여유 (${formatTokenCount(Math.max(0, tok.contextWindow - tok.totalTokens))} / ${formatTokenCount(tok.contextWindow)})`;
+        ctxLbl.textContent = `${t('컨텍스트 여유')} (${formatTokenCount(Math.max(0, tok.contextWindow - tok.totalTokens))} / ${formatTokenCount(tok.contextWindow)})`;
         const ctxVal = document.createElement('span');
         ctxVal.className = `mono-text ${sev}`.trim();
-        ctxVal.textContent = `${ctxRem}% 남음`;
+        ctxVal.textContent = t('{rem}% 남음', { rem: ctxRem });
         ctxTop.append(ctxLbl, ctxVal);
         const track = document.createElement('div');
         track.className = 'usage-bar-track';
@@ -5778,26 +5834,26 @@ function renderCliSetupModal(): void {
   const doneBtn = el<HTMLButtonElement>('cliSetupDoneBtn');
 
   recheckBtn.disabled = state.cliSetupChecking;
-  recheckBtn.textContent = state.cliSetupChecking ? '확인 중...' : '다시 확인';
+  recheckBtn.textContent = state.cliSetupChecking ? t('확인 중...') : t('다시 확인');
 
   const diag = state.diagnostics;
   listEl.innerHTML = '';
 
   if (!diag) {
     summaryEl.className = 'cli-setup-summary';
-    summaryEl.textContent = '로컬 PC의 CLI 설치 및 로그인 상태를 확인하는 중입니다...';
-    doneBtn.textContent = '나중에 하기';
+    summaryEl.textContent = t('로컬 PC의 CLI 설치 및 로그인 상태를 확인하는 중입니다...');
+    doneBtn.textContent = t('나중에 하기');
     return;
   }
 
   const ready = !needsInitialCliSetup(diag);
   summaryEl.className = `cli-setup-summary${ready ? ' is-ready' : ''}`;
   if (ready) {
-    summaryEl.textContent = '필수 CLI 환경이 모두 준비되었습니다. 바로 프로젝트를 등록해 작업을 시작할 수 있습니다.';
-    doneBtn.textContent = '시작하기';
+    summaryEl.textContent = t('필수 CLI 환경이 모두 준비되었습니다. 바로 프로젝트를 등록해 작업을 시작할 수 있습니다.');
+    doneBtn.textContent = t('시작하기');
   } else {
-    summaryEl.textContent = 'hcom_gui는 로컬에 설치된 AI CLI와 연동해 동작합니다. 아래에서 미설치·미로그인 항목을 PowerShell에서 준비한 뒤 “다시 확인”을 눌러 주세요. (Codex CLI 또는 Antigravity CLI 중 1개 이상과 hcom CLI 필요)';
-    doneBtn.textContent = '나중에 하기';
+    summaryEl.textContent = t('hcom_gui는 로컬에 설치된 AI CLI와 연동해 동작합니다. 아래에서 미설치·미로그인 항목을 PowerShell에서 준비한 뒤 “다시 확인”을 눌러 주세요. (Codex CLI 또는 Antigravity CLI 중 1개 이상과 hcom CLI 필요)');
+    doneBtn.textContent = t('나중에 하기');
   }
 
   for (const guide of CLI_SETUP_GUIDES) {
@@ -5814,19 +5870,19 @@ function renderCliSetupModal(): void {
     nameEl.textContent = guide.title;
     const roleTag = document.createElement('span');
     roleTag.className = 'cli-setup-role-tag';
-    roleTag.textContent = guide.roleTag;
+    roleTag.textContent = t(guide.roleTag);
     titleWrap.append(nameEl, roleTag);
 
     const badge = document.createElement('span');
     if (isCliReady(check)) {
       badge.className = 'cli-setup-badge is-ready';
-      badge.textContent = '준비됨';
+      badge.textContent = t('준비됨');
     } else if (check.ok && check.authenticated === false) {
       badge.className = 'cli-setup-badge is-auth';
-      badge.textContent = '로그인 필요';
+      badge.textContent = t('로그인 필요');
     } else {
       badge.className = 'cli-setup-badge is-missing';
-      badge.textContent = '미설치';
+      badge.textContent = t('미설치');
     }
 
     head.append(titleWrap, badge);
@@ -5835,11 +5891,11 @@ function renderCliSetupModal(): void {
     const detail = document.createElement('div');
     detail.className = 'cli-setup-detail';
     if (isCliReady(check)) {
-      detail.textContent = check.version ? `버전: ${check.version}` : '연결 준비 완료';
+      detail.textContent = check.version ? t('버전: {version}', { version: check.version }) : t('연결 준비 완료');
     } else if (check.ok && check.authenticated === false) {
-      detail.textContent = check.authReason || '터미널에서 먼저 로그인해 주세요.';
+      detail.textContent = check.authReason || t('터미널에서 먼저 로그인해 주세요.');
     } else {
-      detail.textContent = check.error || '실행 파일을 찾을 수 없습니다. 아래 명령어로 설치해 주세요.';
+      detail.textContent = check.error || t('실행 파일을 찾을 수 없습니다. 아래 명령어로 설치해 주세요.');
     }
     card.appendChild(detail);
 
@@ -5855,7 +5911,7 @@ function renderCliSetupModal(): void {
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'btn btn-outline btn-xs';
-      copyBtn.textContent = '복사';
+      copyBtn.textContent = t('복사');
       copyBtn.addEventListener('click', () => { void copyText(cmdToRun, copyBtn); });
 
       cmdRow.append(codeEl, copyBtn);
@@ -5864,13 +5920,13 @@ function renderCliSetupModal(): void {
       const actions = document.createElement('div');
       actions.className = 'cli-setup-actions';
       const hintEl = document.createElement('span');
-      hintEl.textContent = !check.ok && guide.altHint ? guide.altHint : '완료 후 하단의 다시 확인을 눌러 주세요.';
+      hintEl.textContent = !check.ok && guide.altHint ? t(guide.altHint) : t('완료 후 하단의 다시 확인을 눌러 주세요.');
       const docsLink = document.createElement('a');
       docsLink.className = 'cli-setup-link';
       docsLink.href = guide.docsUrl;
       docsLink.target = '_blank';
       docsLink.rel = 'noopener noreferrer';
-      docsLink.textContent = '공식 안내 열기 ↗';
+      docsLink.textContent = t('공식 안내 열기 ↗');
       actions.append(hintEl, docsLink);
       card.appendChild(actions);
     }
@@ -5940,7 +5996,7 @@ async function handleSwitchOrchestratorEngine(nextEngine: AiEngine): Promise<voi
       body: JSON.stringify({ aiEngine: nextEngine }),
     });
     applyEventDelta(projectId, { codex: res.codex });
-    showNotice(`오케스트레이터 AI를 ${engineLabel(nextEngine)}(으)로 변경했습니다.`, false, 1800);
+    showNotice(t('오케스트레이터 AI를 {engine}(으)로 변경했습니다.', { engine: engineLabel(nextEngine) }), false, 1800);
   } catch (error) {
     errBox.textContent = error instanceof Error ? error.message : String(error);
     errBox.classList.remove('hidden');
@@ -5961,13 +6017,13 @@ async function handleSwitchWorkerEngine(workerId: string, nextEngine: AiEngine):
   state.settingsSwitching = true;
   renderSettingsModal();
   try {
-    showNotice(`워커(${worker.name}) AI를 ${engineLabel(nextEngine)}(으)로 변경하는 중입니다...`);
+    showNotice(t('워커({name}) AI를 {engine}(으)로 변경하는 중입니다...', { name: worker.name, engine: engineLabel(nextEngine) }));
     const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/settings`, {
       method: 'PATCH',
       body: JSON.stringify({ aiEngine: nextEngine, applyNow: true }),
     });
     applyEventDelta(projectId, { worker: res.worker });
-    showNotice(`워커(${worker.name}) AI가 ${engineLabel(nextEngine)}(으)로 변경되었습니다.`, false, 1800);
+    showNotice(t('워커({name}) AI가 {engine}(으)로 변경되었습니다.', { name: worker.name, engine: engineLabel(nextEngine) }), false, 1800);
   } catch (error) {
     showNotice(null);
     errBox.textContent = error instanceof Error ? error.message : String(error);
@@ -5984,7 +6040,7 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   themeGroup.className = 'settings-group';
   const themeTitle = document.createElement('div');
   themeTitle.className = 'settings-group-title';
-  themeTitle.textContent = '화면 테마';
+  themeTitle.textContent = t('화면 테마');
   themeGroup.appendChild(themeTitle);
 
   const themeCard = document.createElement('div');
@@ -5993,14 +6049,14 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   themeRow.className = 'settings-row';
   const themeLbl = document.createElement('span');
   themeLbl.className = 'settings-row-label';
-  themeLbl.textContent = '테마 모드';
+  themeLbl.textContent = t('테마 모드');
   const themeSeg = document.createElement('div');
   themeSeg.className = 'engine-segmented';
   for (const [mode, label] of [['light', '라이트'], ['system', '시스템'], ['dark', '다크']] as const) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `engine-seg-btn${state.themeMode === mode ? ' is-active' : ''}`;
-    btn.textContent = label;
+    btn.textContent = t(label);
     btn.addEventListener('click', () => {
       applyThemeMode(mode);
       renderSettingsModal();
@@ -6011,6 +6067,45 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   themeCard.appendChild(themeRow);
   themeGroup.appendChild(themeCard);
 
+  // 1-2. 앱 언어 (한국어 / English)
+  const langGroup = document.createElement('div');
+  langGroup.className = 'settings-group';
+  const langTitle = document.createElement('div');
+  langTitle.className = 'settings-group-title';
+  langTitle.textContent = t('언어');
+  langGroup.appendChild(langTitle);
+
+  const langCard = document.createElement('div');
+  langCard.className = 'settings-card';
+  const langRow = document.createElement('div');
+  langRow.className = 'settings-row';
+  const langLbl = document.createElement('span');
+  langLbl.className = 'settings-row-label';
+  langLbl.textContent = t('앱 언어');
+  const langSeg = document.createElement('div');
+  langSeg.className = 'engine-segmented';
+  const currentLang = getLanguage();
+  for (const [langCode, label] of [['ko', '한국어'], ['en', 'English']] as const) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `engine-seg-btn${currentLang === langCode ? ' is-active' : ''}`;
+    btn.dataset.languageOption = langCode;
+    btn.textContent = label;
+    btn.disabled = state.languageSaving;
+    btn.setAttribute('aria-pressed', String(currentLang === langCode));
+    btn.addEventListener('click', () => {
+      if (getLanguage() === langCode) return;
+      void applyLanguageChange(langCode);
+    });
+    langSeg.appendChild(btn);
+  }
+  langRow.append(langLbl, langSeg);
+  const langHint = document.createElement('div');
+  langHint.className = 'settings-hint';
+  langHint.textContent = t('화면 언어를 변경합니다. AI 응답과 대화 내용은 변경하지 않습니다.');
+  langCard.append(langRow, langHint);
+  langGroup.appendChild(langCard);
+
   // 2. CLI 환경 진단
   const cliGroup = document.createElement('div');
   cliGroup.className = 'settings-group';
@@ -6018,13 +6113,13 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   cliTitleRow.className = 'settings-card-head';
   const cliTitle = document.createElement('div');
   cliTitle.className = 'settings-group-title';
-  cliTitle.textContent = '로컬 CLI 연결 상태';
+  cliTitle.textContent = t('로컬 CLI 연결 상태');
   const cliActions = document.createElement('div');
   cliActions.className = 'settings-cli-actions';
   const setupGuideBtn = document.createElement('button');
   setupGuideBtn.type = 'button';
   setupGuideBtn.className = 'btn btn-outline btn-xs';
-  setupGuideBtn.textContent = '설치 안내';
+  setupGuideBtn.textContent = t('설치 안내');
   setupGuideBtn.addEventListener('click', () => {
     closeModal('settingsModal');
     openCliSetupModal();
@@ -6032,7 +6127,7 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   const recheckBtn = document.createElement('button');
   recheckBtn.type = 'button';
   recheckBtn.className = 'btn btn-outline btn-xs';
-  recheckBtn.textContent = '다시 확인';
+  recheckBtn.textContent = t('다시 확인');
   recheckBtn.addEventListener('click', () => {
     void loadDiagnostics(true);
     void loadCliUpdates(true);
@@ -6047,7 +6142,7 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   if (!diag) {
     const loading = document.createElement('div');
     loading.className = 'settings-hint';
-    loading.textContent = 'CLI 연결 상태를 확인하는 중입니다...';
+    loading.textContent = t('CLI 연결 상태를 확인하는 중입니다...');
     cliCard.appendChild(loading);
   } else {
     for (const [key, label, check] of [
@@ -6075,10 +6170,10 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
       verSpan.style.maxWidth = '220px';
       verSpan.title = check.path || check.error || check.authReason || '';
       verSpan.textContent = !check.ok
-        ? (check.error || '미설치')
+        ? (check.error || t('미설치'))
         : (check.authenticated === false
-          ? (check.authReason || '로그인 필요')
-          : (check.version || '연결됨'));
+          ? (check.authReason || t('로그인 필요'))
+          : (check.version || t('연결됨')));
       rightWrap.appendChild(verSpan);
 
       const upd = state.cliUpdates?.items?.[key];
@@ -6094,7 +6189,7 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
           updBtn.type = 'button';
           updBtn.className = 'btn btn-primary btn-xs';
           updBtn.disabled = updating;
-          updBtn.textContent = updating ? '업데이트 중...' : '업데이트';
+          updBtn.textContent = updating ? t('업데이트 중...') : t('업데이트');
           updBtn.addEventListener('click', () => { void handleRunCliUpdate(key, label); });
           rightWrap.appendChild(updBtn);
         } else if (upd.updateCommand) {
@@ -6102,10 +6197,10 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
           copyBtn.type = 'button';
           copyBtn.className = 'btn btn-outline btn-xs';
           copyBtn.title = upd.note || upd.updateCommand;
-          copyBtn.textContent = '명령 복사';
+          copyBtn.textContent = t('명령 복사');
           copyBtn.addEventListener('click', () => {
             void navigator.clipboard?.writeText(upd.updateCommand!).then(() => {
-              showNotice(`${label} 업데이트 명령을 복사했습니다: ${upd.updateCommand}`, false, 2600);
+              showNotice(t('{label} 업데이트 명령을 복사했습니다: {cmd}', { label, cmd: upd.updateCommand! }), false, 2600);
             });
           });
           rightWrap.appendChild(copyBtn);
@@ -6121,7 +6216,7 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
           checkBtn.type = 'button';
           checkBtn.className = 'btn btn-outline btn-xs';
           checkBtn.disabled = updating;
-          checkBtn.textContent = updating ? '확인 중...' : '업데이트 확인';
+          checkBtn.textContent = updating ? t('확인 중...') : t('업데이트 확인');
           checkBtn.addEventListener('click', () => { void handleRunCliUpdate(key, label); });
           rightWrap.appendChild(checkBtn);
         }
@@ -6133,7 +6228,7 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   }
   cliGroup.appendChild(cliCard);
 
-  return [themeGroup, cliGroup];
+  return [themeGroup, langGroup, cliGroup];
 }
 
 function buildAppUpdateSettingsGroup(): HTMLElement {
@@ -6141,7 +6236,7 @@ function buildAppUpdateSettingsGroup(): HTMLElement {
   group.className = 'settings-group';
   const title = document.createElement('div');
   title.className = 'settings-group-title';
-  title.textContent = '앱 정보 및 업데이트';
+  title.textContent = t('앱 정보 및 업데이트');
   group.appendChild(title);
 
   const card = document.createElement('div');
@@ -6151,7 +6246,7 @@ function buildAppUpdateSettingsGroup(): HTMLElement {
   verRow.className = 'settings-row';
   const verLbl = document.createElement('span');
   verLbl.className = 'settings-row-label';
-  verLbl.textContent = '현재 버전';
+  verLbl.textContent = t('현재 버전');
   const verVal = document.createElement('span');
   verVal.className = 'mono-text';
   verVal.style.fontSize = '12px';
@@ -6163,7 +6258,7 @@ function buildAppUpdateSettingsGroup(): HTMLElement {
   dirRow.className = 'settings-row';
   const dirLbl = document.createElement('span');
   dirLbl.className = 'settings-row-label';
-  dirLbl.textContent = '사용자 데이터 경로';
+  dirLbl.textContent = t('사용자 데이터 경로');
   const dirVal = document.createElement('span');
   dirVal.className = 'mono-text truncate';
   dirVal.style.fontSize = '11.5px';
@@ -6181,15 +6276,15 @@ function buildAppUpdateSettingsGroup(): HTMLElement {
   actionRow.className = 'settings-row';
   const actLbl = document.createElement('span');
   actLbl.className = 'settings-row-label';
-  actLbl.textContent = '설치 파일 업데이트';
+  actLbl.textContent = t('설치 파일 업데이트');
   const updateBtn = document.createElement('button');
   updateBtn.type = 'button';
   updateBtn.className = 'btn btn-outline btn-xs';
-  updateBtn.textContent = '최신 설치 파일(.exe) 실행';
+  updateBtn.textContent = t('최신 설치 파일(.exe) 실행');
   updateBtn.addEventListener('click', async () => {
     errBox.classList.add('hidden');
     if (!window.hcomGui) {
-      errBox.textContent = '설치형 데스크톱 앱에서만 설치 파일 실행 업데이트를 지원합니다.';
+      errBox.textContent = t('설치형 데스크톱 앱에서만 설치 파일 실행 업데이트를 지원합니다.');
       errBox.classList.remove('hidden');
       return;
     }
@@ -6213,11 +6308,11 @@ function renderSettingsModal(): void {
   clearChildren(content);
 
   if (!detail) {
-    projLabel.textContent = '선택된 프로젝트 없음';
+    projLabel.textContent = t('선택된 프로젝트 없음');
     const empty = document.createElement('div');
     empty.className = 'muted-text';
     empty.style.fontSize = '12.5px';
-    empty.textContent = '왼쪽 목록에서 프로젝트를 선택하면 오케스트레이터와 워커의 AI를 설정할 수 있습니다.';
+    empty.textContent = t('왼쪽 목록에서 프로젝트를 선택하면 오케스트레이터와 워커의 AI를 설정할 수 있습니다.');
     content.appendChild(empty);
     for (const g of buildAppearanceAndCliSettingsGroups()) content.appendChild(g);
     content.appendChild(buildAppUpdateSettingsGroup());
@@ -6233,7 +6328,7 @@ function renderSettingsModal(): void {
   orchGroup.className = 'settings-group';
   const orchTitle = document.createElement('div');
   orchTitle.className = 'settings-group-title';
-  orchTitle.textContent = '오케스트레이터';
+  orchTitle.textContent = t('오케스트레이터');
   orchGroup.appendChild(orchTitle);
 
   const orchCard = document.createElement('div');
@@ -6247,7 +6342,7 @@ function renderSettingsModal(): void {
   const orchNameWrap = document.createElement('div');
   orchNameWrap.className = 'settings-card-name';
   const orchNameTxt = document.createElement('span');
-  orchNameTxt.textContent = '메인 오케스트레이터';
+  orchNameTxt.textContent = t('메인 오케스트레이터');
   orchNameWrap.append(orchNameTxt);
   orchHead.append(orchNameWrap);
   orchCard.appendChild(orchHead);
@@ -6256,7 +6351,7 @@ function renderSettingsModal(): void {
   orchAiRow.className = 'settings-row';
   const orchAiLbl = document.createElement('span');
   orchAiLbl.className = 'settings-row-label';
-  orchAiLbl.textContent = 'AI 종류';
+  orchAiLbl.textContent = t('AI 종류');
   const orchSeg = document.createElement('div');
   orchSeg.className = 'engine-segmented';
   const orchReasons: string[] = [];
@@ -6281,7 +6376,7 @@ function renderSettingsModal(): void {
   orchModelRow.className = 'settings-row';
   const orchModelLbl = document.createElement('span');
   orchModelLbl.className = 'settings-row-label';
-  orchModelLbl.textContent = '모델 · 추론';
+  orchModelLbl.textContent = t('모델 · 추론');
   const orchModelBtn = document.createElement('button');
   orchModelBtn.type = 'button';
   orchModelBtn.className = 'worker-pill-btn';
@@ -6311,7 +6406,7 @@ function renderSettingsModal(): void {
   if (orchBusy) {
     const busyHint = document.createElement('div');
     busyHint.className = 'settings-hint is-warn';
-    busyHint.textContent = '작업 진행 중에는 오케스트레이터 AI를 변경할 수 없습니다. 작업 완료 후 변경해 주세요.';
+    busyHint.textContent = t('작업 진행 중에는 오케스트레이터 AI를 변경할 수 없습니다. 작업 완료 후 변경해 주세요.');
     orchCard.appendChild(busyHint);
   } else {
     const otherEngine: AiEngine = orchEngine === 'codex' ? 'agy' : 'codex';
@@ -6319,8 +6414,8 @@ function renderSettingsModal(): void {
     const hint = document.createElement('div');
     hint.className = 'settings-hint';
     hint.textContent = hasSavedOther
-      ? `${engineLabel(otherEngine)}로 전환하면 저장된 세션을 이어서 사용하며, 그동안 다른 AI와 나눈 대화 맥락도 첫 메시지에 자동 인계됩니다.`
-      : 'AI를 전환하면 첫 메시지 전송 시 직전 AI와의 대화 맥락이 자동 인계되며, 원래 AI로 돌아오면 기존 세션을 이어서 사용합니다.';
+      ? t('{engine}로 전환하면 저장된 세션을 이어서 사용하며, 그동안 다른 AI와 나눈 대화 맥락도 첫 메시지에 자동 인계됩니다.', { engine: engineLabel(otherEngine) })
+      : t('AI를 전환하면 첫 메시지 전송 시 직전 AI와의 대화 맥락이 자동 인계되며, 원래 AI로 돌아오면 기존 세션을 이어서 사용합니다.');
     orchCard.appendChild(hint);
   }
   for (const reason of orchReasons) {
@@ -6337,7 +6432,7 @@ function renderSettingsModal(): void {
   workersGroup.className = 'settings-group';
   const workersTitle = document.createElement('div');
   workersTitle.className = 'settings-group-title';
-  workersTitle.textContent = `워커 (${workers.length})`;
+  workersTitle.textContent = t('워커 ({count})', { count: workers.length });
   workersGroup.appendChild(workersTitle);
 
   for (const worker of workers) {
@@ -6362,7 +6457,7 @@ function renderSettingsModal(): void {
     if (worker.isDefault) {
       const def = document.createElement('span');
       def.className = 'chip';
-      def.textContent = '기본';
+      def.textContent = t('기본');
       nameWrap.appendChild(def);
     }
     head.append(nameWrap);
@@ -6372,7 +6467,7 @@ function renderSettingsModal(): void {
     aiRow.className = 'settings-row';
     const aiLbl = document.createElement('span');
     aiLbl.className = 'settings-row-label';
-    aiLbl.textContent = 'AI 종류';
+    aiLbl.textContent = t('AI 종류');
     const seg = document.createElement('div');
     seg.className = 'engine-segmented';
     const wReasons: string[] = [];
@@ -6397,7 +6492,7 @@ function renderSettingsModal(): void {
     modelRow.className = 'settings-row';
     const modelLbl = document.createElement('span');
     modelLbl.className = 'settings-row-label';
-    modelLbl.textContent = '모델 · 추론';
+    modelLbl.textContent = t('모델 · 추론');
     const modelBtn = document.createElement('button');
     modelBtn.type = 'button';
     modelBtn.className = 'worker-pill-btn';
@@ -6425,7 +6520,7 @@ function renderSettingsModal(): void {
     if (wBusy) {
       const busyHint = document.createElement('div');
       busyHint.className = 'settings-hint is-warn';
-      busyHint.textContent = '작업 진행 중에는 워커 AI를 변경할 수 없습니다. 작업 완료 후 변경해 주세요.';
+      busyHint.textContent = t('작업 진행 중에는 워커 AI를 변경할 수 없습니다. 작업 완료 후 변경해 주세요.');
       card.appendChild(busyHint);
     }
     for (const reason of wReasons) {
@@ -6478,7 +6573,7 @@ async function handleUpdateWorkerSettings(
       }),
     });
     applyEventDelta(projectId, { worker: res.worker });
-    showNotice('워커 설정을 저장했습니다.', false, 1500);
+    showNotice(t('워커 설정을 저장했습니다.'), false, 1500);
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
@@ -6486,7 +6581,7 @@ async function handleUpdateWorkerSettings(
 
 async function handleWorkerTerminalInput(projectId: string, workerId: string, decision: 'approve' | 'deny'): Promise<void> {
   try {
-    showNotice(decision === 'approve' ? '워커에게 승인(Enter)을 전달했습니다...' : '워커에게 거절(Esc)을 전달했습니다...');
+    showNotice(decision === 'approve' ? t('워커에게 승인(Enter)을 전달했습니다...') : t('워커에게 거절(Esc)을 전달했습니다...'));
     const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/input`, {
       method: 'POST',
       body: JSON.stringify({ decision }),
@@ -6503,7 +6598,7 @@ async function handleWorkerTerminalInput(projectId: string, workerId: string, de
 
 async function runWorkerAction(projectId: string, workerId: string, action: 'start' | 'stop'): Promise<void> {
   try {
-    showNotice(action === 'start' ? '워커를 시작하는 중입니다...' : '워커를 정지하는 중입니다...');
+    showNotice(action === 'start' ? t('워커를 시작하는 중입니다...') : t('워커를 정지하는 중입니다...'));
     const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/${action}`, { method: 'POST' });
     showNotice(null);
     applyEventDelta(projectId, { worker: res.worker });
@@ -6534,7 +6629,7 @@ function syncAddWorkerModalLabels(): void {
   el<HTMLButtonElement>('addWorkerModelEffortBtn').textContent =
     `${shortModelLabel(model, catalog)} · ${effortDisplay(effort, catalog, model)}`;
   el<HTMLButtonElement>('addWorkerPermBtn').textContent =
-    `${PERMISSION_SHORT_LABELS[permissionMode] ?? permissionMode} ▾`;
+    `${t(PERMISSION_SHORT_LABELS[permissionMode] ?? permissionMode)} ▾`;
 }
 
 function closeComposerAutocomplete(): void {
@@ -6584,10 +6679,10 @@ function renderComposerAutocomplete(): void {
   const header = document.createElement('div');
   header.className = 'composer-ac-header';
   const title = document.createElement('span');
-  title.textContent = state.acKind === 'slash' ? '슬래시 명령 · 스킬 (/)' : '워커 · 프로젝트 파일 멘션 (@)';
+  title.textContent = state.acKind === 'slash' ? t('슬래시 명령 · 스킬 (/)') : t('워커 · 프로젝트 파일 멘션 (@)');
   const hint = document.createElement('span');
   hint.className = 'composer-ac-hint';
-  hint.textContent = '↑↓ 이동 · Enter/Tab 선택 · Esc 닫기';
+  hint.textContent = t('↑↓ 이동 · Enter/Tab 선택 · Esc 닫기');
   header.append(title, hint);
 
   const list = document.createElement('div');
@@ -6596,12 +6691,12 @@ function renderComposerAutocomplete(): void {
   if (state.acLoading && state.acItems.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'composer-ac-empty';
-    empty.textContent = '목록 불러오는 중...';
+    empty.textContent = t('목록 불러오는 중...');
     list.append(empty);
   } else if (state.acItems.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'composer-ac-empty';
-    empty.textContent = state.acKind === 'slash' ? '일치하는 명령이나 스킬이 없습니다.' : '일치하는 워커나 파일이 없습니다.';
+    empty.textContent = state.acKind === 'slash' ? t('일치하는 명령이나 스킬이 없습니다.') : t('일치하는 워커나 파일이 없습니다.');
     list.append(empty);
   } else {
     state.acItems.forEach((item, idx) => {
@@ -6669,7 +6764,7 @@ function setComposerModeChip(mode: 'btw' | 'plan' | 'fast' | 'review' | null): v
       chip.textContent = mode;
       chip.classList.remove('hidden');
       if (mode !== 'btw') chip.classList.add(`is-mode-${mode}`);
-      chip.title = `클릭하거나 Backspace로 ${mode} 모드 해제`;
+      chip.title = t('클릭하거나 Backspace로 {mode} 모드 해제', { mode });
     } else {
       chip.classList.add('hidden');
     }
@@ -6679,7 +6774,7 @@ function setComposerModeChip(mode: 'btw' | 'plan' | 'fast' | 'review' | null): v
 
 async function handleCompactProjectSession(projectId: string): Promise<void> {
   try {
-    showNotice('대화 맥락을 압축해 새 세션으로 인계하는 중...', false, 2000);
+    showNotice(t('대화 맥락을 압축해 새 세션으로 인계하는 중...'), false, 2000);
     const res = await api<{ snapshot: ProjectSnapshot; compactedCount: number }>(
       `/api/projects/${encodeURIComponent(projectId)}/compact`,
       { method: 'POST' },
@@ -6689,7 +6784,7 @@ async function handleCompactProjectSession(projectId: string): Promise<void> {
       if (idx >= 0) state.projects[idx] = res.snapshot;
       renderProjectList();
     }
-    showNotice(`최근 ${res.compactedCount}턴 맥락을 요약 압축했습니다. 다음 메시지부터 가벼운 새 세션으로 이어집니다.`, false, 3200);
+    showNotice(t('최근 {count}턴 맥락을 요약 압축했습니다. 다음 메시지부터 가벼운 새 세션으로 이어집니다.', { count: res.compactedCount }), false, 3200);
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
@@ -6811,7 +6906,7 @@ function updateComposerAutocomplete(): void {
         kind: c.source,
         label: `/${c.name}`,
         description: c.description,
-        badge: c.source === 'builtin' ? '앱 명령' : (c.scope === 'project' ? '프로젝트 스킬' : '스킬'),
+        badge: c.source === 'builtin' ? t('앱 명령') : (c.scope === 'project' ? t('프로젝트 스킬') : t('스킬')),
         insertText: `/${c.name} `,
         commandName: c.source === 'builtin' ? c.name : undefined,
       }));
@@ -6839,8 +6934,8 @@ function updateComposerAutocomplete(): void {
     .map(w => ({
       kind: 'worker' as const,
       label: `@${w.name}`,
-      description: `${w.aiEngine === 'codex' ? 'Codex' : 'Antigravity'} 워커${w.hcomName ? ` · ${w.hcomName}` : ''}`,
-      badge: '워커',
+      description: `${t('{engine} 워커', { engine: w.aiEngine === 'codex' ? 'Codex' : 'Antigravity' })}${w.hcomName ? ` · ${w.hcomName}` : ''}`,
+      badge: t('워커'),
       insertText: `@${w.name} `,
     }));
 
@@ -6861,7 +6956,7 @@ function updateComposerAutocomplete(): void {
         kind: 'file' as const,
         label: `@${f.path}`,
         description: '',
-        badge: '파일',
+        badge: t('파일'),
         insertText: `@${f.path} `,
       }));
       state.acItems = [...workerItems, ...fileItems];
@@ -6995,7 +7090,7 @@ async function handleReplyToRequest(projectId: string, requestId: string, answer
 
 async function handleResolveApproval(projectId: string, requestId: string, decision: 'approve' | 'deny'): Promise<void> {
   try {
-    showNotice(decision === 'approve' ? '워커에게 승인을 전달하는 중입니다...' : '워커 작업을 거절하는 중입니다...');
+    showNotice(decision === 'approve' ? t('워커에게 승인을 전달하는 중입니다...') : t('워커 작업을 거절하는 중입니다...'));
     const res = await api<{ request: RequestRecord }>(`/api/projects/${encodeURIComponent(projectId)}/requests/${encodeURIComponent(requestId)}/approval`, {
       method: 'POST',
       body: JSON.stringify({ decision }),
@@ -7009,7 +7104,7 @@ async function handleResolveApproval(projectId: string, requestId: string, decis
 
 async function handleCancelRequest(projectId: string, requestId: string): Promise<void> {
   try {
-    showNotice('요청을 취소하는 중입니다...');
+    showNotice(t('요청을 취소하는 중입니다...'));
     const res = await api<{ request: RequestRecord }>(`/api/projects/${encodeURIComponent(projectId)}/requests/${encodeURIComponent(requestId)}/cancel`, {
       method: 'POST',
     });
@@ -7200,16 +7295,16 @@ function bindEvents(): void {
     if (!detail) return;
     const orchEngine = getOrchestratorEngine(detail.snapshot.codex);
     const options: OptionChoice[] = [
-      { value: 'codex', title: `오케스트레이터 (${engineLabel(orchEngine)})`, subtitle: '위임·검수·직접 답변' },
+      { value: 'codex', title: t('오케스트레이터 ({engine})', { engine: engineLabel(orchEngine) }), subtitle: t('위임·검수·직접 답변') },
       ...detail.snapshot.workers.map(w => ({
         value: `worker:${w.workerId}`,
-        title: `직접 · ${w.name}`,
-        subtitle: `${engineLabel(getWorkerEngine(w))} 워커 (${workerLedTooltipText(w.status)})`,
+        title: t('직접 · {name}', { name: w.name }),
+        subtitle: `${t('{engine} 워커', { engine: engineLabel(getWorkerEngine(w)) })} (${workerLedTooltipText(w.status)})`,
       })),
     ];
     openOptionPopover({
       anchor: el<HTMLButtonElement>('targetPickerBtn'),
-      title: '메시지 전송 대상',
+      title: t('메시지 전송 대상'),
       options,
       currentValue: state.composerTarget,
       preferAbove: true,
@@ -7230,17 +7325,17 @@ function bindEvents(): void {
       const cap = getRoleCapability('orchestrator', engine);
       const saved = Boolean(detail.snapshot.codex.engineSessions?.[engine]?.sessionId);
       const subtitle = busy && engine !== currentEngine
-        ? '작업 완료 후 전환 가능'
+        ? t('작업 완료 후 전환 가능')
         : !cap.available
-          ? (cap.reason ?? '사용 불가')
+          ? (cap.reason ?? t('사용 불가'))
           : saved
-            ? '저장된 세션 재개 + 맥락 자동 인계'
-            : '새 세션 시작 + 직전 맥락 자동 인계';
+            ? t('저장된 세션 재개 + 맥락 자동 인계')
+            : t('새 세션 시작 + 직전 맥락 자동 인계');
       return { value: engine, title: engineLabel(engine), subtitle };
     });
     openOptionPopover({
       anchor: el<HTMLButtonElement>('orchEnginePickerBtn'),
-      title: '오케스트레이터 AI',
+      title: t('오케스트레이터 AI'),
       options,
       currentValue: currentEngine,
       preferAbove: true,
@@ -7259,8 +7354,8 @@ function bindEvents(): void {
     if (!codex) return;
     openOptionPopover({
       anchor: el<HTMLButtonElement>('codexPermPickerBtn'),
-      title: `${engineLabel(getOrchestratorEngine(codex))} 권한 범위`,
-      options: CODEX_PERMISSION_OPTIONS,
+      title: t('{engine} 권한 범위', { engine: engineLabel(getOrchestratorEngine(codex)) }),
+      options: CODEX_PERMISSION_OPTIONS.map(o => ({ ...o, title: t(o.title), subtitle: o.subtitle ? t(o.subtitle) : undefined })),
       currentValue: codex.sandboxMode,
       preferAbove: true,
       onSelect: val => {
@@ -7306,7 +7401,7 @@ function bindEvents(): void {
   el<HTMLButtonElement>('browseFolderBtn').addEventListener('click', async () => {
     if (!window.hcomGui) {
       const errBox = el<HTMLDivElement>('registerError');
-      errBox.textContent = '브라우저 미리보기 모드에서는 로컬 폴더 절대 경로를 직접 입력해 주세요 (폴더 선택 대화상자는 Electron 앱에서 지원).';
+      errBox.textContent = t('브라우저 미리보기 모드에서는 로컬 폴더 절대 경로를 직접 입력해 주세요 (폴더 선택 대화상자는 Electron 앱에서 지원).');
       errBox.classList.remove('hidden');
       return;
     }
@@ -7407,12 +7502,12 @@ function bindEvents(): void {
       return {
         value: engine,
         title: engineLabel(engine),
-        subtitle: cap.available ? 'hcom 워커 실행 가능' : (cap.reason ?? '사용 불가'),
+        subtitle: cap.available ? t('hcom 워커 실행 가능') : (cap.reason ?? t('사용 불가')),
       };
     });
     openOptionPopover({
       anchor: el<HTMLButtonElement>('addWorkerEngineBtn'),
-      title: '워커 AI 종류',
+      title: t('워커 AI 종류'),
       options,
       currentValue: state.addWorkerDraft.aiEngine,
       preferAbove: false,
@@ -7421,7 +7516,7 @@ function bindEvents(): void {
         const cap = getRoleCapability('worker', nextEngine);
         if (!cap.available) {
           const errBox = el<HTMLDivElement>('addWorkerError');
-          errBox.textContent = cap.reason ?? `${engineLabel(nextEngine)} 워커를 사용할 수 없습니다.`;
+          errBox.textContent = cap.reason ?? t('{engine} 워커를 사용할 수 없습니다.', { engine: engineLabel(nextEngine) });
           errBox.classList.remove('hidden');
           return;
         }
@@ -7456,8 +7551,8 @@ function bindEvents(): void {
     event.stopPropagation();
     openOptionPopover({
       anchor: el<HTMLButtonElement>('addWorkerPermBtn'),
-      title: '워커 권한 수준',
-      options: WORKER_PERMISSION_OPTIONS,
+      title: t('워커 권한 수준'),
+      options: WORKER_PERMISSION_OPTIONS.map(o => ({ ...o, title: t(o.title), subtitle: o.subtitle ? t(o.subtitle) : undefined })),
       currentValue: state.addWorkerDraft.permissionMode,
       preferAbove: false,
       onSelect: val => {
@@ -7475,7 +7570,7 @@ function bindEvents(): void {
     const requestKey = `add-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     try {
       closeModal('addWorkerModal');
-      showNotice(`워커(${name || '새 워커'})를 추가하고 시작하는 중입니다...`);
+      showNotice(t('워커({name})를 추가하고 시작하는 중입니다...', { name: name || t('새 워커') }));
       const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(targetProjectId)}/workers`, {
         method: 'POST',
         body: JSON.stringify({
@@ -7624,7 +7719,7 @@ function bindEvents(): void {
     openContextMenu(event.clientX, event.clientY, [
       {
         kind: 'item',
-        label: '섹션 만들기',
+        label: t('섹션 만들기'),
         onClick: () => { openSectionNameModal('create'); },
       },
     ]);
@@ -7719,7 +7814,7 @@ function renderSettingsUpdateBadge(): void {
   const hasUpdates = Boolean(state.cliUpdates?.hasUpdates && count > 0);
   badge?.classList.toggle('hidden', !hasUpdates);
   if (btn) {
-    btn.title = hasUpdates ? `설정 (Ctrl+,) · CLI 업데이트 ${count}건 있음` : '설정 (Ctrl+,)';
+    btn.title = hasUpdates ? t('설정 (Ctrl+,) · CLI 업데이트 {count}건 있음', { count }) : t('설정 (Ctrl+,)');
   }
 }
 
@@ -7749,7 +7844,7 @@ async function handleRunCliUpdate(key: 'codex' | 'hcom' | 'agy', label: string):
       renderSettingsUpdateBadge();
     }
     await loadDiagnostics(true);
-    showNotice(res.message || `${label} 업데이트 완료`, !res.ok, 3500);
+    showNotice(res.message || t('{label} 업데이트 완료', { label }), !res.ok, 3500);
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true, 4000);
   } finally {
@@ -7760,6 +7855,7 @@ async function handleRunCliUpdate(key: 'codex' | 'hcom' | 'agy', label: string):
 
 async function bootstrap(): Promise<void> {
   applyThemeMode(state.themeMode);
+  applyStaticTranslations(document);
   try {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
       if (state.themeMode === 'system') applyThemeMode('system');
@@ -7779,6 +7875,11 @@ async function bootstrap(): Promise<void> {
     } catch {}
   }
 
+  try {
+    const settings = await api<{ language: 'ko' | 'en' }>('/api/settings');
+    if (settings.language === 'ko' || settings.language === 'en') setLanguage(settings.language);
+  } catch {}
+  applyStaticTranslations(document);
   await refreshProjectsList();
   connectGlobalSse();
   if (state.selectedProjectId) {
