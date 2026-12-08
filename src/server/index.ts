@@ -824,7 +824,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
-  app.get('/api/projects/:projectId/file-diff', (req, res) => {
+  app.get('/api/projects/:projectId/file-diff', async (req, res) => {
     try {
       const projectId = paramString(req.params.projectId);
       const relPath = queryString(req.query.path) ?? '';
@@ -832,7 +832,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         res.status(400).json({ error: '파일 경로(path)가 필요합니다.' });
         return;
       }
-      const preview = manager.readProjectFileDiff(projectId, relPath);
+      const preview = await manager.readProjectFileDiffAsync(projectId, relPath);
       res.json(preview);
     } catch (error) {
       sendError(res, error);

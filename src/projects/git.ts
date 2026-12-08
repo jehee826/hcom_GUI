@@ -1,7 +1,10 @@
-import { execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, isAbsolute, normalize, relative, resolve, win32 } from 'node:path';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, win32 } from 'node:path';
+import { promisify } from 'node:util';
 import type { RequestFileChange } from '../store/index.ts';
+
+const execFileAsync = promisify(execFile);
 
 export interface GitRepoInfo {
   readonly rootPath: string;
@@ -49,6 +52,17 @@ function runGit(cwd: string, args: string[]): string {
     timeout: 15_000,
     maxBuffer: 10 * 1024 * 1024,
   }).trim();
+}
+
+async function runGitAsync(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync('git', ['-c', 'core.quotepath=false', ...args], {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15_000,
+    maxBuffer: 10 * 1024 * 1024,
+  });
+  return stdout.trim();
 }
 
 export function resolveGitProject(folderPath: string): GitRepoInfo {
@@ -171,11 +185,77 @@ function countFileLinesSafe(fullPath: string): { lines: number; size: number; mt
   }
 }
 
+function applyNumstatOutput(map: Map<string, WorkingFileStat>, realCwd: string, out: string): void {
+  if (!out) return;
+  for (const line of out.split(/\r?\n/)) {
+    const parts = line.split('\t');
+    if (parts.length < 3) continue;
+    const additions = parts[0] === '-' ? 0 : Math.max(0, Number.parseInt(parts[0]!, 10) || 0);
+    const deletions = parts[1] === '-' ? 0 : Math.max(0, Number.parseInt(parts[1]!, 10) || 0);
+    const relPath = parts.slice(2).join('\t').trim().replace(/\\/g, '/');
+    if (!relPath) continue;
+    let mtimeMs = 0;
+    let size = 0;
+    try {
+      const st = statSync(resolve(realCwd, relPath));
+      mtimeMs = st.mtimeMs;
+      size = st.size;
+    } catch {}
+    const prev = map.get(relPath);
+    map.set(relPath, {
+      path: relPath,
+      status: prev?.status ?? 'modified',
+      additions: (prev?.additions ?? 0) + additions,
+      deletions: (prev?.deletions ?? 0) + deletions,
+      size,
+      mtimeMs,
+    });
+  }
+}
+
+function applyPorcelainOutput(map: Map<string, WorkingFileStat>, realCwd: string, statusOut: string): void {
+  for (const rawLine of statusOut.split(/\r?\n/)) {
+    if (!rawLine || rawLine.length < 4) continue;
+    const xy = rawLine.slice(0, 2);
+    const rawPath = rawLine.slice(3).trim();
+    const relPath = (rawPath.includes(' -> ') ? rawPath.split(' -> ').at(-1)! : rawPath)
+      .replace(/^"|"$/g, '')
+      .replace(/\\/g, '/');
+    if (!relPath) continue;
+    const existing = map.get(relPath);
+    if (xy === '??' || xy.includes('A')) {
+      const info = countFileLinesSafe(resolve(realCwd, relPath));
+      map.set(relPath, {
+        path: relPath,
+        status: 'added',
+        additions: existing && existing.additions > 0 ? existing.additions : info.lines,
+        deletions: existing?.deletions ?? 0,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+      });
+    } else if (xy.includes('D') && existing) {
+      map.set(relPath, { ...existing, status: 'deleted' });
+    }
+  }
+}
+
+function hasGitMarker(dir: string): boolean {
+  let cur = dir;
+  for (let depth = 0; depth < 64; depth++) {
+    if (existsSync(join(cur, '.git'))) return true;
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+  return false;
+}
+
 export function captureWorkingTreeStats(cwd: string): Map<string, WorkingFileStat> | null {
   if (!isAbsolutePath(cwd)) return null;
   let realCwd: string;
   try {
     realCwd = canonicalizePath(cwd);
+    if (!hasGitMarker(realCwd)) return null;
     const inside = runGit(realCwd, ['rev-parse', '--is-inside-work-tree']);
     if (inside !== 'true') return null;
   } catch {
@@ -183,68 +263,34 @@ export function captureWorkingTreeStats(cwd: string): Map<string, WorkingFileSta
   }
 
   const map = new Map<string, WorkingFileStat>();
+  try { applyNumstatOutput(map, realCwd, runGit(realCwd, ['diff', '--numstat'])); } catch {}
+  try { applyNumstatOutput(map, realCwd, runGit(realCwd, ['diff', '--cached', '--numstat'])); } catch {}
+  try { applyPorcelainOutput(map, realCwd, runGit(realCwd, ['status', '--porcelain=v1', '-uall'])); } catch {}
+  return map;
+}
 
-  const parseNumstat = (args: string[]) => {
-    try {
-      const out = runGit(realCwd, args);
-      if (!out) return;
-      for (const line of out.split(/\r?\n/)) {
-        const parts = line.split('\t');
-        if (parts.length < 3) continue;
-        const additions = parts[0] === '-' ? 0 : Math.max(0, Number.parseInt(parts[0]!, 10) || 0);
-        const deletions = parts[1] === '-' ? 0 : Math.max(0, Number.parseInt(parts[1]!, 10) || 0);
-        const relPath = parts.slice(2).join('\t').trim().replace(/\\/g, '/');
-        if (!relPath) continue;
-        let mtimeMs = 0;
-        let size = 0;
-        try {
-          const st = statSync(resolve(realCwd, relPath));
-          mtimeMs = st.mtimeMs;
-          size = st.size;
-        } catch {}
-        const prev = map.get(relPath);
-        map.set(relPath, {
-          path: relPath,
-          status: prev?.status ?? 'modified',
-          additions: (prev?.additions ?? 0) + additions,
-          deletions: (prev?.deletions ?? 0) + deletions,
-          size,
-          mtimeMs,
-        });
-      }
-    } catch {}
-  };
-
-  parseNumstat(['diff', '--numstat']);
-  parseNumstat(['diff', '--cached', '--numstat']);
-
+/** 이벤트 루프를 블로킹하지 않고 병렬로 워킹트리 변경 통계를 수집한다. */
+export async function captureWorkingTreeStatsAsync(cwd: string): Promise<Map<string, WorkingFileStat> | null> {
+  if (!isAbsolutePath(cwd)) return null;
+  let realCwd: string;
   try {
-    const statusOut = runGit(realCwd, ['status', '--porcelain=v1', '-uall']);
-    for (const rawLine of statusOut.split(/\r?\n/)) {
-      if (!rawLine || rawLine.length < 4) continue;
-      const xy = rawLine.slice(0, 2);
-      const rawPath = rawLine.slice(3).trim();
-      const relPath = (rawPath.includes(' -> ') ? rawPath.split(' -> ').at(-1)! : rawPath)
-        .replace(/^"|"$/g, '')
-        .replace(/\\/g, '/');
-      if (!relPath) continue;
-      const existing = map.get(relPath);
-      if (xy === '??' || xy.includes('A')) {
-        const info = countFileLinesSafe(resolve(realCwd, relPath));
-        map.set(relPath, {
-          path: relPath,
-          status: 'added',
-          additions: existing && existing.additions > 0 ? existing.additions : info.lines,
-          deletions: existing?.deletions ?? 0,
-          size: info.size,
-          mtimeMs: info.mtimeMs,
-        });
-      } else if (xy.includes('D') && existing) {
-        map.set(relPath, { ...existing, status: 'deleted' });
-      }
-    }
-  } catch {}
+    realCwd = canonicalizePath(cwd);
+    if (!hasGitMarker(realCwd)) return null;
+    const inside = await runGitAsync(realCwd, ['rev-parse', '--is-inside-work-tree']);
+    if (inside !== 'true') return null;
+  } catch {
+    return null;
+  }
 
+  const [unstaged, staged, porcelain] = await Promise.all([
+    runGitAsync(realCwd, ['diff', '--numstat']).catch(() => ''),
+    runGitAsync(realCwd, ['diff', '--cached', '--numstat']).catch(() => ''),
+    runGitAsync(realCwd, ['status', '--porcelain=v1', '-uall']).catch(() => ''),
+  ]);
+  const map = new Map<string, WorkingFileStat>();
+  applyNumstatOutput(map, realCwd, unstaged);
+  applyNumstatOutput(map, realCwd, staged);
+  applyPorcelainOutput(map, realCwd, porcelain);
   return map;
 }
 
@@ -286,7 +332,7 @@ export function computeWorkingTreeDelta(
   return out.slice(0, 40);
 }
 
-export function readFileDiffPreview(cwd: string, relPath: string): { path: string; diff: string } {
+function resolveSafeDiffTarget(cwd: string, relPath: string): { safeRel: string; realCwd: string; realFull: string } {
   const safeRel = validateRelativeDocPath(cwd, relPath);
   const realCwd = canonicalizePath(cwd);
   const realCwdKey = normalizePathKey(realCwd);
@@ -296,17 +342,10 @@ export function readFileDiffPreview(cwd: string, relPath: string): { path: strin
   if (realFullKey !== realCwdKey && !realFullKey.startsWith(`${realCwdKey}\\`) && !realFullKey.startsWith(`${realCwdKey}/`)) {
     throw new Error(`프로젝트 밖의 파일은 조회할 수 없습니다: ${relPath}`);
   }
+  return { safeRel, realCwd, realFull };
+}
 
-  try {
-    const unstaged = runGit(realCwd, ['diff', '--no-color', '--', safeRel]);
-    const staged = runGit(realCwd, ['diff', '--cached', '--no-color', '--', safeRel]);
-    const combined = [staged, unstaged].filter(Boolean).join('\n');
-    if (combined) {
-      return { path: safeRel, diff: combined.slice(0, 24_000) };
-    }
-  } catch {}
-
-  // Untracked or non-git file preview
+function readUntrackedFilePreview(realFull: string, safeRel: string): { path: string; diff: string } {
   try {
     const st = statSync(realFull);
     if (st.isFile() && st.size <= 256_000) {
@@ -319,8 +358,34 @@ export function readFileDiffPreview(cwd: string, relPath: string): { path: strin
       return { path: safeRel, diff: `--- /dev/null\n+++ b/${safeRel}\n${preview}` };
     }
   } catch {}
-
   return { path: safeRel, diff: '(표시할 변경 내역이나 파일 내용이 없습니다.)' };
+}
+
+export function readFileDiffPreview(cwd: string, relPath: string): { path: string; diff: string } {
+  const { safeRel, realCwd, realFull } = resolveSafeDiffTarget(cwd, relPath);
+  try {
+    const unstaged = runGit(realCwd, ['diff', '--no-color', '--', safeRel]);
+    const staged = runGit(realCwd, ['diff', '--cached', '--no-color', '--', safeRel]);
+    const combined = [staged, unstaged].filter(Boolean).join('\n');
+    if (combined) {
+      return { path: safeRel, diff: combined.slice(0, 24_000) };
+    }
+  } catch {}
+  return readUntrackedFilePreview(realFull, safeRel);
+}
+
+/** 이벤트 루프를 블로킹하지 않고 병렬로 파일 Diff 미리보기를 조회한다. */
+export async function readFileDiffPreviewAsync(cwd: string, relPath: string): Promise<{ path: string; diff: string }> {
+  const { safeRel, realCwd, realFull } = resolveSafeDiffTarget(cwd, relPath);
+  const [staged, unstaged] = await Promise.all([
+    runGitAsync(realCwd, ['diff', '--cached', '--no-color', '--', safeRel]).catch(() => ''),
+    runGitAsync(realCwd, ['diff', '--no-color', '--', safeRel]).catch(() => ''),
+  ]);
+  const combined = [staged, unstaged].filter(Boolean).join('\n');
+  if (combined) {
+    return { path: safeRel, diff: combined.slice(0, 24_000) };
+  }
+  return readUntrackedFilePreview(realFull, safeRel);
 }
 
 export const defaultGitInspector: GitInspector = {
