@@ -11,6 +11,10 @@ import { captureWorkingTreeStats, computeWorkingTreeDelta, readFileDiffPreview }
 import { extractTerminalActivityLine, ProjectManager } from '../src/runtime/index.ts';
 import { startGuiServer } from '../src/server/index.ts';
 
+// 추출한 UI 함수의 회귀 검증은 기존 한국어 출력 기준을 유지한다.
+const koreanText = (source: string, values: Record<string, string | number> = {}): string =>
+  source.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) => Object.hasOwn(values, key) ? String(values[key]) : match);
+
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
 }
@@ -180,6 +184,7 @@ test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 
     return node;
   };
   const sandbox = {
+    t: koreanText,
     URL,
     document: {
       createElement: (tag: string) => makeNode(tag),
@@ -300,7 +305,7 @@ test('Codex 스타일 로그 요약·탐색 그룹핑·명령 병합 및 워커 
   const snippet = stripTypeScriptTypes(appTs.slice(startIdx, endIdx), { mode: 'strip' });
   const helpers = vm.runInNewContext(
     `${snippet}\n({ pickCodexHeadline, formatCompletedWorkSummary, groupCodexTimeline });`,
-    { statusLabel: (s: string) => s },
+    { statusLabel: (s: string) => s, t: koreanText },
     { timeout: 1000 },
   ) as {
     pickCodexHeadline: (entries: Array<{ ts: string; source: 'codex' | 'worker'; kind: string; summary: string; detail?: string }>, status: string) => string;

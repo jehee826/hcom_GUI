@@ -9,9 +9,9 @@
 <body>
   <div class="app-shell" id="appShell">
     <!-- Zone 1: Far-left Icon Rail -->
-    <nav class="icon-rail" aria-label="주 메뉴">
+    <nav class="icon-rail" aria-label="주 메뉴" data-i18n-aria-label="주 메뉴">
       <div class="rail-top">
-        <button id="railHomeBtn" class="rail-brand-btn" type="button" title="hcom_gui · 프로젝트 사이드바 토글" aria-label="hcom_gui">
+        <button id="railHomeBtn" class="rail-brand-btn" type="button" title="hcom_gui · 프로젝트 사이드바 토글" data-i18n-title="hcom_gui · 프로젝트 사이드바 토글" aria-label="hcom_gui">
           <svg width="25" height="25" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <rect x="2" y="2" width="20" height="20" rx="6" fill="#111111"/>
             <circle cx="8.5" cy="9" r="2.2" fill="#FFFFFF"/>
@@ -21,21 +21,21 @@
           </svg>
         </button>
 
-        <button id="toggleLeftBtn" class="rail-btn is-active" type="button" title="프로젝트 목록 접기/열기 (Ctrl+B)" aria-label="프로젝트 사이드바 토글">
+        <button id="toggleLeftBtn" class="rail-btn is-active" type="button" title="프로젝트 목록 접기/열기 (Ctrl+B)" data-i18n-title="프로젝트 목록 접기/열기 (Ctrl+B)" aria-label="프로젝트 사이드바 토글" data-i18n-aria-label="프로젝트 사이드바 토글">
           <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.45"/>
             <line x1="7.5" y1="3.5" x2="7.5" y2="16.5" stroke="currentColor" stroke-width="1.45"/>
           </svg>
         </button>
 
-        <button id="railRegisterBtn" class="rail-btn" type="button" title="새 프로젝트 폴더 등록" aria-label="새 프로젝트 폴더 등록">
+        <button id="railRegisterBtn" class="rail-btn" type="button" title="새 프로젝트 폴더 등록" data-i18n-title="새 프로젝트 폴더 등록" aria-label="새 프로젝트 폴더 등록" data-i18n-aria-label="새 프로젝트 폴더 등록">
           <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path d="M2.5 6.5C2.5 5.4 3.4 4.5 4.5 4.5H8L9.6 6.2H15.5C16.6 6.2 17.5 7.1 17.5 8.2V14.5C17.5 15.6 16.6 16.5 15.5 16.5H4.5C3.4 16.5 2.5 15.6 2.5 14.5V6.5Z" stroke="currentColor" stroke-width="1.45"/>
             <path d="M10 9.2V13.8M7.7 11.5H12.3" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
           </svg>
         </button>
 
-        <button id="railRightBtn" class="rail-btn is-active" type="button" title="우측 워커 패널 접기/열기 (Ctrl+Shift+B)" aria-label="우측 워커 패널 토글">
+        <button id="railRightBtn" class="rail-btn is-active" type="button" title="우측 워커 패널 접기/열기 (Ctrl+Shift+B)" data-i18n-title="우측 워커 패널 접기/열기 (Ctrl+Shift+B)" aria-label="우측 워커 패널 토글" data-i18n-aria-label="우측 워커 패널 토글">
           <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.45"/>
             <line x1="12.5" y1="3.5" x2="12.5" y2="16.5" stroke="currentColor" stroke-width="1.45"/>
@@ -44,7 +44,7 @@
       </div>
 
       <div class="rail-bottom">
-        <button id="usageBtn" class="rail-btn rail-usage-btn" type="button" aria-label="실시간 남은 사용량">
+        <button id="usageBtn" class="rail-btn rail-usage-btn" type="button" aria-label="실시간 남은 사용량" data-i18n-aria-label="실시간 남은 사용량">
           <svg class="usage-ring-svg" width="30" height="30" viewBox="2.1 2.1 19.8 19.8" fill="none" aria-hidden="true">
             <path class="usage-arc-track" d="M 5.04 7.12 A 8.5 8.5 0 0 1 18.96 7.12" stroke-width="1.8" stroke-linecap="round"/>
             <path id="usageArc5h" class="usage-arc-fill" d="M 5.04 7.12 A 8.5 8.5 0 0 1 18.96 7.12" pathLength="100" stroke-dasharray="100 100" stroke-width="1.8" stroke-linecap="round"/>
@@ -54,12 +54,12 @@
           </svg>
         </button>
 
-        <button id="settingsBtn" class="rail-btn" type="button" title="설정 (Ctrl+,)" aria-label="설정">
+        <button id="settingsBtn" class="rail-btn" type="button" title="설정 (Ctrl+,)" data-i18n-title="설정 (Ctrl+,)" aria-label="설정" data-i18n-aria-label="설정">
           <svg width="25" height="25" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 .99-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51.99H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span id="settingsUpdateBadge" class="rail-update-dot hidden" aria-label="CLI 업데이트 있음"></span>
+          <span id="settingsUpdateBadge" class="rail-update-dot hidden" aria-label="CLI 업데이트 있음" data-i18n-aria-label="CLI 업데이트 있음"></span>
         </button>
       </div>
     </nav>
@@ -70,7 +70,7 @@
         <div class="sidebar-brand-row">
           <span class="sidebar-brand-title">hcom_gui</span>
           <div class="sidebar-brand-tools">
-            <button id="toggleSearchBtn" class="icon-btn-sm" type="button" title="프로젝트 검색 (Ctrl+K)" aria-label="프로젝트 검색">
+            <button id="toggleSearchBtn" class="icon-btn-sm" type="button" title="프로젝트 검색 (Ctrl+K)" data-i18n-title="프로젝트 검색 (Ctrl+K)" aria-label="프로젝트 검색" data-i18n-aria-label="프로젝트 검색">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" stroke-width="1.4"/>
                 <path d="M11 11L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
@@ -80,20 +80,20 @@
         </div>
 
         <div id="projectSearchWrap" class="sidebar-search hidden">
-          <input id="projectSearchInput" class="search-input" type="text" placeholder="프로젝트 이름·경로 검색..." />
+          <input id="projectSearchInput" class="search-input" type="text" placeholder="프로젝트 이름·경로 검색..." data-i18n-placeholder="프로젝트 이름·경로 검색..." />
         </div>
 
         <button id="quickRegisterRowBtn" class="sidebar-action-row" type="button">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
           </svg>
-          <span>새 프로젝트 등록</span>
+          <span data-i18n="새 프로젝트 등록">새 프로젝트 등록</span>
         </button>
       </div>
 
       <div id="projectList" class="project-list"></div>
     </aside>
-    <div id="leftResizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="왼쪽 사이드바 너비 조절" title="드래그하여 너비 조절 (더블클릭 초기화)"></div>
+    <div id="leftResizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="왼쪽 사이드바 너비 조절" data-i18n-aria-label="왼쪽 사이드바 너비 조절" title="드래그하여 너비 조절 (더블클릭 초기화)" data-i18n-title="드래그하여 너비 조절 (더블클릭 초기화)"></div>
 
     <!-- Zone 3 + Zone 4 Wrapper -->
     <div class="stage-wrap">
@@ -104,31 +104,31 @@
             <svg class="stage-folder-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M2 4.8C2 3.9 2.7 3.2 3.6 3.2H6.4L7.7 4.6H12.4C13.3 4.6 14 5.3 14 6.2V11.4C14 12.3 13.3 13 12.4 13H3.6C2.7 13 2 12.3 2 11.4V4.8Z" stroke="currentColor" stroke-width="1.35"/>
             </svg>
-            <span id="headerProjectName" class="header-project">프로젝트를 선택하세요</span>
-            <button id="renameProjectBtn" class="rename-icon-btn hidden" type="button" title="프로젝트 이름 바꾸기" aria-label="프로젝트 이름 바꾸기">
+            <span id="headerProjectName" class="header-project" data-i18n="프로젝트를 선택하세요">프로젝트를 선택하세요</span>
+            <button id="renameProjectBtn" class="rename-icon-btn hidden" type="button" title="프로젝트 이름 바꾸기" data-i18n-title="프로젝트 이름 바꾸기" aria-label="프로젝트 이름 바꾸기" data-i18n-aria-label="프로젝트 이름 바꾸기">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M9.1 2.7H4.7C3.6 2.7 2.8 3.5 2.8 4.6V11.3C2.8 12.4 3.6 13.2 4.7 13.2H11.4C12.5 13.2 13.3 12.4 13.3 11.3V6.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
                 <path d="M11.6 2.3L13.7 4.4L7.8 10.3L5.2 10.8L5.7 8.2L11.6 2.3Z" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </button>
-            <span id="headerBranchBadge" class="header-branch hidden" title="현재 Git 브랜치"></span>
+            <span id="headerBranchBadge" class="header-branch hidden" title="현재 Git 브랜치" data-i18n-title="현재 Git 브랜치"></span>
           </div>
 
           <div class="stage-header-right">
-            <button id="resetSessionBtn" class="header-action-btn hidden" type="button" title="현재 AI 세션 스레드를 초기화하고 새 대화 시작" aria-label="새 대화 시작">
+            <button id="resetSessionBtn" class="header-action-btn hidden" type="button" title="현재 AI 세션 스레드를 초기화하고 새 대화 시작" data-i18n-title="현재 AI 세션 스레드를 초기화하고 새 대화 시작" aria-label="새 대화 시작" data-i18n-aria-label="새 대화 시작">
               <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M13 8A5 5 0 1 1 11.4 4.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
                 <path d="M11.6 2.2V4.7H9.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
-              <span>새 대화</span>
+              <span data-i18n="새 대화">새 대화</span>
             </button>
-            <button id="openFolderBtn" class="header-action-btn hidden" type="button" title="탐색기에서 폴더 열기" aria-label="폴더 열기">
+            <button id="openFolderBtn" class="header-action-btn hidden" type="button" title="탐색기에서 폴더 열기" data-i18n-title="탐색기에서 폴더 열기" aria-label="폴더 열기" data-i18n-aria-label="폴더 열기">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M2 4.8C2 3.9 2.7 3.2 3.6 3.2H6.4L7.7 4.6H12.4C13.3 4.6 14 5.3 14 6.2V11.4C14 12.3 13.3 13 12.4 13H3.6C2.7 13 2 12.3 2 11.4V4.8Z" stroke="currentColor" stroke-width="1.35"/>
               </svg>
-              <span>폴더</span>
+              <span data-i18n="폴더">폴더</span>
             </button>
-            <button id="toggleRightBtn" class="icon-btn-sm" type="button" title="우측 워커 패널 접기/열기 (Ctrl+Shift+B)" aria-label="우측 워커 패널 토글">
+            <button id="toggleRightBtn" class="icon-btn-sm" type="button" title="우측 워커 패널 접기/열기 (Ctrl+Shift+B)" data-i18n-title="우측 워커 패널 접기/열기 (Ctrl+Shift+B)" aria-label="우측 워커 패널 토글" data-i18n-aria-label="우측 워커 패널 토글">
               <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                 <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.45"/>
                 <line x1="12.5" y1="3.5" x2="12.5" y2="16.5" stroke="currentColor" stroke-width="1.45"/>
@@ -153,15 +153,15 @@
                     <path d="M10.5 9H13.5M9.5 11L11.1 13.7M14.5 11L12.9 13.7" stroke="#FFFFFF" stroke-width="1.4" stroke-linecap="round"/>
                   </svg>
                 </div>
-                <h1>프로젝트별 격리 AI 워크스페이스</h1>
-                <p>로컬 폴더를 등록하면 프로젝트마다 독립된 Codex 스레드와 Antigravity 워커가 분리되어 실행됩니다.</p>
-                <button id="emptyRegisterBtn" class="btn btn-primary" type="button">로컬 프로젝트 폴더 등록</button>
+                <h1 data-i18n="프로젝트별 격리 AI 워크스페이스">프로젝트별 격리 AI 워크스페이스</h1>
+                <p data-i18n="로컬 폴더를 등록하면 프로젝트마다 독립된 Codex 스레드와 Antigravity 워커가 분리되어 실행됩니다.">로컬 폴더를 등록하면 프로젝트마다 독립된 Codex 스레드와 Antigravity 워커가 분리되어 실행됩니다.</p>
+                <button id="emptyRegisterBtn" class="btn btn-primary" type="button" data-i18n="로컬 프로젝트 폴더 등록">로컬 프로젝트 폴더 등록</button>
               </div>
             </div>
 
             <div id="feedContainer" class="feed-container hidden">
               <div id="loadOlderWrap" class="load-older-wrap hidden">
-                <button id="loadOlderBtn" class="btn btn-subtle btn-xs" type="button">이전 대화 더 불러오기</button>
+                <button id="loadOlderBtn" class="btn btn-subtle btn-xs" type="button" data-i18n="이전 대화 더 불러오기">이전 대화 더 불러오기</button>
               </div>
               <div id="messageFeed" class="message-feed"></div>
             </div>
@@ -170,7 +170,7 @@
 
         <!-- Floating Codex-style Composer with Custom Pill Popovers -->
         <div class="scroll-bottom-anchor">
-          <button id="scrollToBottomBtn" class="scroll-bottom-btn hidden" type="button" title="맨 아래로 이동" aria-label="맨 아래로 이동">
+          <button id="scrollToBottomBtn" class="scroll-bottom-btn hidden" type="button" title="맨 아래로 이동" data-i18n-title="맨 아래로 이동" aria-label="맨 아래로 이동" data-i18n-aria-label="맨 아래로 이동">
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M8 3.2V12.2M4.3 8.8L8 12.5L11.7 8.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
@@ -178,45 +178,46 @@
         </div>
         <footer class="composer-wrap">
           <div id="composerCard" class="composer-card">
-            <div id="composerAutocomplete" class="composer-autocomplete hidden" role="listbox" aria-label="명령어 및 멘션 자동완성"></div>
+            <div id="composerAutocomplete" class="composer-autocomplete hidden" role="listbox" aria-label="명령어 및 멘션 자동완성" data-i18n-aria-label="명령어 및 멘션 자동완성"></div>
             <div class="composer-input-row">
-              <button id="composerBtwChip" class="composer-btw-chip hidden" type="button" title="클릭하거나 Backspace로 btw 모드 해제">btw</button>
+              <button id="composerBtwChip" class="composer-btw-chip hidden" type="button" title="클릭하거나 Backspace로 btw 모드 해제" data-i18n-title="클릭하거나 Backspace로 btw 모드 해제">btw</button>
               <textarea
                 id="promptInput"
                 class="composer-input"
                 rows="1"
                 placeholder="Codex와 함께 작업하세요"
+                data-i18n-placeholder="Codex와 함께 작업하세요"
                 disabled
               ></textarea>
             </div>
             <div class="composer-toolbar">
               <div class="composer-toolbar-left">
-                <button id="targetPickerBtn" class="picker-trigger" type="button" title="전송 대상 선택" disabled>
+                <button id="targetPickerBtn" class="picker-trigger" type="button" title="전송 대상 선택" data-i18n-title="전송 대상 선택" disabled>
                   <span class="composer-plus" aria-hidden="true">+</span>
                   <span id="targetPickerLabel">Codex</span>
                 </button>
 
-                <button id="orchEnginePickerBtn" class="picker-trigger" type="button" title="오케스트레이터 AI 빠른 전환" disabled>
+                <button id="orchEnginePickerBtn" class="picker-trigger" type="button" title="오케스트레이터 AI 빠른 전환" data-i18n-title="오케스트레이터 AI 빠른 전환" disabled>
                   <span id="orchEngineLabel">Codex</span>
                   <span class="picker-caret" aria-hidden="true">▾</span>
                 </button>
 
-                <button id="codexPermPickerBtn" class="picker-trigger" type="button" title="Codex 권한 범위" disabled>
-                  <span id="codexPermPickerLabel">작업폴더 쓰기</span>
+                <button id="codexPermPickerBtn" class="picker-trigger" type="button" title="Codex 권한 범위" data-i18n-title="Codex 권한 범위" disabled>
+                  <span id="codexPermPickerLabel" data-i18n="작업폴더 쓰기">작업폴더 쓰기</span>
                   <span class="picker-caret" aria-hidden="true">▾</span>
                 </button>
               </div>
 
               <div class="composer-toolbar-right">
-                <button id="codexModelEffortBtn" class="picker-trigger picker-trigger-model" type="button" title="Codex 모델 및 추론 강도" disabled>
+                <button id="codexModelEffortBtn" class="picker-trigger picker-trigger-model" type="button" title="Codex 모델 및 추론 강도" data-i18n-title="Codex 모델 및 추론 강도" disabled>
                   <svg id="codexFastIcon" class="composer-fast-icon hidden" width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                     <path d="M11.2 2.5L4.8 11H10L8.8 17.5L15.2 9H10L11.2 2.5Z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
                   </svg>
-                  <span id="codexModelLabel" class="picker-model-name">기본 모델</span>
+                  <span id="codexModelLabel" class="picker-model-name" data-i18n="기본 모델">기본 모델</span>
                   <span id="codexEffortLabel" class="picker-effort-name">Default</span>
                 </button>
 
-                <button id="sendBtn" class="send-circle-btn" type="button" title="전송 (Enter)" aria-label="전송" disabled>
+                <button id="sendBtn" class="send-circle-btn" type="button" title="전송 (Enter)" data-i18n-title="전송 (Enter)" aria-label="전송" data-i18n-aria-label="전송" disabled>
                   <svg id="sendBtnArrowIcon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <path d="M8 12.5V3.8M4.3 7.3L8 3.6L11.7 7.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
                   </svg>
@@ -231,12 +232,12 @@
       </main>
 
       <!-- Zone 4: Streamlined Right Floating Worker + Adaptive Side Chat Card -->
-      <div id="rightResizer" class="sidebar-resizer sidebar-resizer-right" role="separator" aria-orientation="vertical" aria-label="워커 사이드바 너비 조절" title="드래그하여 너비 조절 (더블클릭 초기화)"></div>
+      <div id="rightResizer" class="sidebar-resizer sidebar-resizer-right" role="separator" aria-orientation="vertical" aria-label="워커 사이드바 너비 조절" data-i18n-aria-label="워커 사이드바 너비 조절" title="드래그하여 너비 조절 (더블클릭 초기화)" data-i18n-title="드래그하여 너비 조절 (더블클릭 초기화)"></div>
       <aside id="rightSidebar" class="inspector-card">
         <section class="inspector-section inspector-workers-section">
           <div class="inspector-section-head">
-            <span class="inspector-title">워커</span>
-            <button id="openAddWorkerBtn" class="icon-btn-sm" type="button" title="워커 추가" aria-label="워커 추가" disabled>
+            <span class="inspector-title" data-i18n="워커">워커</span>
+            <button id="openAddWorkerBtn" class="icon-btn-sm" type="button" title="워커 추가" data-i18n-title="워커 추가" aria-label="워커 추가" data-i18n-aria-label="워커 추가" disabled>
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
               </svg>
@@ -244,11 +245,11 @@
           </div>
           <div id="workerList" class="worker-list"></div>
         </section>
-        <div id="sideChatResizer" class="sidechat-resizer is-empty" role="separator" aria-orientation="horizontal" aria-label="워커·사이드 채팅 높이 조절" title="드래그하여 높이 조절 (더블클릭 초기화)"></div>
+        <div id="sideChatResizer" class="sidechat-resizer is-empty" role="separator" aria-orientation="horizontal" aria-label="워커·사이드 채팅 높이 조절" data-i18n-aria-label="워커·사이드 채팅 높이 조절" title="드래그하여 높이 조절 (더블클릭 초기화)" data-i18n-title="드래그하여 높이 조절 (더블클릭 초기화)"></div>
         <section id="sideChatSection" class="inspector-section inspector-sidechat-section is-empty">
           <div class="inspector-section-head">
-            <span class="inspector-title sidechat-title-wrap">사이드 채팅 <span class="sidechat-tag">/btw</span></span>
-            <button id="addSideChatBtn" class="icon-btn-sm" type="button" title="새 사이드 채팅 추가 (/btw)" aria-label="새 사이드 채팅 추가" disabled>
+            <span class="inspector-title sidechat-title-wrap"><span data-i18n="사이드 채팅">사이드 채팅</span> <span class="sidechat-tag">/btw</span></span>
+            <button id="addSideChatBtn" class="icon-btn-sm" type="button" title="새 사이드 채팅 추가 (/btw)" data-i18n-title="새 사이드 채팅 추가 (/btw)" aria-label="새 사이드 채팅 추가" data-i18n-aria-label="새 사이드 채팅 추가" disabled>
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
               </svg>
@@ -275,26 +276,26 @@
   <div id="registerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-header">
-        <h2>로컬 프로젝트 폴더 등록</h2>
-        <button class="icon-btn-sm modal-close" data-close="registerModal" type="button" aria-label="닫기">×</button>
+        <h2 data-i18n="로컬 프로젝트 폴더 등록">로컬 프로젝트 폴더 등록</h2>
+        <button class="icon-btn-sm modal-close" data-close="registerModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
       </div>
       <div class="modal-body">
         <label class="field">
-          <span class="field-label">프로젝트 폴더 절대 경로 (Git 저장소 · 일반 폴더 모두 가능)</span>
+          <span class="field-label" data-i18n="프로젝트 폴더 절대 경로 (Git 저장소 · 일반 폴더 모두 가능)">프로젝트 폴더 절대 경로 (Git 저장소 · 일반 폴더 모두 가능)</span>
           <div class="input-row">
             <input id="registerPathInput" class="input mono-text" type="text" placeholder="C:\Users\...\my-project" />
-            <button id="browseFolderBtn" class="btn btn-outline btn-sm" type="button">폴더 선택</button>
+            <button id="browseFolderBtn" class="btn btn-outline btn-sm" type="button" data-i18n="폴더 선택">폴더 선택</button>
           </div>
         </label>
         <label class="field">
-          <span class="field-label">표시 이름 (선택)</span>
-          <input id="registerNameInput" class="input" type="text" placeholder="비워두면 폴더 이름 사용" />
+          <span class="field-label" data-i18n="표시 이름 (선택)">표시 이름 (선택)</span>
+          <input id="registerNameInput" class="input" type="text" placeholder="비워두면 폴더 이름 사용" data-i18n-placeholder="비워두면 폴더 이름 사용" />
         </label>
         <div id="registerError" class="error-text hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-outline btn-sm modal-close" data-close="registerModal" type="button">취소</button>
-        <button id="confirmRegisterBtn" class="btn btn-primary btn-sm" type="button">등록</button>
+        <button class="btn btn-outline btn-sm modal-close" data-close="registerModal" type="button" data-i18n="취소">취소</button>
+        <button id="confirmRegisterBtn" class="btn btn-primary btn-sm" type="button" data-i18n="등록">등록</button>
       </div>
     </div>
   </div>
@@ -303,34 +304,34 @@
   <div id="addWorkerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-header">
-        <h2>워커 추가</h2>
-        <button class="icon-btn-sm modal-close" data-close="addWorkerModal" type="button" aria-label="닫기">×</button>
+        <h2 data-i18n="워커 추가">워커 추가</h2>
+        <button class="icon-btn-sm modal-close" data-close="addWorkerModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
       </div>
       <div class="modal-body">
-        <p class="modal-desc">대상 프로젝트: <strong id="addWorkerProjectLabel"></strong></p>
+        <p class="modal-desc"><span data-i18n="대상 프로젝트:">대상 프로젝트:</span> <strong id="addWorkerProjectLabel"></strong></p>
         <label class="field">
-          <span class="field-label">워커 이름</span>
-          <input id="addWorkerNameInput" class="input" type="text" placeholder="예: 백엔드 워커" />
+          <span class="field-label" data-i18n="워커 이름">워커 이름</span>
+          <input id="addWorkerNameInput" class="input" type="text" placeholder="예: 백엔드 워커" data-i18n-placeholder="예: 백엔드 워커" />
         </label>
         <div class="field">
-          <span class="field-label">AI 종류</span>
+          <span class="field-label" data-i18n="AI 종류">AI 종류</span>
           <button id="addWorkerEngineBtn" class="picker-field-btn" type="button">Antigravity ▾</button>
         </div>
         <div class="field-grid-2">
           <div class="field">
-            <span class="field-label">모델 · 추론</span>
+            <span class="field-label" data-i18n="모델 · 추론">모델 · 추론</span>
             <button id="addWorkerModelEffortBtn" class="picker-field-btn" type="button">기본 모델 · Default</button>
           </div>
           <div class="field">
-            <span class="field-label">권한 수준</span>
+            <span class="field-label" data-i18n="권한 수준">권한 수준</span>
             <button id="addWorkerPermBtn" class="picker-field-btn" type="button">자동 진행 ▾</button>
           </div>
         </div>
         <div id="addWorkerError" class="error-text hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-outline btn-sm modal-close" data-close="addWorkerModal" type="button">취소</button>
-        <button id="confirmAddWorkerBtn" class="btn btn-primary btn-sm" type="button">추가 및 시작</button>
+        <button class="btn btn-outline btn-sm modal-close" data-close="addWorkerModal" type="button" data-i18n="취소">취소</button>
+        <button id="confirmAddWorkerBtn" class="btn btn-primary btn-sm" type="button" data-i18n="추가 및 시작">추가 및 시작</button>
       </div>
     </div>
   </div>
@@ -339,15 +340,15 @@
   <div id="usageModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-card-settings">
       <div class="modal-header">
-        <h2>실시간 사용량</h2>
-        <button class="icon-btn-sm modal-close" data-close="usageModal" type="button" aria-label="닫기">×</button>
+        <h2 data-i18n="실시간 사용량">실시간 사용량</h2>
+        <button class="icon-btn-sm modal-close" data-close="usageModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
       </div>
       <div class="modal-body settings-body">
         <div id="usageModalContent" class="usage-modal-content"></div>
       </div>
       <div class="modal-footer">
-        <button id="refreshUsageBtn" class="btn btn-outline btn-sm" type="button">새로고침</button>
-        <button class="btn btn-primary btn-sm modal-close" data-close="usageModal" type="button">확인</button>
+        <button id="refreshUsageBtn" class="btn btn-outline btn-sm" type="button" data-i18n="새로고침">새로고침</button>
+        <button class="btn btn-primary btn-sm modal-close" data-close="usageModal" type="button" data-i18n="확인">확인</button>
       </div>
     </div>
   </div>
@@ -356,13 +357,13 @@
   <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-card-settings">
       <div class="modal-header">
-        <h2>설정</h2>
-        <button class="icon-btn-sm modal-close" data-close="settingsModal" type="button" aria-label="닫기">×</button>
+        <h2 data-i18n="설정">설정</h2>
+        <button class="icon-btn-sm modal-close" data-close="settingsModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
       </div>
       <div class="modal-body settings-body">
         <div class="settings-project-banner">
-          <span class="settings-project-kicker">현재 프로젝트</span>
-          <strong id="settingsProjectLabel" class="truncate">선택된 프로젝트 없음</strong>
+          <span class="settings-project-kicker" data-i18n="현재 프로젝트">현재 프로젝트</span>
+          <strong id="settingsProjectLabel" class="truncate" data-i18n="선택된 프로젝트 없음">선택된 프로젝트 없음</strong>
         </div>
         <div id="settingsError" class="error-text hidden"></div>
         <div id="settingsContent" class="settings-content"></div>
@@ -371,9 +372,9 @@
         <div class="settings-license-note">
           <span>hcom_gui (MIT)</span>
           <span class="settings-license-sep">·</span>
-          <span>Based on <a href="https://github.com/aannoo/hcom" target="_blank" rel="noopener noreferrer">aannoo/hcom</a> (MIT, 독립 GUI)</span>
+          <span>Based on <a href="https://github.com/aannoo/hcom" target="_blank" rel="noopener noreferrer">aannoo/hcom</a> (MIT, <span data-i18n="독립 GUI">독립 GUI</span>)</span>
         </div>
-        <button class="btn btn-primary btn-sm modal-close" data-close="settingsModal" type="button">완료</button>
+        <button class="btn btn-primary btn-sm modal-close" data-close="settingsModal" type="button" data-i18n="완료">완료</button>
       </div>
     </div>
   </div>
@@ -382,16 +383,16 @@
   <div id="cliSetupModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cliSetupModalTitle">
     <div class="modal-card modal-card-settings">
       <div class="modal-header">
-        <h2 id="cliSetupModalTitle">CLI 환경 준비 안내</h2>
-        <button class="icon-btn-sm modal-close" data-close="cliSetupModal" type="button" aria-label="닫기">×</button>
+        <h2 id="cliSetupModalTitle" data-i18n="CLI 환경 준비 안내">CLI 환경 준비 안내</h2>
+        <button class="icon-btn-sm modal-close" data-close="cliSetupModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
       </div>
       <div class="modal-body settings-body">
         <div id="cliSetupSummary" class="cli-setup-summary"></div>
         <div id="cliSetupList" class="cli-setup-list"></div>
       </div>
       <div class="modal-footer cli-setup-footer">
-        <button id="cliSetupRecheckBtn" class="btn btn-outline btn-sm" type="button">다시 확인</button>
-        <button id="cliSetupDoneBtn" class="btn btn-primary btn-sm modal-close" data-close="cliSetupModal" type="button">나중에 하기</button>
+        <button id="cliSetupRecheckBtn" class="btn btn-outline btn-sm" type="button" data-i18n="다시 확인">다시 확인</button>
+        <button id="cliSetupDoneBtn" class="btn btn-primary btn-sm modal-close" data-close="cliSetupModal" type="button" data-i18n="나중에 하기">나중에 하기</button>
       </div>
     </div>
   </div>
@@ -400,19 +401,19 @@
   <div id="sectionNameModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-card-sm">
       <div class="modal-header">
-        <h2 id="sectionNameModalTitle">섹션 만들기</h2>
-        <button class="icon-btn-sm modal-close" data-close="sectionNameModal" type="button" aria-label="닫기">×</button>
+        <h2 id="sectionNameModalTitle" data-i18n="섹션 만들기">섹션 만들기</h2>
+        <button class="icon-btn-sm modal-close" data-close="sectionNameModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
       </div>
       <div class="modal-body">
         <label class="field">
-          <span class="field-label">섹션 이름</span>
-          <input id="sectionNameInput" class="input" type="text" placeholder="예: 업무, 개인 프로젝트" />
+          <span class="field-label" data-i18n="섹션 이름">섹션 이름</span>
+          <input id="sectionNameInput" class="input" type="text" placeholder="예: 업무, 개인 프로젝트" data-i18n-placeholder="예: 업무, 개인 프로젝트" />
         </label>
         <div id="sectionNameError" class="error-text hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-outline btn-sm modal-close" data-close="sectionNameModal" type="button">취소</button>
-        <button id="confirmSectionNameBtn" class="btn btn-primary btn-sm" type="button">저장</button>
+        <button class="btn btn-outline btn-sm modal-close" data-close="sectionNameModal" type="button" data-i18n="취소">취소</button>
+        <button id="confirmSectionNameBtn" class="btn btn-primary btn-sm" type="button" data-i18n="저장">저장</button>
       </div>
     </div>
   </div>
@@ -421,19 +422,19 @@
   <div id="renameModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-card-sm">
       <div class="modal-header">
-        <h2 id="renameModalTitle">이름 바꾸기</h2>
-        <button class="icon-btn-sm modal-close" data-close="renameModal" type="button" aria-label="닫기">×</button>
+        <h2 id="renameModalTitle" data-i18n="이름 바꾸기">이름 바꾸기</h2>
+        <button class="icon-btn-sm modal-close" data-close="renameModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
       </div>
       <div class="modal-body">
         <label class="field">
-          <span id="renameModalLabel" class="field-label">이름</span>
-          <input id="renameModalInput" class="input" type="text" placeholder="새 이름을 입력하세요" />
+          <span id="renameModalLabel" class="field-label" data-i18n="이름">이름</span>
+          <input id="renameModalInput" class="input" type="text" placeholder="새 이름을 입력하세요" data-i18n-placeholder="새 이름을 입력하세요" />
         </label>
         <div id="renameModalError" class="error-text hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-outline btn-sm modal-close" data-close="renameModal" type="button">취소</button>
-        <button id="confirmRenameBtn" class="btn btn-primary btn-sm" type="button">저장</button>
+        <button class="btn btn-outline btn-sm modal-close" data-close="renameModal" type="button" data-i18n="취소">취소</button>
+        <button id="confirmRenameBtn" class="btn btn-primary btn-sm" type="button" data-i18n="저장">저장</button>
       </div>
     </div>
   </div>
@@ -442,23 +443,23 @@
   <div id="assignFolderModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-card-sm">
       <div class="modal-header">
-        <h2>작업 폴더 할당</h2>
-        <button class="icon-btn-sm modal-close" data-close="assignFolderModal" type="button" aria-label="닫기">×</button>
+        <h2 data-i18n="작업 폴더 할당">작업 폴더 할당</h2>
+        <button class="icon-btn-sm modal-close" data-close="assignFolderModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
       </div>
       <div class="modal-body">
-        <p class="modal-desc">대상 프로젝트: <strong id="assignFolderProjectLabel"></strong></p>
+        <p class="modal-desc"><span data-i18n="대상 프로젝트:">대상 프로젝트:</span> <strong id="assignFolderProjectLabel"></strong></p>
         <label class="field">
-          <span class="field-label">작업 폴더 경로</span>
+          <span class="field-label" data-i18n="작업 폴더 경로">작업 폴더 경로</span>
           <div class="input-row">
-            <input id="assignFolderInput" class="input mono-text" type="text" placeholder="예: C:\workspace\my-app" />
-            <button id="browseAssignFolderBtn" class="btn btn-outline btn-sm" type="button">찾아보기</button>
+            <input id="assignFolderInput" class="input mono-text" type="text" placeholder="예: C:\workspace\my-app" data-i18n-placeholder="예: C:\workspace\my-app" />
+            <button id="browseAssignFolderBtn" class="btn btn-outline btn-sm" type="button" data-i18n="찾아보기">찾아보기</button>
           </div>
         </label>
         <div id="assignFolderError" class="error-text hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-outline btn-sm modal-close" data-close="assignFolderModal" type="button">취소</button>
-        <button id="confirmAssignFolderBtn" class="btn btn-primary btn-sm" type="button">할당</button>
+        <button class="btn btn-outline btn-sm modal-close" data-close="assignFolderModal" type="button" data-i18n="취소">취소</button>
+        <button id="confirmAssignFolderBtn" class="btn btn-primary btn-sm" type="button" data-i18n="할당">할당</button>
       </div>
     </div>
   </div>
@@ -471,13 +472,13 @@
     <div class="modal-card modal-card-diff">
       <div class="modal-header">
         <h2 id="fileDiffModalTitle" class="truncate">변경 사항 보기</h2>
-        <button class="icon-btn-sm modal-close" data-close="fileDiffModal" type="button" aria-label="닫기">×</button>
+        <button class="icon-btn-sm modal-close" data-close="fileDiffModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
       </div>
       <div class="modal-body">
         <pre id="fileDiffPre" class="diff-viewer-pre"></pre>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-primary btn-sm modal-close" data-close="fileDiffModal" type="button">닫기</button>
+        <button class="btn btn-primary btn-sm modal-close" data-close="fileDiffModal" type="button" data-i18n="닫기">닫기</button>
       </div>
     </div>
   </div>
