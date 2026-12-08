@@ -6,7 +6,6 @@ import type { CodexSandboxMode } from '../src/codex/index.ts';
 import { ProjectManager } from '../src/runtime/index.ts';
 import { startGuiServer, type GuiServerHandle } from '../src/server/index.ts';
 import { defaultCodexCandidates, resolveExecutable } from '../src/server/diagnostics.ts';
-import { launchInstallerExe } from './updater.ts';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = resolve(CURRENT_DIR, '..');
@@ -85,34 +84,6 @@ async function shutdownAndExit(code = 0): Promise<void> {
   }
   await shutdownPromise;
   app.exit(code);
-}
-
-async function promptAndRunInstallerUpdate(): Promise<{ launched: boolean; cancelled?: boolean; error?: string }> {
-  const browser = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
-  const result = browser
-    ? await dialog.showOpenDialog(browser, {
-      title: '최신 hcom_gui 설치 파일(.exe) 선택',
-      properties: ['openFile'],
-      filters: [{ name: 'Windows 설치 파일', extensions: ['exe'] }],
-    })
-    : await dialog.showOpenDialog({
-      title: '최신 hcom_gui 설치 파일(.exe) 선택',
-      properties: ['openFile'],
-      filters: [{ name: 'Windows 설치 파일', extensions: ['exe'] }],
-    });
-  if (result.canceled || result.filePaths.length === 0) {
-    return { launched: false, cancelled: true };
-  }
-  try {
-    launchInstallerExe(result.filePaths[0]!, { currentExePath: app.getPath('exe') });
-    setTimeout(() => { void shutdownAndExit(0); }, 250);
-    return { launched: true };
-  } catch (error) {
-    return {
-      launched: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
 }
 
 function createWindow(baseUrl: string): BrowserWindow {
@@ -211,8 +182,6 @@ async function startApp(): Promise<void> {
     if (res.canceled || res.filePaths.length === 0) return null;
     return res.filePaths[0]!;
   });
-
-  ipcMain.handle('hcomGui:pickInstallerAndUpdate', async () => promptAndRunInstallerUpdate());
 
   mainWindow = createWindow(serverHandle.baseUrl);
 
