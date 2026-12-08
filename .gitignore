@@ -2,3 +2,9 @@ node_modules/
 dist/
 release/
 .env
+.env.*
+!.env.example
+
+# 내부 개발 기록은 로컬에만 보관한다.
+/docs/handoff.md
+/docs/devlog.md
