@@ -2,7 +2,7 @@ import type { HcomEvent } from '../hcom/index.ts';
 import type { ProgressLogEntry } from '../store/index.ts';
 
 const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g;
-const TERMINAL_NOISE_RE = /^(?:[>❯›$%#]\s*|[-─━═│┃┌┐└┘╭╮╰╯├┤┬┴┼=_*·•\s]+|(?:esc|ctrl|shift|alt|tab|\?)\b.*(?:cancel|shortcuts|interrupt|mode|accept|send|menu|help).*|\d+%?\s*context\s*left.*|bypass permissions.*|accept edits.*)$/i;
+const TERMINAL_NOISE_RE = /^(?:[>❯›$%#]\s*|[-─━═│┃┌┐└┘╭╮╰╯├┤┬┴┼=_*·•\s]+|(?:esc|ctrl|shift|alt|tab|\?)\b.*(?:cancel|shortcuts|interrupt|mode|accept|send|menu|help).*|\d+%?\s*context\s*left.*|bypass permissions.*|accept edits.*|.*(?:Gemini|Claude|GPT)\b.*·\s*(?:low|medium|high|default|minimal|xhigh)\b.*|.*\(Google AI Pro\).*|.*[▄▀█░▒▓]{2,}.*|<hcom>\[.*)$/i;
 const TERMINAL_SPINNER_RE = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒●○◉•·*✻✶✳✢✽]\s*/;
 
 /** 워커 터미널 출력 줄 목록에서 프롬프트·테두리·단축키 안내를 제외하고 가장 최근 유의미한 활동 한 줄을 추출한다. */
