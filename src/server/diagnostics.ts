@@ -42,22 +42,56 @@ export interface CliDiagnostics {
   readonly cachedAt?: string;
 }
 
+const WHERE_CACHE_TTL_MS = 300_000;
+const whereCache = new Map<string, { value: string | null; expiresAt: number }>();
+
+function whereCacheKey(command: string): string {
+  return `${process.env.PATH ?? ''}::${command}`;
+}
+
+function readWhereCache(command: string): { hit: boolean; value: string | null } {
+  const entry = whereCache.get(whereCacheKey(command));
+  if (!entry) return { hit: false, value: null };
+  if (Date.now() >= entry.expiresAt) {
+    whereCache.delete(whereCacheKey(command));
+    return { hit: false, value: null };
+  }
+  if (entry.value && !existsSync(entry.value)) {
+    whereCache.delete(whereCacheKey(command));
+    return { hit: false, value: null };
+  }
+  return { hit: true, value: entry.value };
+}
+
+function writeWhereCache(command: string, value: string | null): void {
+  if (whereCache.size > 64) whereCache.clear();
+  whereCache.set(whereCacheKey(command), { value, expiresAt: Date.now() + WHERE_CACHE_TTL_MS });
+}
+
 function findWhere(command: string): string | null {
+  const cached = readWhereCache(command);
+  if (cached.hit) return cached.value;
   try {
     const out = execFileSync('where', [command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, windowsHide: true });
-    const first = out.split(/\r?\n/).map(line => line.trim()).find(Boolean);
-    return first ?? null;
+    const first = out.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? null;
+    writeWhereCache(command, first);
+    return first;
   } catch {
+    writeWhereCache(command, null);
     return null;
   }
 }
 
 async function findWhereAsync(command: string): Promise<string | null> {
+  const cached = readWhereCache(command);
+  if (cached.hit) return cached.value;
   try {
     const { stdout } = await execFileAsync('where', [command], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-    const first = stdout.split(/\r?\n/).map(line => line.trim()).find(Boolean);
-    return first ?? null;
+    const first = stdout.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? null;
+    writeWhereCache(command, first);
+    return first;
   } catch {
+    writeWhereCache(command, null);
     return null;
   }
 }

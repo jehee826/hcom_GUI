@@ -16,6 +16,7 @@ export interface AgyOrchestratorOptions {
   readonly effort?: string;
   readonly sandbox?: CodexSandboxMode;
   readonly timeoutMs?: number;
+  readonly developerInstructions?: string;
   readonly dynamicTools?: DynamicTool[];
   readonly onToolCall?: (params: Record<string, unknown>) => Promise<ToolResult>;
   readonly onProgress?: (event: Progress) => void;
@@ -131,22 +132,25 @@ export class AgyOrchestratorSession {
   }
 
   private buildToolHeader(): string {
-    if (!this.options.dynamicTools?.length || !this.options.onToolCall) return '';
-    const toolLines = this.options.dynamicTools.map(tool => `- ${tool.name}: ${tool.description}`);
-    return [
-      '[hcom_gui 오케스트레이터 안내]',
-      '당신은 이 프로젝트의 오케스트레이터이며 워커 없이 혼자서도 모든 작업을 직접 완수할 수 있습니다.',
-      '병렬 작업이나 분업이 유리하다고 판단될 때만 자율적으로 아래 도구를 호출하세요(위임은 강제가 아닙니다).',
-      '도구 호출 형식:',
-      '```hcom_tool_call',
-      '{"name":"delegate_work","arguments":{"workerId":"<ID>","task":"<작업 내용>"}}',
-      '```',
-      '사용 가능한 도구:',
-      ...toolLines,
-      '서로 다른 워커에게는 여러 hcom_tool_call 블록 또는 JSON 배열로 병렬 위임할 수 있습니다.',
-      '직접 처리하거나 바로 답변할 때는 코드블록 없이 일반 응답을 작성하세요.',
-      '',
-    ].join('\n');
+    const sections: string[] = [];
+    if (this.options.developerInstructions?.trim()) {
+      sections.push(this.options.developerInstructions.trim());
+    }
+    if (this.options.dynamicTools?.length && this.options.onToolCall) {
+      const toolLines = this.options.dynamicTools.map(tool => `- ${tool.name}: ${tool.description}`);
+      sections.push([
+        '[hcom_gui 오케스트레이터 도구 안내]',
+        '도구 호출 형식:',
+        '```hcom_tool_call',
+        '{"name":"delegate_work","arguments":{"workerId":"<ID>","task":"<작업 내용>"}}',
+        '```',
+        '사용 가능한 도구:',
+        ...toolLines,
+        '서로 다른 워커에게는 여러 hcom_tool_call 블록 또는 JSON 배열로 병렬 위임할 수 있습니다.',
+        '직접 처리하거나 최종 답변할 때는 코드블록 없이 일반 응답을 작성하세요.',
+      ].join('\n'));
+    }
+    return sections.length > 0 ? `${sections.join('\n\n')}\n\n` : '';
   }
 
   isAlive(): boolean {
@@ -174,7 +178,7 @@ export class AgyOrchestratorSession {
         `[도구 실행 결과: ${input.toolOutput.name}]`,
         input.toolOutput.output,
         '',
-        '위 워커 결과를 확인하세요. 필요하면 직접 마무리하거나 추가 위임할 수 있으며, 작업이 완료되면 사용자에게 최종 답변을 작성하세요.',
+        '위 워커 회신과 실제 변경 파일을 직접 확인하세요. 누락·충돌·실패 항목은 직접 통합·수정하거나 재위임하고, 빌드/테스트 검증까지 마친 뒤 최종 답변을 작성하세요.',
       ].join('\n');
     }
 
