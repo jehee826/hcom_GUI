@@ -2,7 +2,8 @@
   "name": "hcom-gui",
   "version": "1.2.0",
   "description": "프로젝트별 격리 AI 세션 워크스페이스 (Codex + hcom + Antigravity)",
-  "author": "hcom_gui",
+  "author": "jehee826",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "main": "dist/electron/main.js",
@@ -34,6 +35,8 @@
     "files": [
       "dist/**/*",
       "package.json",
+      "LICENSE",
+      "THIRD_PARTY_NOTICES.md",
       "!dist/**/*.map"
     ],
     "win": {

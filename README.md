@@ -59,3 +59,11 @@ npm run dev:web
 - `V*` 버전 브랜치가 원격에 최초 생성되면 [GitHub Actions](.github/workflows/release.yml)가 테스트·Windows 빌드를 실행하고 설치 파일과 체크섬을 게시합니다.
 
 </details>
+
+---
+
+## 라이선스 및 오픈소스 고지
+
+- **hcom_gui 라이선스**: [MIT License](LICENSE)
+- **기반 프로젝트 고지**: `hcom_gui`는 오픈소스 CLI [aannoo/hcom](https://github.com/aannoo/hcom) (MIT License)을 연동해 동작하는 **독립(비공식) GUI 프로젝트**입니다. `hcom` 소스나 바이너리를 포함하지 않으며, 사용자가 설치한 `hcom` CLI를 호출합니다.
+- **서드파티 오픈소스 고지**: 번들된 Electron·Express 및 연동 프로젝트의 상세 라이선스 문구는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에서 확인할 수 있습니다.

@@ -3491,6 +3491,35 @@ html[data-theme="dark"] .modal-backdrop {
   justify-content: space-between;
 }
 
+.settings-modal-footer {
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.settings-license-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.settings-license-note a {
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.settings-license-note a:hover {
+  color: var(--text-primary);
+}
+
+.settings-license-sep {
+  opacity: 0.55;
+}
+
 @media (max-width: 980px) {
   .turn-minimap {
     display: none;
