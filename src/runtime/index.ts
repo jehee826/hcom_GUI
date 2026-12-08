@@ -91,6 +91,39 @@ export interface LiveProgressEvent {
   readonly tokenUsage?: SessionTokenUsage;
 }
 
+const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g;
+const TERMINAL_NOISE_RE = /^(?:[>❯›$%#]\s*|[-─━═│┃┌┐└┘╭╮╰╯├┤┬┴┼=_*·•\s]+|(?:esc|ctrl|shift|alt|tab|\?)\b.*(?:cancel|shortcuts|interrupt|mode|accept|send|menu|help).*|\d+%?\s*context\s*left.*|bypass permissions.*|accept edits.*)$/i;
+const TERMINAL_SPINNER_RE = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒●○◉•·*✻✶✳✢✽]\s*/;
+
+/** 워커 터미널 출력 줄 목록에서 프롬프트·테두리·단축키 안내를 제외하고 가장 최근 유의미한 활동 한 줄을 추출한다. */
+export function extractTerminalActivityLine(lines: readonly string[]): string | null {
+  let fallback: string | null = null;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const cleaned = lines[i]!
+      .replace(ANSI_ESCAPE_RE, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned || cleaned.length < 2) continue;
+    if (TERMINAL_NOISE_RE.test(cleaned)) continue;
+    const stripped = cleaned.replace(TERMINAL_SPINNER_RE, '').trim();
+    if (!stripped || stripped.length < 2 || TERMINAL_NOISE_RE.test(stripped)) continue;
+    // 스피너나 진행형 문구가 붙은 줄을 최우선으로 선택한다.
+    if (TERMINAL_SPINNER_RE.test(cleaned) || /\.\.\.$|…$|중$|ing\b/i.test(stripped)) {
+      return stripped.slice(0, 120);
+    }
+    if (!fallback) fallback = stripped.slice(0, 120);
+  }
+  return fallback;
+}
+
+function shortPathLabel(raw: string): string {
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '').replace(/\\/g, '/');
+  if (!cleaned) return '';
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length <= 2) return cleaned;
+  return parts.slice(-2).join('/');
+}
+
 export interface ProjectManagerOptions {
   readonly dataDir: string;
   readonly store?: ProjectStore;
@@ -641,15 +674,25 @@ export class ProjectManager {
       }
     }
     const last = list.at(-1);
-    if (mergeSameKind && last && last.source === entry.source && last.kind === entry.kind) {
-      const mergedDetail = `${last.detail ?? last.summary}${entry.detail ?? entry.summary}`.slice(-6000);
-      const firstLine = mergedDetail.split('\n').map(s => s.trim()).filter(Boolean).at(-1) ?? entry.summary;
-      list[list.length - 1] = {
-        ...last,
-        ts: entry.ts,
-        summary: firstLine.slice(0, 140),
-        detail: mergedDetail,
-      };
+    if (
+      mergeSameKind
+      && last
+      && last.source === entry.source
+      && last.kind === entry.kind
+      && last.workerId === entry.workerId
+    ) {
+      if (entry.kind === 'terminal_activity' || entry.kind === 'liveness') {
+        list[list.length - 1] = entry;
+      } else {
+        const mergedDetail = `${last.detail ?? last.summary}${entry.detail ?? entry.summary}`.slice(-6000);
+        const firstLine = mergedDetail.split('\n').map(s => s.trim()).filter(Boolean).at(-1) ?? entry.summary;
+        list[list.length - 1] = {
+          ...last,
+          ts: entry.ts,
+          summary: firstLine.slice(0, 140),
+          detail: mergedDetail,
+        };
+      }
     } else {
       list.push(entry);
       if (list.length > 200) list.splice(0, list.length - 200);
@@ -677,6 +720,7 @@ export class ProjectManager {
   }
 
   private pushWorkerProgress(projectId: string, workerId: string, entry: ProgressLogEntry): void {
+    const taggedEntry: ProgressLogEntry = entry.workerId ? entry : { ...entry, workerId };
     const key = `${projectId}:${workerId}`;
     let list = this.workerProgress.get(key);
     if (!list) {
@@ -684,14 +728,22 @@ export class ProjectManager {
       this.workerProgress.set(key, list);
     }
     const last = list.at(-1);
-    if (last && last.kind === entry.kind && last.summary === entry.summary && last.detail === entry.detail) return;
-    list.push(entry);
-    if (list.length > 120) list.splice(0, list.length - 120);
+    if (last && last.kind === taggedEntry.kind && last.summary === taggedEntry.summary && last.detail === taggedEntry.detail) return;
+    if (
+      last
+      && (taggedEntry.kind === 'terminal_activity' || taggedEntry.kind === 'liveness')
+      && last.kind === taggedEntry.kind
+    ) {
+      list[list.length - 1] = taggedEntry;
+    } else {
+      list.push(taggedEntry);
+      if (list.length > 120) list.splice(0, list.length - 120);
+    }
     const liveEvent: LiveProgressEvent = {
       projectId,
       kind: 'worker.progress',
       workerId,
-      entry,
+      entry: taggedEntry,
       totalEntries: list.length,
     };
     for (const listener of this.liveSubscribers) {
@@ -716,70 +768,94 @@ export class ProjectManager {
     return Number.isNaN(Date.parse(normalized)) ? new Date().toISOString() : normalized;
   }
 
-  private formatWorkerHcomEvent(event: HcomEvent): ProgressLogEntry | null {
+  private formatWorkerHcomEvent(event: HcomEvent, workerId?: string): ProgressLogEntry | null {
     if (event.type !== 'status') return null;
     const rawStatus = typeof event.data.status === 'string' ? event.data.status : '';
     const context = typeof event.data.context === 'string' ? event.data.context.trim() : '';
     const detail = typeof event.data.detail === 'string' ? event.data.detail.trim() : '';
     const preview = detail.replace(/\s+/g, ' ').trim().slice(0, 140);
     const ts = this.normalizeEventTimestamp(event.ts);
+    const base = { ts, source: 'worker' as const, eventId: event.id, ...(workerId ? { workerId } : {}) };
 
-    // 도구 호출 · 명령어 실행 · 파일 변경 (오케스트레이터와 동일한 구조화 단계 로그)
-    if (context.startsWith('tool:')) {
-      const toolName = context.slice('tool:'.length).trim() || 'tool';
+    // 도구 호출 · 명령어 실행 · 파일 변경 (Codex Desktop 스타일 라벨)
+    if (context.startsWith('tool:') || context === 'tool') {
+      const toolName = context.startsWith('tool:') ? (context.slice('tool:'.length).trim() || 'tool') : 'tool';
       if (/^(run_command|bash|shell|exec|command|terminal)$/i.test(toolName)) {
         return {
-          ts,
-          source: 'worker',
+          ...base,
           kind: 'command',
-          summary: preview ? `명령어 실행: ${preview}` : '명령어 실행',
+          summary: preview ? `$ ${preview}` : '명령 실행 중',
           ...(detail ? { detail } : {}),
-          eventId: event.id,
         };
       }
       if (/^(write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|delete_file|apply_patch|patch_file)$/i.test(toolName)) {
+        const targetLabel = shortPathLabel(preview);
         return {
-          ts,
-          source: 'worker',
+          ...base,
           kind: 'file_change',
-          summary: preview ? `파일 변경 (${toolName}): ${preview}` : `파일 변경 (${toolName})`,
+          summary: targetLabel ? `${targetLabel} 수정 중` : '파일 수정 중',
           ...(detail ? { detail } : {}),
-          eventId: event.id,
         };
       }
-      if (/^(read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|glob|search)$/i.test(toolName)) {
+      if (/^(read_file|view_file|view_file_outline|view_code_item|list_dir)$/i.test(toolName)) {
+        const targetLabel = shortPathLabel(preview);
+        const isSkill = /skill\.md$/i.test(targetLabel);
         return {
-          ts,
-          source: 'worker',
-          kind: 'tool',
-          summary: preview ? `파일/코드 조회 (${toolName}): ${preview}` : `파일/코드 조회 (${toolName})`,
+          ...base,
+          kind: 'explore',
+          summary: targetLabel ? (isSkill ? `${targetLabel} 확인 중` : `${targetLabel} 읽는 중`) : '파일 읽는 중',
           ...(detail ? { detail } : {}),
-          eventId: event.id,
+        };
+      }
+      if (/^(grep_search|find_by_name|glob|search|ripgrep)$/i.test(toolName)) {
+        return {
+          ...base,
+          kind: 'explore',
+          summary: preview ? `코드 검색 · ${preview}` : '코드 검색 중',
+          ...(detail ? { detail } : {}),
+        };
+      }
+      if (/^(?:mcp[:_]|call_mcp_tool)/i.test(toolName)) {
+        const cleanTool = toolName.replace(/^mcp[:_]+/i, '');
+        return {
+          ...base,
+          kind: 'mcp',
+          summary: preview ? `MCP · ${cleanTool} (${preview})` : `MCP · ${cleanTool}`,
+          ...(detail ? { detail } : {}),
         };
       }
       return {
-        ts,
-        source: 'worker',
+        ...base,
         kind: 'tool',
-        summary: preview ? `도구 호출 (${toolName}): ${preview}` : `도구 호출 (${toolName})`,
+        summary: preview ? `${toolName} · ${preview}` : `${toolName} 실행 중`,
         ...(detail ? { detail } : {}),
-        eventId: event.id,
       };
     }
 
     // 명령 승인 요청
     if (rawStatus === 'blocked') {
       return {
-        ts,
-        source: 'worker',
+        ...base,
         kind: 'approval',
-        summary: preview ? `승인 요청: ${preview}` : '명령 승인 요청',
+        summary: preview ? `승인 대기 · ${preview}` : '명령 승인 대기 중',
         ...(detail ? { detail } : {}),
-        eventId: event.id,
       };
     }
 
-    // pty:approval_cleared, deliver:*, start, listening 등 내부 통신 노이즈는 단계 로그에서 제외
+    // 의미 있는 active 진행 상태(내부 통신 노이즈 제외)
+    if (
+      rawStatus === 'active'
+      && preview
+      && !/^(?:pty:|deliver:|start$|listening$|ready$|idle$)/i.test(context)
+    ) {
+      return {
+        ...base,
+        kind: 'activity',
+        summary: preview,
+        detail,
+      };
+    }
+
     return null;
   }
 
@@ -809,7 +885,7 @@ export class ProjectManager {
       transcript = transcriptRes;
       persistedProgress = rawEvents
         .filter(ev => ev.instance === worker.hcomName)
-        .map(ev => this.formatWorkerHcomEvent(ev))
+        .map(ev => this.formatWorkerHcomEvent(ev, workerId))
         .filter((item): item is ProgressLogEntry => item !== null);
       const part = participants.find(p => p.name === worker.hcomName);
       if (termRes) {
@@ -2567,7 +2643,7 @@ export class ProjectManager {
     }
     const context = typeof event.data.context === 'string' ? event.data.context : '';
     const detail = typeof event.data.detail === 'string' ? event.data.detail : '';
-    const entry = this.formatWorkerHcomEvent(event);
+    const entry = this.formatWorkerHcomEvent(event, worker.workerId);
     if (entry) {
       this.pushWorkerProgress(projectId, worker.workerId, entry);
       if (runtime.activeRequest) {
@@ -3011,24 +3087,67 @@ export class ProjectManager {
         });
       } else if (itemType === 'fileChange') {
         const changes = item.changes;
-        const firstPath = Array.isArray(changes)
-          ? changes.map(c => (c && typeof c === 'object' && typeof (c as Record<string, unknown>).path === 'string' ? (c as Record<string, unknown>).path as string : '')).find(Boolean)
-          : (typeof changes === 'string' ? changes : '');
+        const paths = Array.isArray(changes)
+          ? changes.map(c => (c && typeof c === 'object' && typeof (c as Record<string, unknown>).path === 'string' ? (c as Record<string, unknown>).path as string : '')).filter(Boolean)
+          : (typeof changes === 'string' && changes.trim() ? [changes.trim()] : []);
+        const firstPath = paths[0] ?? '';
+        const summary = paths.length > 1
+          ? `${shortPathLabel(firstPath)} 외 ${paths.length - 1}개 수정`
+          : (firstPath ? `${shortPathLabel(firstPath)} 수정` : '파일 수정');
         this.pushRequestProgress(projectId, active.requestId, {
           ts: now,
           source: 'codex',
           kind: 'file_change',
-          summary: firstPath ? firstPath.slice(0, 120) : 'fileChange',
-          detail: JSON.stringify(changes ?? item).slice(0, 1200),
+          summary: summary.slice(0, 120),
+          detail: firstPath || JSON.stringify(changes ?? item).slice(0, 1200),
         });
-      } else if (itemType === 'dynamicToolCall' || itemType === 'mcpToolCall') {
-        const toolName = typeof item.tool === 'string' ? item.tool : (typeof item.name === 'string' ? item.name : itemType);
+      } else if (itemType === 'mcpToolCall') {
+        const server = typeof item.server === 'string' ? item.server.trim() : '';
+        const toolName = typeof item.tool === 'string' ? item.tool : (typeof item.name === 'string' ? item.name : 'mcp');
         this.pushRequestProgress(projectId, active.requestId, {
           ts: now,
           source: 'codex',
-          kind: 'tool',
-          summary: toolName,
+          kind: 'mcp',
+          summary: server ? `MCP · ${server} / ${toolName}` : `MCP · ${toolName}`,
         });
+      } else if (itemType === 'dynamicToolCall') {
+        const toolName = typeof item.tool === 'string' ? item.tool : (typeof item.name === 'string' ? item.name : itemType);
+        if (toolName === 'delegate_work') {
+          this.pushRequestProgress(projectId, active.requestId, {
+            ts: now,
+            source: 'codex',
+            kind: 'delegation',
+            summary: '워커에게 작업 위임',
+          });
+        } else if (toolName === 'list_workers') {
+          this.pushRequestProgress(projectId, active.requestId, {
+            ts: now,
+            source: 'codex',
+            kind: 'explore',
+            summary: '워커 상태 확인',
+          });
+        } else if (toolName === 'ask_user') {
+          this.pushRequestProgress(projectId, active.requestId, {
+            ts: now,
+            source: 'codex',
+            kind: 'status',
+            summary: '사용자 답변 요청',
+          });
+        } else if (/^(read_file|view_file|grep_search|find_by_name|list_dir|glob|search)/i.test(toolName)) {
+          this.pushRequestProgress(projectId, active.requestId, {
+            ts: now,
+            source: 'codex',
+            kind: 'explore',
+            summary: `${toolName} 탐색 중`,
+          });
+        } else {
+          this.pushRequestProgress(projectId, active.requestId, {
+            ts: now,
+            source: 'codex',
+            kind: 'tool',
+            summary: toolName,
+          });
+        }
       }
     }
   }
@@ -3413,8 +3532,13 @@ export class ProjectManager {
     const hardDeadline = startedAt + maxTotalMs;
     let deadline = startedAt + timeoutMs;
     let lastWorkerEventId = requestEventId;
+    let lastActivityAt = startedAt;
+    let workerEverActive = false;
+    let lastTerminalLine: string | null = null;
+    let lastLivenessNotice = '';
     let blockedSince: number | undefined;
     let nextLivenessCheckAt = startedAt + 10_000;
+    let nextActivitySyncAt = startedAt + 3_000;
     const autoApprovedKeys = new Set<string>();
 
     // 요청 전송 이전부터 이미 이전 승인 프롬프트에 막혀 있던 워커인지 초기 1회 확인
@@ -3447,8 +3571,13 @@ export class ProjectManager {
       );
       if (latestWorkerEv) {
         lastWorkerEventId = latestWorkerEv.id;
+        lastActivityAt = Date.now();
         const evStatus = typeof latestWorkerEv.data.status === 'string' ? latestWorkerEv.data.status : '';
         const evAction = typeof latestWorkerEv.data.action === 'string' ? latestWorkerEv.data.action : '';
+        if (evStatus === 'active' || evStatus === 'working') {
+          workerEverActive = true;
+          lastLivenessNotice = '';
+        }
         if (
           (latestWorkerEv.type === 'status' && (evStatus === 'stopped' || evStatus === 'inactive'))
           || (latestWorkerEv.type === 'life' && evAction === 'stopped')
@@ -3543,17 +3672,64 @@ export class ProjectManager {
       }
 
       const now = Date.now();
-      // 주기적으로 워커 프로세스 생존만 수동 확인해 중도 크래시 시 3분 대기를 방지한다(임의 키 입력 주입 금지).
+      // hcom 구조화 이벤트가 비는 구간에는 작업 중인 워커 터미널의 최신 진행 한 줄을 경량 동기화한다.
+      if (requestContext && now >= nextActivitySyncAt && now - lastActivityAt >= 2_500 && !blockedSince) {
+        nextActivitySyncAt = now + 3_000;
+        const term = await runtime.hcom.readTerminal(target.name).catch(() => undefined);
+        const line = term ? extractTerminalActivityLine(term.lines) : null;
+        if (line && line !== lastTerminalLine) {
+          lastTerminalLine = line;
+          lastActivityAt = Date.now();
+          lastLivenessNotice = '';
+          const actEntry: ProgressLogEntry = {
+            ts: new Date().toISOString(),
+            source: 'worker',
+            workerId: requestContext.workerId,
+            kind: 'terminal_activity',
+            summary: line,
+          };
+          this.pushWorkerProgress(projectId, requestContext.workerId, actEntry);
+          this.pushRequestProgress(projectId, requestContext.requestId, actEntry, true);
+        }
+      }
+
+      // 주기적으로 워커 프로세스 생존 및 무활동 지연을 수동 확인한다(임의 키 입력 주입 금지).
       if (now >= nextLivenessCheckAt) {
         nextLivenessCheckAt = now + 10_000;
         const liveParts = await runtime.hcom.listParticipants().catch(() => undefined);
-        if (liveParts && !liveParts.some(p => p.name === target.name)) {
+        const livePart = liveParts?.find(p => p.name === target.name);
+        if (liveParts && !livePart) {
           const stopped = await runtime.hcom.getStoppedWorker(target.name).catch(() => undefined);
           if (stopped) {
             if (requestContext) {
               this.store.updateWorker(projectId, requestContext.workerId, { status: 'stopped' });
             }
             throw new Error(`워커(${target.name}) 프로세스가 종료되어 회신할 수 없습니다. 워커를 다시 시작한 뒤 재시도해 주세요.`);
+          }
+        } else if (livePart) {
+          if (livePart.status === 'active') {
+            workerEverActive = true;
+          }
+          if (requestContext && !blockedSince) {
+            const idleSec = Math.floor((now - lastActivityAt) / 1000);
+            let notice = '';
+            if (!workerEverActive && livePart.status === 'listening' && now - startedAt >= 15_000) {
+              notice = `워커(${requestContext.workerName})가 대기 상태(listening)에 머물러 있습니다 · 터미널 확인 권장`;
+            } else if (idleSec >= 30) {
+              notice = `워커(${requestContext.workerName}) 응답 지연 (${idleSec}초간 새 활동 없음 · 터미널 확인 권장)`;
+            }
+            if (notice && notice !== lastLivenessNotice) {
+              lastLivenessNotice = notice;
+              const liveEntry: ProgressLogEntry = {
+                ts: new Date().toISOString(),
+                source: 'worker',
+                workerId: requestContext.workerId,
+                kind: 'liveness',
+                summary: notice,
+              };
+              this.pushWorkerProgress(projectId, requestContext.workerId, liveEntry);
+              this.pushRequestProgress(projectId, requestContext.requestId, liveEntry, true);
+            }
           }
         }
       }

@@ -140,6 +140,7 @@ interface ProgressLogEntry {
   summary: string;
   detail?: string;
   eventId?: number;
+  workerId?: string;
 }
 
 interface RequestFileChange {
@@ -182,6 +183,8 @@ interface DelegationRecord {
   replyText: string | null;
   summaryText: string | null;
   status: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 interface EventDelta {
@@ -455,6 +458,8 @@ const state = {
   expandedWorkerInternalLogs: new Set<string>(),
   expandedWorkerPrompts: new Set<string>(),
   expandedRequestLogs: new Set<string>(),
+  expandedInlineWorkerLogs: new Set<string>(),
+  expandedCodexSubitems: new Set<string>(),
   workerLogs: new Map<string, WorkerLogsState>(),
   workerLatestProgress: new Map<string, ProgressLogEntry>(),
   workerLogTabs: new Map<string, 'terminal' | 'events'>(),
@@ -551,12 +556,18 @@ function progressKindLabel(kind: string): string {
     reasoning: '추론',
     reasoning_done: '추론 요약',
     commentary: '진행 설명',
+    explore: '탐색',
     command: '명령',
-    command_start: '명령 시작',
+    command_start: '명령 실행',
     command_output: '명령 출력',
     command_done: '명령 완료',
     fileChange: '파일',
-    file_change: '파일 변경',
+    file_change: '파일 수정',
+    mcp: 'MCP 도구',
+    delegation: '워커 위임',
+    terminal_activity: '실행 상태',
+    activity: '작업 중',
+    liveness: '상태 확인',
     answer_streaming: '답변 작성',
     tool: '도구',
     status: '상태',
@@ -2239,13 +2250,433 @@ function getRequestProgressEntries(req: RequestRecord): ProgressLogEntry[] {
   return req.progressSummary ?? [];
 }
 
+function formatElapsedSeconds(startIso: string, nowMs = Date.now()): string {
+  const startMs = Date.parse(startIso);
+  if (!Number.isFinite(startMs)) return '';
+  const secs = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  if (secs < 60) return `${secs}초`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return rem > 0 ? `${mins}분 ${rem}초` : `${mins}분`;
+}
+
+function activePhaseLabel(status: string): string {
+  if (status === 'worker_working') return '워커 작업 중';
+  if (status === 'codex_reviewing') return '결과 검수 중';
+  if (status === 'waiting_approval') return '명령 승인 대기 중';
+  if (status === 'waiting_user') return '답변 대기 중';
+  return '생각하는 중';
+}
+
+function pickCodexHeadline(entries: readonly ProgressLogEntry[], status: string): string {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    if (entry.kind === 'command_output' || entry.kind === 'answer_streaming' || entry.kind === 'liveness') continue;
+    const text = entry.summary.trim();
+    if (text) return text;
+  }
+  return activePhaseLabel(status);
+}
+
+function formatCompletedWorkSummary(entries: readonly ProgressLogEntry[], duration: string | null, status: string): string {
+  let exploreCount = 0;
+  let commandCount = 0;
+  let fileCount = 0;
+  let toolCount = 0;
+  let prevCommandStart = '';
+  for (const entry of entries) {
+    if (entry.kind === 'explore') {
+      exploreCount++;
+    } else if (entry.kind === 'command' || entry.kind === 'command_start') {
+      commandCount++;
+      prevCommandStart = entry.summary;
+    } else if (entry.kind === 'command_done') {
+      if (!prevCommandStart || prevCommandStart !== entry.summary) commandCount++;
+      prevCommandStart = '';
+    } else if (entry.kind === 'file_change' || entry.kind === 'fileChange') {
+      fileCount++;
+    } else if (entry.kind === 'mcp' || entry.kind === 'tool') {
+      toolCount++;
+    }
+  }
+  const metrics: string[] = [];
+  if (exploreCount > 0) metrics.push(`탐색 ${exploreCount}`);
+  if (commandCount > 0) metrics.push(`명령 ${commandCount}`);
+  if (fileCount > 0) metrics.push(`파일 ${fileCount} 수정`);
+  if (toolCount > 0) metrics.push(`도구 ${toolCount}`);
+
+  const base = duration ?? (status === 'completed' ? '작업 완료' : statusLabel(status));
+  if (status === 'completed') {
+    return metrics.length > 0 ? `${base} · ${metrics.join(', ')}` : base;
+  }
+  const suffix = duration ? statusLabel(status) : '';
+  return [base, suffix, metrics.length > 0 ? metrics.join(', ') : ''].filter(Boolean).join(' · ');
+}
+
+type CodexTimelineItem =
+  | { readonly type: 'explore_group'; readonly items: ProgressLogEntry[]; readonly ts: string }
+  | { readonly type: 'command_step'; readonly summary: string; readonly output: string; readonly ts: string; readonly source: 'codex' | 'worker' }
+  | { readonly type: 'step'; readonly entry: ProgressLogEntry };
+
+function groupCodexTimeline(entries: readonly ProgressLogEntry[]): CodexTimelineItem[] {
+  const out: CodexTimelineItem[] = [];
+  let i = 0;
+  while (i < entries.length) {
+    const entry = entries[i]!;
+    if (entry.kind === 'answer_streaming') {
+      i++;
+      continue;
+    }
+    if (entry.kind === 'explore') {
+      const grouped: ProgressLogEntry[] = [entry];
+      let j = i + 1;
+      while (j < entries.length && entries[j]!.kind === 'explore') {
+        grouped.push(entries[j]!);
+        j++;
+      }
+      if (grouped.length >= 2) {
+        out.push({ type: 'explore_group', items: grouped, ts: grouped[grouped.length - 1]!.ts });
+      } else {
+        out.push({ type: 'step', entry });
+      }
+      i = j;
+      continue;
+    }
+    if (entry.kind === 'command_start' || entry.kind === 'command' || entry.kind === 'command_done') {
+      let summary = entry.summary;
+      let output = entry.detail && entry.detail.trim() !== entry.summary.trim() ? entry.detail : '';
+      let ts = entry.ts;
+      let j = i + 1;
+      while (
+        j < entries.length
+        && entries[j]!.source === entry.source
+        && (entries[j]!.kind === 'command_output' || (entry.kind === 'command_start' && entries[j]!.kind === 'command_done' && entries[j]!.summary === summary))
+      ) {
+        const next = entries[j]!;
+        ts = next.ts;
+        if (next.kind === 'command_output') {
+          output = next.detail ?? next.summary;
+        } else if (next.kind === 'command_done') {
+          summary = next.summary;
+          if (next.detail) output = next.detail;
+          j++;
+          break;
+        }
+        j++;
+      }
+      out.push({ type: 'command_step', summary, output, ts, source: entry.source });
+      i = j;
+      continue;
+    }
+    if (entry.kind === 'command_output') {
+      const prev = out.at(-1);
+      if (prev && prev.type === 'command_step') {
+        out[out.length - 1] = { ...prev, output: entry.detail ?? entry.summary, ts: entry.ts };
+      }
+      i++;
+      continue;
+    }
+    out.push({ type: 'step', entry });
+    i++;
+  }
+  return out;
+}
+
+function codexStepIcon(kind: string): string {
+  if (kind === 'explore') return '⌕';
+  if (kind === 'command' || kind === 'command_start' || kind === 'command_done') return '$';
+  if (kind === 'file_change' || kind === 'fileChange') return '✎';
+  if (kind === 'mcp' || kind === 'tool') return '⚙';
+  if (kind === 'delegation') return '↗';
+  if (kind === 'approval' || kind === 'liveness') return '!';
+  return '•';
+}
+
+async function openFileDiffModal(projectId: string, relPath: string): Promise<void> {
+  const reqSeq = ++state.fileDiffReqSeq;
+  el<HTMLElement>('fileDiffModalTitle').textContent = relPath;
+  const pre = el<HTMLPreElement>('fileDiffPre');
+  pre.textContent = '변경 내역을 불러오는 중...';
+  openModal('fileDiffModal');
+  try {
+    const res = await api<{ path: string; diff: string }>(`/api/projects/${encodeURIComponent(projectId)}/file-diff?path=${encodeURIComponent(relPath)}`);
+    if (state.fileDiffReqSeq !== reqSeq) return;
+    pre.textContent = res.diff || '(표시할 변경 내역이 없습니다.)';
+  } catch (error) {
+    if (state.fileDiffReqSeq !== reqSeq) return;
+    pre.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function buildCodexTimelinePanel(
+  entries: readonly ProgressLogEntry[],
+  scopeKey: string,
+  opts: {
+    projectId?: string;
+    isActive?: boolean;
+    emptyActiveText?: string;
+    emptyDoneText?: string;
+    onRerender: () => void;
+    extraClassName?: string;
+  },
+): HTMLElement {
+  const panel = document.createElement('div');
+  panel.className = `thinking-log-panel${opts.extraClassName ? ` ${opts.extraClassName}` : ''}`;
+
+  const items = groupCodexTimeline(entries);
+  if (items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'muted-text';
+    empty.style.fontSize = '12px';
+    empty.textContent = opts.isActive
+      ? (opts.emptyActiveText ?? '세부 작업 단계가 기록되면 여기에 순서대로 표시됩니다.')
+      : (opts.emptyDoneText ?? '기록된 세부 작업 단계가 없습니다.');
+    panel.appendChild(empty);
+    return panel;
+  }
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx]!;
+    const subKey = `${scopeKey}:${idx}`;
+
+    if (item.type === 'explore_group') {
+      const row = document.createElement('div');
+      row.className = 'codex-timeline-row is-muted';
+      const open = state.expandedCodexSubitems.has(subKey);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'codex-timeline-btn';
+      btn.addEventListener('click', () => {
+        if (state.expandedCodexSubitems.has(subKey)) state.expandedCodexSubitems.delete(subKey);
+        else state.expandedCodexSubitems.add(subKey);
+        opts.onRerender();
+      });
+
+      const main = document.createElement('span');
+      main.className = 'codex-timeline-main';
+      const icon = document.createElement('span');
+      icon.className = 'codex-timeline-icon';
+      icon.textContent = '⌕';
+      const txt = document.createElement('span');
+      txt.className = 'codex-timeline-text';
+      txt.textContent = `파일·코드 ${item.items.length}건 탐색 ${open ? '▾' : '›'}`;
+      main.append(icon, txt);
+
+      const tm = document.createElement('span');
+      tm.className = 'codex-timeline-time';
+      tm.textContent = shortTime(item.ts);
+      btn.append(main, tm);
+      row.appendChild(btn);
+
+      if (open) {
+        const sub = document.createElement('div');
+        sub.className = 'codex-timeline-sublist';
+        for (const child of item.items) {
+          const line = document.createElement('div');
+          line.className = 'codex-timeline-subitem';
+          line.textContent = child.summary;
+          sub.appendChild(line);
+        }
+        row.appendChild(sub);
+      }
+      panel.appendChild(row);
+      continue;
+    }
+
+    if (item.type === 'command_step') {
+      const row = document.createElement('div');
+      row.className = 'codex-timeline-row';
+      const hasOutput = Boolean(item.output && item.output.trim() && item.output.trim() !== item.summary.trim());
+      const open = hasOutput && state.expandedCodexSubitems.has(subKey);
+
+      if (hasOutput) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'codex-timeline-btn';
+        btn.addEventListener('click', () => {
+          if (state.expandedCodexSubitems.has(subKey)) state.expandedCodexSubitems.delete(subKey);
+          else state.expandedCodexSubitems.add(subKey);
+          opts.onRerender();
+        });
+        const main = document.createElement('span');
+        main.className = 'codex-timeline-main';
+        const icon = document.createElement('span');
+        icon.className = 'codex-timeline-icon';
+        icon.textContent = '$';
+        const txt = document.createElement('span');
+        txt.className = 'codex-timeline-text codex-timeline-cmd';
+        txt.textContent = `${item.summary.replace(/^\$\s*/, '')} ${open ? '▾' : '›'}`;
+        main.append(icon, txt);
+
+        const tm = document.createElement('span');
+        tm.className = 'codex-timeline-time';
+        tm.textContent = shortTime(item.ts);
+        btn.append(main, tm);
+        row.appendChild(btn);
+
+        if (open) {
+          const det = document.createElement('div');
+          det.className = 'thinking-log-detail';
+          det.textContent = item.output;
+          row.appendChild(det);
+        }
+      } else {
+        const head = document.createElement('div');
+        head.className = 'codex-timeline-head';
+        const main = document.createElement('span');
+        main.className = 'codex-timeline-main';
+        const icon = document.createElement('span');
+        icon.className = 'codex-timeline-icon';
+        icon.textContent = '$';
+        const txt = document.createElement('span');
+        txt.className = 'codex-timeline-text codex-timeline-cmd';
+        txt.textContent = item.summary.replace(/^\$\s*/, '');
+        main.append(icon, txt);
+        const tm = document.createElement('span');
+        tm.className = 'codex-timeline-time';
+        tm.textContent = shortTime(item.ts);
+        head.append(main, tm);
+        row.appendChild(head);
+      }
+      panel.appendChild(row);
+      continue;
+    }
+
+    const entry = item.entry;
+    const row = document.createElement('div');
+    const isWarn = entry.kind === 'liveness' || entry.kind === 'approval';
+    const isMuted = entry.kind === 'reasoning' || entry.kind === 'reasoning_done' || entry.kind === 'terminal_activity';
+    row.className = `codex-timeline-row${isWarn ? ' is-warning' : (isMuted ? ' is-muted' : '')}`;
+
+    const detailText = entry.detail && entry.detail.trim() && entry.detail.trim() !== entry.summary.trim() && !entry.summary.includes(entry.detail.trim())
+      ? entry.detail.trim()
+      : '';
+    const canOpenDiff = Boolean(
+      opts.projectId
+      && (entry.kind === 'file_change' || entry.kind === 'fileChange')
+      && detailText
+      && !detailText.startsWith('{')
+      && !detailText.startsWith('[')
+      && !detailText.includes('\n'),
+    );
+
+    if (canOpenDiff && opts.projectId) {
+      const targetPath = detailText;
+      const pid = opts.projectId;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'codex-timeline-btn';
+      btn.title = '클릭하여 변경 파일 Diff 보기';
+      btn.addEventListener('click', () => { void openFileDiffModal(pid, targetPath); });
+      const main = document.createElement('span');
+      main.className = 'codex-timeline-main';
+      const icon = document.createElement('span');
+      icon.className = 'codex-timeline-icon';
+      icon.textContent = codexStepIcon(entry.kind);
+      const txt = document.createElement('span');
+      txt.className = 'codex-timeline-text';
+      txt.textContent = entry.summary;
+      main.append(icon, txt);
+      const tm = document.createElement('span');
+      tm.className = 'codex-timeline-time';
+      tm.textContent = shortTime(entry.ts);
+      btn.append(main, tm);
+      row.appendChild(btn);
+    } else if (detailText && detailText.length > 60) {
+      const open = state.expandedCodexSubitems.has(subKey);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'codex-timeline-btn';
+      btn.addEventListener('click', () => {
+        if (state.expandedCodexSubitems.has(subKey)) state.expandedCodexSubitems.delete(subKey);
+        else state.expandedCodexSubitems.add(subKey);
+        opts.onRerender();
+      });
+      const main = document.createElement('span');
+      main.className = 'codex-timeline-main';
+      const icon = document.createElement('span');
+      icon.className = 'codex-timeline-icon';
+      icon.textContent = codexStepIcon(entry.kind);
+      const txt = document.createElement('span');
+      txt.className = 'codex-timeline-text';
+      txt.textContent = `${entry.summary} ${open ? '▾' : '›'}`;
+      main.append(icon, txt);
+      const tm = document.createElement('span');
+      tm.className = 'codex-timeline-time';
+      tm.textContent = shortTime(entry.ts);
+      btn.append(main, tm);
+      row.appendChild(btn);
+      if (open) {
+        const det = document.createElement('div');
+        det.className = 'thinking-log-detail';
+        det.textContent = detailText;
+        row.appendChild(det);
+      }
+    } else {
+      const head = document.createElement('div');
+      head.className = 'codex-timeline-head';
+      const main = document.createElement('span');
+      main.className = 'codex-timeline-main';
+      const icon = document.createElement('span');
+      icon.className = 'codex-timeline-icon';
+      icon.textContent = codexStepIcon(entry.kind);
+      const txt = document.createElement('span');
+      txt.className = 'codex-timeline-text';
+      txt.textContent = entry.summary;
+      main.append(icon, txt);
+      const tm = document.createElement('span');
+      tm.className = 'codex-timeline-time';
+      tm.textContent = shortTime(entry.ts);
+      head.append(main, tm);
+      row.appendChild(head);
+    }
+
+    panel.appendChild(row);
+  }
+
+  panel.scrollTop = panel.scrollHeight;
+  return panel;
+}
+
+function openWorkerTerminalPanel(projectId: string, workerId: string): void {
+  const rightPanel = document.getElementById('rightSidebar');
+  if (rightPanel && rightPanel.classList.contains('collapsed')) {
+    rightPanel.classList.remove('collapsed');
+  }
+  const key = `${projectId}:${workerId}`;
+  state.expandedWorkers.add(key);
+  const emptyLogKey = `${key}:empty`;
+  state.expandedWorkerInternalLogs.add(emptyLogKey);
+  state.workerLogTabs.set(emptyLogKey, 'terminal');
+  const reports = collectWorkerReports(projectId, workerId);
+  const lastReport = reports.at(-1);
+  if (lastReport) {
+    const turnKey = `${key}:${lastReport.id}`;
+    state.expandedWorkerInternalLogs.add(turnKey);
+    state.workerLogTabs.set(turnKey, 'terminal');
+  }
+  renderWorkersPanel();
+  void fetchWorkerLogs(projectId, workerId);
+}
+
+function tickLiveElapsedTimers(): void {
+  const nodes = document.querySelectorAll<HTMLElement>('[data-live-elapsed]');
+  if (nodes.length === 0) return;
+  const nowMs = Date.now();
+  for (const node of nodes) {
+    const startIso = node.dataset.liveElapsed;
+    if (!startIso) continue;
+    node.textContent = formatElapsedSeconds(startIso, nowMs);
+  }
+}
+
 function buildThinkingBox(req: RequestRecord): HTMLElement {
   const allEntries = getRequestProgressEntries(req);
   // commentary(사용자에게 직접 안내하는 진행 문구)는 본문에 상시 표시하므로 접히는 내부 로그에서는 제외한다.
   const entries = allEntries.filter(entry => entry.kind !== 'commentary');
   const isActive = ACTIVE_REQUEST_STATUSES.has(req.status);
   const isExpanded = state.expandedRequestLogs.has(req.requestId);
-  const latest = entries.at(-1);
 
   const box = document.createElement('div');
   box.className = `thinking-box${isExpanded ? ' is-expanded' : ''}`;
@@ -2260,68 +2691,46 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
     patchRequestThinkingSlot(req.requestId);
   });
 
+  if (isActive) {
+    const dot = document.createElement('span');
+    dot.className = 'thinking-dot active';
+    toggle.appendChild(dot);
+  }
+
   const summary = document.createElement('span');
   summary.className = `thinking-summary${isActive ? ' is-shimmer' : ''}`;
   if (isActive) {
-    summary.textContent = latest ? latest.summary : 'CLI 응답 대기 중';
+    summary.textContent = pickCodexHeadline(entries, req.status);
   } else {
     const endTs = entries.at(-1)?.ts ?? req.updatedAt ?? req.createdAt;
     const duration = formatWorkDuration(req.createdAt, endTs);
-    if (req.status === 'completed' && duration) {
-      summary.textContent = duration;
-    } else if (duration) {
-      summary.textContent = `${duration} · ${statusLabel(req.status)}`;
-    } else {
-      summary.textContent = latest ? latest.summary : statusLabel(req.status);
-    }
+    summary.textContent = formatCompletedWorkSummary(entries, duration, req.status);
+  }
+  toggle.appendChild(summary);
+
+  if (isActive) {
+    const elapsed = document.createElement('span');
+    elapsed.className = 'thinking-elapsed';
+    elapsed.dataset.liveElapsed = req.createdAt;
+    elapsed.textContent = formatElapsedSeconds(req.createdAt);
+    toggle.appendChild(elapsed);
   }
 
   const chevron = document.createElement('span');
   chevron.className = 'thinking-chevron';
   chevron.textContent = '›';
+  toggle.appendChild(chevron);
 
-  toggle.append(summary, chevron);
   box.appendChild(toggle);
 
   if (isExpanded) {
-    const panel = document.createElement('div');
-    panel.className = 'thinking-log-panel';
-    if (entries.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'muted-text';
-      empty.style.fontSize = '12px';
-      empty.textContent = isActive
-        ? 'CLI 추론 및 도구 실행 로그를 수신 대기 중입니다...'
-        : '저장된 추론·도구 로그가 없습니다.';
-      panel.appendChild(empty);
-    } else {
-      for (const entry of entries) {
-        const row = document.createElement('div');
-        row.className = 'thinking-log-row';
-        const rowMeta = document.createElement('div');
-        rowMeta.className = 'thinking-log-meta';
-        const src = document.createElement('span');
-        src.textContent = `${entry.source === 'codex' ? 'Codex' : '워커'} · ${progressKindLabel(entry.kind)}`;
-        const time = document.createElement('span');
-        time.textContent = shortTime(entry.ts);
-        rowMeta.append(src, time);
-
-        const sum = document.createElement('div');
-        sum.className = 'thinking-log-summary';
-        sum.textContent = entry.summary;
-        row.append(rowMeta, sum);
-
-        if (entry.detail && entry.detail.trim() && entry.detail.trim() !== entry.summary.trim()) {
-          const det = document.createElement('div');
-          det.className = 'thinking-log-detail';
-          det.textContent = entry.detail;
-          row.appendChild(det);
-        }
-        panel.appendChild(row);
-      }
-      panel.scrollTop = panel.scrollHeight;
-    }
-    box.appendChild(panel);
+    box.appendChild(buildCodexTimelinePanel(entries, `req:${req.requestId}`, {
+      projectId: req.projectId,
+      isActive,
+      emptyActiveText: '작업 단계가 기록되면 여기에 순서대로 표시됩니다.',
+      emptyDoneText: '기록된 작업 단계가 없습니다.',
+      onRerender: () => { patchRequestThinkingSlot(req.requestId); },
+    }));
   }
   return box;
 }
@@ -2335,6 +2744,25 @@ function delegationStatusText(status: string): string {
   if (status === 'needs_attention') return '확인 필요';
   if (status === 'failed') return '실패';
   return status;
+}
+
+function collectDelegationWorkerEntries(
+  projectId: string,
+  req: RequestRecord,
+  del: DelegationRecord,
+): ProgressLogEntry[] {
+  const fromReq = getRequestProgressEntries(req).filter(e =>
+    e.source === 'worker' && (e.workerId === del.workerId || (!e.workerId && del.requestEventId !== null && typeof e.eventId === 'number' && e.eventId >= del.requestEventId && (del.replyEventId === null || e.eventId <= del.replyEventId))),
+  );
+  const wKey = `${projectId}:${del.workerId}`;
+  const logs = state.workerLogs.get(wKey);
+  const fromWorker = logs ? filterWorkerStepsForTurn(logs, { requestEventId: del.requestEventId, replyEventId: del.replyEventId }) : [];
+  const merged = fromReq.length >= fromWorker.length ? [...fromReq] : [...fromWorker];
+  const latestLive = state.workerLatestProgress.get(wKey);
+  if (del.status === 'sent' && latestLive && !merged.some(e => e.ts === latestLive.ts && e.summary === latestLive.summary)) {
+    merged.push(latestLive);
+  }
+  return merged;
 }
 
 function buildInlineDelegationsElement(
@@ -2378,17 +2806,116 @@ function buildInlineDelegationsElement(
       card.appendChild(promptEl);
     }
 
+    const workerEntries = collectDelegationWorkerEntries(req.projectId, req, del);
+    const delLogKey = `del:${del.delegationId}`;
+    const isDelOpen = state.expandedInlineWorkerLogs.has(delLogKey);
     const replyBody = (del.replyText ?? del.summaryText ?? '').trim();
-    if (replyBody) {
+
+    if (del.status === 'sent') {
+      const actWrap = document.createElement('div');
+      actWrap.className = 'inline-delegation-activity';
+
+      const actBox = document.createElement('div');
+      actBox.className = `thinking-box${isDelOpen ? ' is-expanded' : ''}`;
+
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'thinking-toggle';
+      toggle.addEventListener('click', () => {
+        if (state.expandedInlineWorkerLogs.has(delLogKey)) {
+          state.expandedInlineWorkerLogs.delete(delLogKey);
+        } else {
+          state.expandedInlineWorkerLogs.add(delLogKey);
+          const wKey = `${req.projectId}:${del.workerId}`;
+          if (!state.workerLogs.get(wKey)?.loadedAt) {
+            void fetchWorkerLogs(req.projectId, del.workerId);
+          }
+        }
+        patchRequestGroup(req.requestId);
+      });
+
+      const dot = document.createElement('span');
+      dot.className = 'thinking-dot active';
+      const summaryEl = document.createElement('span');
+      summaryEl.className = 'thinking-summary is-shimmer';
+      summaryEl.textContent = workerEntries.length > 0
+        ? pickCodexHeadline(workerEntries, 'worker_working')
+        : '워커가 작업을 시작하는 중';
+      const elapsed = document.createElement('span');
+      elapsed.className = 'thinking-elapsed';
+      const delStartIso = del.createdAt ?? req.createdAt;
+      elapsed.dataset.liveElapsed = delStartIso;
+      elapsed.textContent = formatElapsedSeconds(delStartIso);
+      const chevron = document.createElement('span');
+      chevron.className = 'thinking-chevron';
+      chevron.textContent = '›';
+      toggle.append(dot, summaryEl, elapsed, chevron);
+      actBox.appendChild(toggle);
+
+      if (isDelOpen) {
+        actBox.appendChild(buildCodexTimelinePanel(workerEntries, delLogKey, {
+          projectId: req.projectId,
+          isActive: true,
+          emptyActiveText: '워커 활동 로그를 수신하는 중입니다...',
+          onRerender: () => { patchRequestGroup(req.requestId); },
+        }));
+      }
+      actWrap.appendChild(actBox);
+
+      const livenessWarn = [...workerEntries].reverse().find(e => e.kind === 'liveness');
+      if (livenessWarn) {
+        const warnBar = document.createElement('div');
+        warnBar.className = 'inline-delegation-liveness';
+        const warnTxt = document.createElement('span');
+        warnTxt.textContent = livenessWarn.summary;
+        const termBtn = document.createElement('button');
+        termBtn.type = 'button';
+        termBtn.className = 'btn btn-outline btn-xs';
+        termBtn.textContent = '터미널 보기';
+        termBtn.addEventListener('click', () => { openWorkerTerminalPanel(req.projectId, del.workerId); });
+        warnBar.append(warnTxt, termBtn);
+        actWrap.appendChild(warnBar);
+      }
+
+      card.appendChild(actWrap);
+    } else if (replyBody) {
+      if (workerEntries.length > 0) {
+        const actWrap = document.createElement('div');
+        actWrap.className = 'inline-delegation-activity';
+        const actBox = document.createElement('div');
+        actBox.className = `thinking-box${isDelOpen ? ' is-expanded' : ''}`;
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'thinking-toggle';
+        toggle.addEventListener('click', () => {
+          if (state.expandedInlineWorkerLogs.has(delLogKey)) state.expandedInlineWorkerLogs.delete(delLogKey);
+          else state.expandedInlineWorkerLogs.add(delLogKey);
+          patchRequestGroup(req.requestId);
+        });
+        const summaryEl = document.createElement('span');
+        summaryEl.className = 'thinking-summary';
+        const dur = formatWorkDuration(del.createdAt ?? req.createdAt, del.updatedAt ?? req.updatedAt ?? req.createdAt);
+        summaryEl.textContent = formatCompletedWorkSummary(workerEntries, dur, 'completed');
+        const chevron = document.createElement('span');
+        chevron.className = 'thinking-chevron';
+        chevron.textContent = '›';
+        toggle.append(summaryEl, chevron);
+        actBox.appendChild(toggle);
+        if (isDelOpen) {
+          actBox.appendChild(buildCodexTimelinePanel(workerEntries, delLogKey, {
+            projectId: req.projectId,
+            isActive: false,
+            onRerender: () => { patchRequestGroup(req.requestId); },
+          }));
+        }
+        actWrap.appendChild(actBox);
+        card.appendChild(actWrap);
+      }
+
       const replyEl = document.createElement('div');
       replyEl.className = 'inline-delegation-reply';
       replyEl.appendChild(renderMarkdownSafe(replyBody));
       card.appendChild(replyEl);
-    } else if (del.status === 'sent') {
-      const waitingEl = document.createElement('div');
-      waitingEl.className = 'inline-delegation-waiting';
-      waitingEl.textContent = '워커 회신 대기 중...';
-      card.appendChild(waitingEl);
     } else if (del.status === 'timed_out' || del.status === 'failed') {
       const fallbackEl = document.createElement('div');
       fallbackEl.className = 'inline-delegation-waiting';
@@ -2552,22 +3079,6 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     err.textContent = `[${statusLabel(req.status)}] ${req.error}`;
     turn.appendChild(err);
   }
-
-async function openFileDiffModal(projectId: string, relPath: string): Promise<void> {
-  const reqSeq = ++state.fileDiffReqSeq;
-  el<HTMLElement>('fileDiffModalTitle').textContent = relPath;
-  const pre = el<HTMLPreElement>('fileDiffPre');
-  pre.textContent = '변경 내역을 불러오는 중...';
-  openModal('fileDiffModal');
-  try {
-    const res = await api<{ path: string; diff: string }>(`/api/projects/${encodeURIComponent(projectId)}/file-diff?path=${encodeURIComponent(relPath)}`);
-    if (state.fileDiffReqSeq !== reqSeq) return;
-    pre.textContent = res.diff || '(표시할 변경 내역이 없습니다.)';
-  } catch (error) {
-    if (state.fileDiffReqSeq !== reqSeq) return;
-    pre.textContent = error instanceof Error ? error.message : String(error);
-  }
-}
 
 function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange[]): HTMLElement {
   const card = document.createElement('div');
@@ -2969,60 +3480,42 @@ function buildWorkerInternalLogPanel(
     return panel;
   }
 
-  // 오케스트레이터 thinking-log-panel과 동일한 구조화 단계 목록 (도구 호출 · 명령어 입력 · 파일 변경 · 승인)
+  // 오케스트레이터와 동일한 Codex Desktop 스타일 타임라인 (탐색 그룹핑 · 명령 출력 접힘 · 파일 Diff 연동)
   const steps = filterWorkerStepsForTurn(logs, turnScope);
   const transcriptEntries = extractTranscriptEntries(logs.transcript);
 
-  if (steps.length === 0 && transcriptEntries.length === 0) {
+  if (steps.length > 0) {
+    const timeline = buildCodexTimelinePanel(steps, `wrk:${logKey}`, {
+      projectId,
+      isActive: false,
+      onRerender: () => { patchWorkerLogSlot(projectId, workerId, false); },
+    });
+    while (timeline.firstChild) {
+      panel.appendChild(timeline.firstChild);
+    }
+  } else if (transcriptEntries.length > 0) {
+    for (const t of transcriptEntries) {
+      const row = document.createElement('div');
+      row.className = 'thinking-log-row';
+      const rowMeta = document.createElement('div');
+      rowMeta.className = 'thinking-log-meta';
+      const lbl = document.createElement('span');
+      lbl.textContent = t.label;
+      const tm = document.createElement('span');
+      tm.textContent = t.time;
+      rowMeta.append(lbl, tm);
+      const sum = document.createElement('div');
+      sum.className = 'thinking-log-summary';
+      sum.textContent = t.text;
+      row.append(rowMeta, sum);
+      panel.appendChild(row);
+    }
+  } else {
     const empty = document.createElement('div');
     empty.className = 'muted-text';
     empty.style.fontSize = '11.5px';
     empty.textContent = '기록된 도구 호출 · 명령어 · 파일 변경 로그가 없습니다.';
     panel.appendChild(empty);
-  } else {
-    for (const step of steps) {
-      const row = document.createElement('div');
-      row.className = 'thinking-log-row';
-      const rowMeta = document.createElement('div');
-      rowMeta.className = 'thinking-log-meta';
-      const kindSpan = document.createElement('span');
-      kindSpan.textContent = `워커 · ${progressKindLabel(step.kind)}`;
-      const timeSpan = document.createElement('span');
-      timeSpan.textContent = shortTime(step.ts);
-      rowMeta.append(kindSpan, timeSpan);
-
-      const sum = document.createElement('div');
-      sum.className = 'thinking-log-summary';
-      sum.textContent = step.summary;
-      row.append(rowMeta, sum);
-
-      if (step.detail && step.detail.trim() && step.detail.trim() !== step.summary.trim() && !step.summary.includes(step.detail.trim())) {
-        const det = document.createElement('div');
-        det.className = 'thinking-log-detail';
-        det.textContent = step.detail;
-        row.appendChild(det);
-      }
-      panel.appendChild(row);
-    }
-
-    if (steps.length === 0) {
-      for (const t of transcriptEntries) {
-        const row = document.createElement('div');
-        row.className = 'thinking-log-row';
-        const rowMeta = document.createElement('div');
-        rowMeta.className = 'thinking-log-meta';
-        const lbl = document.createElement('span');
-        lbl.textContent = t.label;
-        const tm = document.createElement('span');
-        tm.textContent = t.time;
-        rowMeta.append(lbl, tm);
-        const sum = document.createElement('div');
-        sum.className = 'thinking-log-summary';
-        sum.textContent = t.text;
-        row.append(rowMeta, sum);
-        panel.appendChild(row);
-      }
-    }
   }
 
   // 조용한 하단 유틸리티 (새로고침 + 필요할 때만 펼쳐보는 원본 터미널)
@@ -4030,15 +4523,19 @@ function connectSse(projectId: string, afterSeq: number): void {
       if (parsed.projectId !== projectId || !parsed.requestId || !parsed.entry) return;
       const list = state.activeDetail.progressByRequest[parsed.requestId] ?? [];
       const prev = list.at(-1);
-      const isStreamKind = parsed.entry.kind === 'reasoning' || parsed.entry.kind === 'answer_streaming' || parsed.entry.kind === 'command_output';
-      if (isStreamKind && prev && prev.source === parsed.entry.source && prev.kind === parsed.entry.kind) {
+      const isStreamKind = parsed.entry.kind === 'reasoning'
+        || parsed.entry.kind === 'answer_streaming'
+        || parsed.entry.kind === 'command_output'
+        || parsed.entry.kind === 'terminal_activity'
+        || parsed.entry.kind === 'liveness';
+      if (isStreamKind && prev && prev.source === parsed.entry.source && prev.kind === parsed.entry.kind && prev.workerId === parsed.entry.workerId) {
         list[list.length - 1] = parsed.entry;
       } else {
         list.push(parsed.entry);
         if (list.length > 200) list.splice(0, list.length - 200);
       }
       state.activeDetail.progressByRequest[parsed.requestId] = list;
-      if (parsed.entry.kind === 'commentary') {
+      if (parsed.entry.kind === 'commentary' || parsed.entry.source === 'worker') {
         state.dirtyRequestGroups.add(parsed.requestId);
       } else {
         state.dirtyRequestThinking.add(parsed.requestId);
@@ -4060,10 +4557,26 @@ function connectSse(projectId: string, afterSeq: number): void {
       state.workerLatestProgress.set(key, parsed.entry);
       const logs = state.workerLogs.get(key);
       if (logs) {
-        logs.progress.push(parsed.entry);
-        if (logs.progress.length > 120) logs.progress.splice(0, logs.progress.length - 120);
+        const lastLog = logs.progress.at(-1);
+        if (
+          lastLog
+          && (parsed.entry.kind === 'terminal_activity' || parsed.entry.kind === 'liveness')
+          && lastLog.kind === parsed.entry.kind
+        ) {
+          logs.progress[logs.progress.length - 1] = parsed.entry;
+        } else {
+          logs.progress.push(parsed.entry);
+          if (logs.progress.length > 120) logs.progress.splice(0, logs.progress.length - 120);
+        }
       }
       state.dirtyWorkerSlots.add(parsed.workerId);
+      if (state.activeDetail) {
+        for (const del of state.activeDetail.delegations) {
+          if (del.workerId === parsed.workerId && del.status === 'sent') {
+            state.dirtyRequestGroups.add(del.requestId);
+          }
+        }
+      }
       schedulePartialRender();
     } catch {}
   });
@@ -6300,6 +6813,9 @@ async function bootstrap(): Promise<void> {
   void loadDiagnostics(false);
   void loadModels(false);
   void loadUsage(false);
+  window.setInterval(() => {
+    if (!document.hidden) tickLiveElapsedTimers();
+  }, 1000);
   window.setInterval(() => {
     if (!document.hidden) void loadUsage(false);
   }, 300_000);

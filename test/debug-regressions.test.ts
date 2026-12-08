@@ -8,7 +8,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { HcomAdapter, type Runner } from '../src/hcom/index.ts';
 import { captureWorkingTreeStats, computeWorkingTreeDelta, readFileDiffPreview } from '../src/projects/git.ts';
-import { ProjectManager } from '../src/runtime/index.ts';
+import { extractTerminalActivityLine, ProjectManager } from '../src/runtime/index.ts';
 import { startGuiServer } from '../src/server/index.ts';
 
 function git(cwd: string, ...args: string[]): string {
@@ -250,4 +250,71 @@ test('초기 CLI 환경 안내 모달은 미설치·미로그인 조건에서만
   assert.equal(needsInitialCliSetup({ codex: { ok: true, authenticated: true }, agy: { ok: true, authenticated: true }, hcom: { ok: false } }), true);
   assert.equal(needsInitialCliSetup({ codex: { ok: true, authenticated: true }, agy: { ok: false }, hcom: { ok: true } }), false);
   assert.equal(needsInitialCliSetup({ codex: { ok: false }, agy: { ok: true, authenticated: true }, hcom: { ok: true } }), false);
+});
+
+test('Codex 스타일 로그 요약·탐색 그룹핑·명령 병합 및 워커 터미널 진행 추출이 동작한다', () => {
+  // 1. 워커 터미널 활동 한 줄 추출 (ANSI·프롬프트·단축키 안내 제외)
+  assert.equal(
+    extractTerminalActivityLine([
+      '────────────────────────',
+      '\x1B[36m⠋ Reading SKILL.md...\x1B[0m',
+      '92% context left · Esc to cancel',
+      '> ',
+    ]),
+    'Reading SKILL.md...',
+  );
+  assert.equal(
+    extractTerminalActivityLine(['───────', '> ', '❯ ', 'Esc to cancel']),
+    null,
+  );
+
+  // 2. 프론트엔드 Codex 스타일 헬퍼 검증 및 불친절한 내부 문구 제거 확인
+  const appTs = readFileSync(join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8');
+  assert.equal(appTs.includes('CLI 응답 대기 중'), false, '불친절한 내부 문구(CLI 응답 대기 중)가 제거되어야 합니다.');
+  assert.equal(appTs.includes('워커 회신 대기 중...'), false, '정지된 위임 대기 문구가 제거되어야 합니다.');
+
+  const startIdx = appTs.indexOf('function formatElapsedSeconds(');
+  const endIdx = appTs.indexOf('function codexStepIcon(');
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'src/web/app.ts 에서 Codex 로그 헬퍼를 찾을 수 있어야 합니다.');
+  const snippet = stripTypeScriptTypes(appTs.slice(startIdx, endIdx), { mode: 'strip' });
+  const helpers = vm.runInNewContext(
+    `${snippet}\n({ pickCodexHeadline, formatCompletedWorkSummary, groupCodexTimeline });`,
+    { statusLabel: (s: string) => s },
+    { timeout: 1000 },
+  ) as {
+    pickCodexHeadline: (entries: Array<{ ts: string; source: 'codex' | 'worker'; kind: string; summary: string; detail?: string }>, status: string) => string;
+    formatCompletedWorkSummary: (entries: Array<{ ts: string; source: 'codex' | 'worker'; kind: string; summary: string }>, duration: string | null, status: string) => string;
+    groupCodexTimeline: (entries: Array<{ ts: string; source: 'codex' | 'worker'; kind: string; summary: string; detail?: string }>) => Array<{ type: string; items?: unknown[]; output?: string }>;
+  };
+
+  assert.equal(helpers.pickCodexHeadline([], 'codex_running'), '생각하는 중');
+  assert.equal(helpers.pickCodexHeadline([], 'worker_working'), '워커 작업 중');
+  assert.equal(
+    helpers.pickCodexHeadline([
+      { ts: '2026-12-08T00:00:01Z', source: 'codex', kind: 'explore', summary: 'SKILL.md 확인 중' },
+      { ts: '2026-12-08T00:00:02Z', source: 'codex', kind: 'command_output', summary: 'noisy stdout line' },
+      { ts: '2026-12-08T00:00:03Z', source: 'codex', kind: 'answer_streaming', summary: 'partial answer' },
+    ], 'codex_running'),
+    'SKILL.md 확인 중',
+  );
+
+  const sampleEntries = [
+    { ts: '2026-12-08T00:00:01Z', source: 'codex' as const, kind: 'explore', summary: 'README.md 읽는 중' },
+    { ts: '2026-12-08T00:00:02Z', source: 'codex' as const, kind: 'explore', summary: 'SKILL.md 확인 중' },
+    { ts: '2026-12-08T00:00:03Z', source: 'codex' as const, kind: 'command_start', summary: '$ npm test' },
+    { ts: '2026-12-08T00:00:04Z', source: 'codex' as const, kind: 'command_output', summary: '66 pass', detail: 'tests 66\npass 66' },
+    { ts: '2026-12-08T00:00:05Z', source: 'codex' as const, kind: 'command_done', summary: '$ npm test', detail: '$ npm test\npass 66' },
+    { ts: '2026-12-08T00:00:06Z', source: 'codex' as const, kind: 'file_change', summary: 'src/web/app.ts 수정' },
+    { ts: '2026-12-08T00:00:07Z', source: 'codex' as const, kind: 'answer_streaming', summary: '완료했습니다' },
+  ];
+  const grouped = helpers.groupCodexTimeline(sampleEntries);
+  assert.equal(grouped.length, 3);
+  assert.equal(grouped[0]?.type, 'explore_group');
+  assert.equal(grouped[0]?.items?.length, 2);
+  assert.equal(grouped[1]?.type, 'command_step');
+  assert.match(grouped[1]?.output ?? '', /pass 66/);
+  assert.equal(grouped[2]?.type, 'step');
+
+  const doneText = helpers.formatCompletedWorkSummary(sampleEntries, '18초 작업함', 'completed');
+  assert.equal(doneText, '18초 작업함 · 탐색 2, 명령 1, 파일 1 수정');
 });
