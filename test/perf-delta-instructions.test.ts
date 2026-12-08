@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { SessionOptions, ToolOutput, TurnResult } from '../src/codex/index.ts';
 import { captureWorkingTreeStatsAsync, computeWorkingTreeDelta, readFileDiffPreviewAsync } from '../src/projects/git.ts';
@@ -23,7 +24,7 @@ import { defaultGitInspector, type GitInspector } from '../src/projects/git.ts';
 import { ProjectManager, type CodexClient, type HcomClient } from '../src/runtime/index.ts';
 import { startGuiServer } from '../src/server/index.ts';
 
-test('최근 이력 페이지네이션, 비동기 진단 캐시, SSE delta, 사용자 지침 유연화 및 토큰 절감이 동작한다', async () => {
+test('최근 이력 페이지네이션, 비동기 진단 캐시, SSE delta 및 기존 사용자 지침의 자동 첨부 제거가 동작한다', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hcom-gui-perf-delta-'));
   const dataDir = join(root, 'data');
   const repoDir = join(root, 'proj-a');
@@ -135,14 +136,21 @@ test('최근 이력 페이지네이션, 비동기 진단 캐시, SSE delta, 사�
     assert.equal(d2.codex.version, 'v2');
     assert.equal(diagCalls, 2);
 
-    // 2. 프로젝트 등록 + 기본 상태(사용자 지침 비어있음 -> 추가 주입 0)
+    // 2. 구버전에서 저장한 지침이 있어도 새 요청과 API 응답에 노출하지 않는다.
     const { snapshot } = await (await fetch(`${srv.baseUrl}/api/projects`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ folderPath: repoDir, name: 'Perf Proj' }),
-    })).json() as { snapshot: { project: { projectId: string }; codex: { customInstructions: string } } };
+    })).json() as { snapshot: { project: { projectId: string }; codex: Record<string, unknown> } };
     const projectId = snapshot.project.projectId;
-    assert.equal(snapshot.codex.customInstructions, '');
+    assert.equal('customInstructions' in snapshot.codex, false);
+    const legacyDb = new DatabaseSync(join(dataDir, 'state.sqlite'));
+    try {
+      legacyDb.prepare('UPDATE codex_sessions SET custom_instructions = ? WHERE project_id = ?')
+        .run('간결하게 핵심만 답해줘.', projectId);
+    } finally {
+      legacyDb.close();
+    }
 
     // SSE 이벤트 구독해 delta 포함 여부 확인
     const enrichedEvents: Array<{ kind: string; hasDelta: boolean }> = [];
@@ -153,19 +161,28 @@ test('최근 이력 페이지네이션, 비동기 진단 캐시, SSE delta, 사�
     await manager.submitRequest(projectId, 'r-1', '첫 번째 요청');
     assert.equal(capturedInputs[0]?.text, '첫 번째 요청');
 
-    // 3. 사용자 지침 설정 -> 다음 요청에 유연 반영 + SSE delta 포함 확인
+    // 3. 폐지된 설정은 거부하고 일반 AI 설정과 SSE delta는 유지한다.
     const patchRes = await fetch(`${srv.baseUrl}/api/projects/${projectId}/codex/settings`, {
       method: 'PATCH',
       headers,
-      body: JSON.stringify({ customInstructions: '간결하게 핵심만 답해줘.' }),
+      body: JSON.stringify({ customInstructions: '새 지침', aiEngine: 'agy' }),
     });
-    assert.equal(patchRes.status, 200);
-    const patched = await patchRes.json() as { codex: { customInstructions: string } };
-    assert.equal(patched.codex.customInstructions, '간결하게 핵심만 답해줘.');
+    assert.equal(patchRes.status, 400);
+    assert.match((await patchRes.json() as { error: string }).error, /더 이상 지원하지 않습니다/);
+    assert.equal(manager.getProjectSnapshot(projectId).codex.aiEngine, 'codex');
+    const modelRes = await fetch(`${srv.baseUrl}/api/projects/${projectId}/codex/settings`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ model: 'test-model' }),
+    });
+    assert.equal(modelRes.status, 200);
+    const patched = await modelRes.json() as { codex: Record<string, unknown> };
+    assert.equal(patched.codex.model, 'test-model');
+    assert.equal('customInstructions' in patched.codex, false);
     assert.ok(enrichedEvents.some(e => e.kind === 'codex.settings_updated' && e.hasDelta));
 
     await manager.submitRequest(projectId, 'r-2', '두 번째 요청');
-    assert.equal(capturedInputs[1]?.text, '[사용자 지침]\n간결하게 핵심만 답해줘.\n\n두 번째 요청');
+    assert.equal(capturedInputs[1]?.text, '두 번째 요청');
 
     // 4. 위임 시 list_workers 경량화 및 buildReviewTurnInput 반복 검수 지침 제거 확인
     await manager.submitRequest(projectId, 'r-3', '워커에게 위임해줘');

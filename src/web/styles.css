@@ -3844,20 +3844,6 @@ html[data-theme="dark"] .modal-backdrop {
   background: rgba(0, 0, 0, 0.56);
 }
 
-.settings-textarea {
-  width: 100%;
-  min-height: 76px;
-  resize: vertical;
-  line-height: 1.5;
-}
-
-.settings-card-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
 .settings-cli-actions {
   display: inline-flex;
   align-items: center;
