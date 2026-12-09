@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 const { Installer, validateTarget, hashFile } = createRequire(import.meta.url)('../installer/backend.cjs');
+const rawFileSystem = (process.versions.electron ? createRequire(import.meta.url)('original-fs') : createRequire(import.meta.url)('node:fs')).promises as typeof import('node:fs/promises');
 const reg = (...args: string[]) => execFileSync('reg.exe', args, { windowsHide: true, encoding: 'utf8' });
 
 test('설치 경로는 데이터·시스템·기존 파일·연결 폴더를 보호한다', { skip: process.platform !== 'win32' }, async () => {
@@ -33,6 +34,10 @@ test('업데이트 중 실패하면 앱 파일·등록 정보·바로가기와 �
   await mkdir(join(root, 'data')); await writeFile(join(root, 'data', 'state.sqlite'), 'keep-user-data');
   const payload = join(root, 'payload.exe'); await writeFile(payload, 'fixture');
   await writeFile(join(target, 'fixture.exe'), 'old-app');
+  const archive = join(target, 'resources', 'app.asar');
+  const originalArchive = Buffer.from('original archive bytes');
+  await mkdir(join(target, 'resources'));
+  await rawFileSystem.writeFile(archive, originalArchive);
   await writeFile(join(root, 'desktop', 'fixture.lnk'), 'old-shortcut');
   reg('add', installKey, '/v', 'InstallLocation', '/d', target, '/f', '/reg:64');
   reg('add', uninstallKey, '/v', 'DisplayVersion', '/d', '1.2.0', '/f', '/reg:64');
@@ -43,6 +48,7 @@ test('업데이트 중 실패하면 앱 파일·등록 정보·바로가기와 �
     desktopPath: join(root, 'desktop'), startMenuPath: join(root, 'start'),
     runPayload: async () => {
       await writeFile(join(target, 'fixture.exe'), 'partial-new-app');
+      await rawFileSystem.writeFile(archive, 'partial archive bytes');
       await writeFile(join(target, 'partial.txt'), 'partial');
       await writeFile(join(root, 'desktop', 'fixture.lnk'), 'new-shortcut');
       reg('add', uninstallKey, '/v', 'DisplayVersion', '/d', '1.4.0', '/f', '/reg:64');
@@ -52,6 +58,7 @@ test('업데이트 중 실패하면 앱 파일·등록 정보·바로가기와 �
   try {
     await assert.rejects(installer.install({ installPath: target, desktopShortcut: true }, () => {}), /simulated copy failure/);
     assert.equal(await readFile(join(target, 'fixture.exe'), 'utf8'), 'old-app');
+    assert.deepEqual(await rawFileSystem.readFile(archive), originalArchive);
     await assert.rejects(readFile(join(target, 'partial.txt')), { code: 'ENOENT' });
     assert.equal(await readFile(join(root, 'desktop', 'fixture.lnk'), 'utf8'), 'old-shortcut');
     assert.equal(await readFile(join(root, 'data', 'state.sqlite'), 'utf8'), 'keep-user-data');
@@ -60,6 +67,6 @@ test('업데이트 중 실패하면 앱 파일·등록 정보·바로가기와 �
     await assert.rejects(installer.launch(), /설치가 완료된 후/);
   } finally {
     reg('delete', installKey, '/f', '/reg:64'); reg('delete', uninstallKey, '/f', '/reg:64');
-    await rm(root, { recursive: true, force: true });
+    await rawFileSystem.rm(root, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,9 @@
 const { execFile, spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { createReadStream } = require('node:fs');
-const fs = require('node:fs/promises');
+// 설치 파일을 백업하고 복원할 때 ASAR는 가상 폴더가 아닌 원본 파일로 다룬다.
+const { createReadStream, promises: fs } = process.versions.electron
+  ? require('original-fs')
+  : require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
