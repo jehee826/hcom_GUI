@@ -4,6 +4,7 @@ import { statSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import { AttachmentError, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES } from '../attachments/index.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { canonicalizePath } from '../projects/git.ts';
 import type { EnrichedProjectEvent, ProjectManager, SideQuestionSettings } from '../runtime/index.ts';
@@ -96,6 +97,7 @@ function isAllowedOrigin(origin: string | undefined): boolean {
 }
 
 function statusCodeForError(error: unknown): number {
+  if (error instanceof AttachmentError) return error.statusCode;
   const message = error instanceof Error ? error.message : String(error);
   if (/등록되지 않은|찾을 수 없습니다/.test(message)) return 404;
   if (/이미 같은 (?:Git 저장소|프로젝트 폴더)|진행 중인|(?:답변|승인) 대기 상태가 아닌/.test(message)) return 409;
@@ -123,6 +125,12 @@ function parseAfterSeq(req: Request): number {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
 }
 
+function attachmentIds(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some(id => typeof id !== 'string')) throw new AttachmentError('유효하지 않은 첨부 목록입니다.');
+  return value as string[];
+}
+
 export async function startGuiServer(options: GuiServerOptions): Promise<GuiServerHandle> {
   const app = express();
   const token = options.token ?? randomBytes(24).toString('hex');
@@ -147,7 +155,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   app.use((req, res, next) => {
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'",
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'",
     );
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -169,7 +177,8 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     const headerToken = req.header('x-hcom-token')
       ?? (req.header('authorization')?.startsWith('Bearer ') ? req.header('authorization')!.slice(7) : undefined);
     const isSse = req.method === 'GET' && (req.path === '/events' || /^\/projects\/[^/]+\/events$/.test(req.path));
-    const supplied = headerToken ?? (isSse ? queryString(req.query.token) : undefined);
+    const isMedia = req.method === 'GET' && /^\/projects\/[^/]+\/attachments\/[^/]+\/(?:content|frames\/\d+)$/.test(req.path);
+    const supplied = headerToken ?? (isSse || isMedia ? queryString(req.query.token) : undefined);
     if (!safeTokenEqual(supplied, token)) {
       res.status(401).json({ error: '인증 토큰이 유효하지 않습니다.' });
       return;
@@ -179,6 +188,54 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, version: options.appVersion, dataDir: manager.dataDir });
+  });
+
+  app.post('/api/projects/:projectId/attachments', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      manager.getProjectSnapshot(projectId);
+      const mime = (req.header('content-type') ?? '').split(';')[0]!.toLowerCase();
+      const limit = mime.startsWith('video/') ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+      if (Number(req.header('content-length')) > limit) throw new AttachmentError('첨부 파일의 허용 용량을 초과했습니다.', 413);
+      const record = await manager.attachments.upload(projectId, queryString(req.query.name) ?? 'attachment', mime, req);
+      res.status(201).json({ attachment: record });
+    } catch (error) { sendError(res, error); }
+  });
+
+  app.post('/api/projects/:projectId/attachments/:attachmentId/frames', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const id = paramString(req.params.attachmentId);
+      manager.getProjectSnapshot(projectId);
+      if (manager.store.isAttachmentReferenced(projectId, id)) throw new AttachmentError('전송된 첨부 파일은 변경할 수 없습니다.', 409);
+      const record = await manager.attachments.addFrame(projectId, id, Number(req.query.time), req);
+      res.status(201).json({ attachment: record });
+    } catch (error) { sendError(res, error); }
+  });
+
+  for (const route of ['/api/projects/:projectId/attachments/:attachmentId/content', '/api/projects/:projectId/attachments/:attachmentId/frames/:frameIndex']) {
+    app.get(route, async (req, res) => {
+      try {
+        const projectId = paramString(req.params.projectId);
+        manager.getProjectSnapshot(projectId);
+        const index = req.params.frameIndex === undefined ? undefined : Number(paramString(req.params.frameIndex));
+        const file = await manager.attachments.content(projectId, paramString(req.params.attachmentId), index);
+        res.setHeader('Content-Type', file.mime);
+        res.setHeader('Content-Disposition', "inline; filename*=UTF-8''" + encodeURIComponent(file.name));
+        res.sendFile(file.path);
+      } catch (error) { sendError(res, error); }
+    });
+  }
+
+  app.delete('/api/projects/:projectId/attachments/:attachmentId', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const id = paramString(req.params.attachmentId);
+      manager.getProjectSnapshot(projectId);
+      if (manager.store.isAttachmentReferenced(projectId, id)) throw new AttachmentError('대화에 저장된 첨부 파일은 삭제할 수 없습니다.', 409);
+      await manager.attachments.remove(projectId, id);
+      res.json({ ok: true });
+    } catch (error) { sendError(res, error); }
   });
 
   app.get('/api/settings', (_req, res) => {
@@ -778,14 +835,15 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
-  app.post('/api/projects/:projectId/workers/:workerId/messages', (req, res) => {
+  app.post('/api/projects/:projectId/workers/:workerId/messages', async (req, res) => {
     try {
       const projectId = paramString(req.params.projectId);
       const workerId = paramString(req.params.workerId);
       const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
       const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
       const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-      if (!requestId || !prompt) {
+      const ids = attachmentIds(body.attachmentIds);
+      if (!requestId || (!prompt && !ids.length)) {
         res.status(400).json({ error: 'requestId와 prompt가 필요합니다.' });
         return;
       }
@@ -796,7 +854,8 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         res.status(200).json({ request: existing, deduplicated: true });
         return;
       }
-      const runPromise = manager.sendDirectWorkerMessage(projectId, workerId, requestId, prompt);
+      const attachments = ids.length ? await manager.attachments.resolve(projectId, ids) : [];
+      const runPromise = manager.sendDirectWorkerMessage(projectId, workerId, requestId, prompt, attachments);
       runPromise.catch(() => {});
       const accepted = manager.getRequest(projectId, requestId);
       res.status(202).json({ request: accepted, deduplicated: false });
@@ -827,13 +886,14 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   });
 
 
-  app.post('/api/projects/:projectId/requests', (req, res) => {
+  app.post('/api/projects/:projectId/requests', async (req, res) => {
     try {
       const projectId = paramString(req.params.projectId);
       const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
       const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
       const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-      if (!requestId || !prompt) {
+      const ids = attachmentIds(body.attachmentIds);
+      if (!requestId || (!prompt && !ids.length)) {
         res.status(400).json({ error: 'requestId와 prompt가 필요합니다.' });
         return;
       }
@@ -843,7 +903,9 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         return;
       }
       // submitRequest가 동기적으로 acceptRequest를 기록한 뒤 비동기 턴을 실행한다.
-      const runPromise = manager.submitRequest(projectId, requestId, prompt);
+      manager.getProjectSnapshot(projectId);
+      const attachments = ids.length ? await manager.attachments.resolve(projectId, ids) : [];
+      const runPromise = manager.submitRequest(projectId, requestId, prompt, attachments);
       runPromise.catch(() => {});
       const accepted = manager.getRequest(projectId, requestId);
       res.status(202).json({ request: accepted, deduplicated: false });

@@ -3,7 +3,8 @@ import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { AgyOrchestratorSession, isPendingAgyThreadId, type AgyOrchestratorOptions } from '../agy/index.ts';
-import { CodexSession, type CodexSandboxMode, type DynamicTool, type Progress, type SessionOptions, type ToolOutput, type ToolResult, type TurnResult } from '../codex/index.ts';
+import { AttachmentStore, type AttachmentRecord } from '../attachments/index.ts';
+import { CodexSession, type CodexSandboxMode, type DynamicTool, type Progress, type SessionOptions, type ToolOutput, type ToolResult, type TurnInput, type TurnResult } from '../codex/index.ts';
 import { defaultAgyCandidates, resolveExecutable } from '../server/diagnostics.ts';
 import type { SessionTokenUsage } from '../server/usage.ts';
 import {
@@ -66,7 +67,7 @@ import { KeyedLock } from './locks.ts';
 export interface CodexClient {
   startThread(): Promise<string>;
   resumeThread(threadId: string): Promise<string>;
-  runTurn(input: { text: string } | { toolOutput: ToolOutput }, signal?: AbortSignal): Promise<TurnResult>;
+  runTurn(input: TurnInput, signal?: AbortSignal): Promise<TurnResult>;
   isAlive?(): boolean;
   setRuntimeConfig?(patch: { model?: string | null; effort?: string | null; serviceTier?: string | null; sandbox?: CodexSandboxMode }): void;
   close(): Promise<void>;
@@ -336,6 +337,7 @@ function asNonEmptyString(value: unknown): string | undefined {
 export class ProjectManager {
   readonly dataDir: string;
   readonly store: ProjectStore;
+  readonly attachments: AttachmentStore;
   private readonly ownsStore: boolean;
   private storeClosed = false;
   private readonly options: ProjectManagerOptions;
@@ -359,6 +361,7 @@ export class ProjectManager {
     this.dataDir = options.dataDir;
     this.ownsStore = !options.store;
     this.store = options.store ?? new ProjectStore(join(options.dataDir, 'state.sqlite'));
+    this.attachments = new AttachmentStore(this.dataDir);
     this.options = options;
     this.agyCommand = options.agyCommand ?? resolveExecutable(undefined, 'agy', defaultAgyCandidates()) ?? 'agy';
     this.agyWorkerMode = options.agyWorkerMode ?? (options.createHcom ? 'hcom' : 'native');
@@ -1359,7 +1362,9 @@ export class ProjectManager {
     signal?: AbortSignal,
   ): Promise<{ replyText: string; conversationId: string | null }> {
     const client = await this.ensureNativeAgyWorkerClient(projectId, runtime, worker);
-    const turn = await client.runTurn({ text: prompt }, signal);
+    const records = runtime.activeRequest ? this.store.getRequest(projectId, runtime.activeRequest.requestId)?.attachments ?? [] : [];
+    const input = await this.attachments.turnInput(projectId, prompt || '첨부한 파일을 확인해 주세요.', records);
+    const turn = await client.runTurn(input, signal);
     const realConvId = turn.threadId && !isPendingAgyThreadId(turn.threadId) ? turn.threadId : null;
     if (realConvId && realConvId !== worker.conversationId) {
       this.assertConversationUnowned(projectId, worker.workerId, realConvId);
@@ -1755,9 +1760,9 @@ export class ProjectManager {
     }
   }
 
-  async submitRequest(projectId: string, requestId: string, prompt: string): Promise<RequestRecord> {
+  async submitRequest(projectId: string, requestId: string, prompt: string, attachments: readonly AttachmentRecord[] = []): Promise<RequestRecord> {
     this.requireProject(projectId);
-    const accepted = this.store.acceptRequest({ projectId, requestId, prompt, mode: 'codex' });
+    const accepted = this.store.acceptRequest({ projectId, requestId, prompt, attachments, mode: 'codex' });
     if (!accepted.created) return accepted.request;
     this.emitEvent(projectId, 'request.accepted', { requestId, prompt, mode: 'codex' });
 
@@ -1766,11 +1771,18 @@ export class ProjectManager {
     const parts: string[] = [];
     if (handoffContext) parts.push(handoffContext);
     parts.push(modeInstructions);
-    parts.push(handoffContext ? `[현재 사용자 요청]\n${prompt}` : prompt);
+    const userText = prompt.trim() || '첨부한 파일을 확인해 주세요.';
+    parts.push(handoffContext ? '[현재 사용자 요청]\n' + userText : userText);
     const turnText = parts.join('\n\n');
 
     return this.locks.run(`request:${projectId}`, async () => {
-      return this.runCodexRequestLoop(projectId, requestId, { text: turnText });
+      try {
+        const input = await this.attachments.turnInput(projectId, turnText, attachments);
+        return this.runCodexRequestLoop(projectId, requestId, input);
+      } catch (error) {
+        this.handleRequestFailure(projectId, requestId, error);
+        throw error;
+      }
     });
   }
 
@@ -1961,10 +1973,11 @@ export class ProjectManager {
     workerId: string,
     requestId: string,
     prompt: string,
+    attachments: readonly AttachmentRecord[] = [],
   ): Promise<{ request: RequestRecord; deduplicated: boolean }> {
     this.requireProject(projectId);
     this.assertWorkerBelongsToProject(projectId, workerId);
-    const accepted = this.store.acceptRequest({ projectId, requestId, prompt, mode: 'direct_worker', targetWorkerId: workerId });
+    const accepted = this.store.acceptRequest({ projectId, requestId, prompt, attachments, mode: 'direct_worker', targetWorkerId: workerId });
     if (!accepted.created) return { request: accepted.request, deduplicated: true };
     this.emitEvent(projectId, 'request.accepted', { requestId, prompt, mode: 'direct_worker', targetWorkerId: workerId });
 
@@ -2059,7 +2072,8 @@ export class ProjectManager {
         };
 
         this.store.updateWorker(projectId, workerId, { status: 'working', lastError: null });
-        const { sender, receipt } = await this.sendTaskWithRetry(projectId, runtime, target, prompt);
+        const taskInput = await this.attachments.turnInput(projectId, prompt || '첨부한 파일을 확인해 주세요.', attachments);
+        const { sender, receipt } = await this.sendTaskWithRetry(projectId, runtime, target, taskInput.text);
         const delegation = this.store.createDelegation({
           projectId,
           requestId,
@@ -2086,7 +2100,7 @@ export class ProjectManager {
           receipt.eventId,
           abortController.signal,
           { requestId, workerId, workerName: readyWorker.name },
-          () => this.recoverStalledWorkerAndResend(projectId, runtime!, workerId, prompt, requestId),
+          () => this.recoverStalledWorkerAndResend(projectId, runtime!, workerId, taskInput.text, requestId),
         );
         const replyText = String(reply.data.text).trim();
         const summaryText = summarizeWorkerReplyForCodex(replyText);
@@ -2328,7 +2342,7 @@ export class ProjectManager {
   private async runCodexRequestLoop(
     projectId: string,
     requestId: string,
-    initialInput?: { text: string } | { toolOutput: ToolOutput },
+    initialInput?: TurnInput,
     reviewingDelegations?: DelegationRecord | DelegationRecord[],
     resumedPendings?: PendingDelegation | PendingDelegation[],
   ): Promise<RequestRecord> {
@@ -3551,6 +3565,12 @@ export class ProjectManager {
     let budget = 5400;
     recent.forEach((req, idx) => {
       const blockLines: string[] = [`(${idx + 1}) 사용자: ${clip(req.prompt, 420)}`];
+      for (const attachment of req.attachments ?? []) {
+        blockLines.push('    첨부 파일: ' + JSON.stringify({
+          name: attachment.name, kind: attachment.kind, frames: attachment.frames,
+          directory: join(this.dataDir, 'projects', projectId, 'attachments', attachment.id),
+        }));
+      }
       for (const reply of req.userReplies) {
         blockLines.push(`    질문/답변: Q. ${clip(reply.question, 160)} / A. ${clip(reply.answer, 200)}`);
       }
@@ -3815,7 +3835,7 @@ export class ProjectManager {
         ? params.arguments as Record<string, unknown>
         : {};
       const workerId = asNonEmptyString(args.workerId);
-      const task = asNonEmptyString(args.task);
+      let task = asNonEmptyString(args.task);
       if (!active || !callId || !workerId || !task) {
         return { success: false, contentItems: [{ type: 'inputText', text: '유효하지 않은 위임 요청 인자입니다.' }] };
       }
@@ -3852,6 +3872,10 @@ export class ProjectManager {
 
       active.delegatingWorkerIds.add(workerId);
       try {
+        if (!this.usesNativeAgyWorker(worker)) {
+          const records = this.store.getRequest(projectId, active.requestId)?.attachments ?? [];
+          task = (await this.attachments.turnInput(projectId, task, records)).text;
+        }
         if (this.usesNativeAgyWorker(worker)) {
           let readyWorker: WorkerRecord;
           try {
