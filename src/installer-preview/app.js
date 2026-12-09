@@ -5,6 +5,8 @@
   const overlay = $('#cancelOverlay');
   const nextButton = $('#nextBtn');
   const pauseButton = $('#pauseBtn');
+  const bridge = window.installerBridge;
+  let installing = false;
   let screen = 'welcome';
   let percent = 0;
   let timer = null;
@@ -48,7 +50,7 @@
     $$('[data-operation]').forEach(button => {
       button.setAttribute('aria-pressed', String(button.dataset.operation === operation));
     });
-    $('.installer-window').setAttribute('aria-label', 'hcom_gui ' + action + '창 시안');
+    $('.installer-window').setAttribute('aria-label', 'hcom_gui ' + action + '창' + (bridge ? '' : ' 시안'));
     $('#closeBtn').setAttribute('aria-label', action + '창 닫기');
     $('.setup-steps').setAttribute('aria-label', action + ' 단계');
     $('.progress-track').setAttribute('aria-label', action + ' 진행률');
@@ -133,7 +135,7 @@
     if (name === 'progress') {
       percent = 0;
       renderProgress();
-      startTimer();
+      if (!bridge) startTimer();
     }
     // 화면 전환 뒤에도 키보드 사용자가 새 콘텐츠부터 읽을 수 있게 한다.
     const heading = $('[data-view="' + name + '"] h2');
@@ -153,8 +155,13 @@
   }
 
   function requestClose() {
+    if (bridge && installing) {
+      announce('파일 적용이 끝날 때까지 기다려 주세요. 적용 중에는 창을 닫을 수 없습니다.');
+      return;
+    }
     if (screen === 'closed') return;
     if (screen === 'done') {
+      if (bridge) { void finish(false); return; }
       showScreen('closed');
       return;
     }
@@ -177,6 +184,45 @@
     if (resumeAfterDialog && screen === 'progress') startTimer();
   }
 
+  async function finish(launch) {
+    nextButton.disabled = true;
+    try { await bridge.finish(launch); }
+    catch (error) { announce(error.message); nextButton.disabled = false; }
+  }
+
+  async function install() {
+    if (!validatePath() || installing) return;
+    installing = true;
+    $('#closeBtn').disabled = true;
+    showScreen('progress');
+    try {
+      await bridge.install({ installPath: pathInput.value.trim(), desktopShortcut: $('#desktopShortcut').checked });
+      showScreen('done');
+    } catch (error) {
+      showScreen('error');
+      $('#error .lead').textContent = '문제를 확인한 뒤 다시 시도해 주세요.';
+      $('#error .error-detail strong').textContent = '설치를 완료하지 못했습니다.';
+      $('#error .error-detail p').textContent = error.message;
+      announce(error.message);
+    } finally {
+      installing = false;
+      $('#closeBtn').disabled = false;
+      $('.progress-track').classList.remove('is-indeterminate');
+    }
+  }
+  if (bridge) {
+    document.documentElement.dataset.installer = 'true';
+    bridge.onClose(requestClose);
+    bridge.onProgress(value => {
+      percent = value.percent;
+      renderProgress();
+      $('#progressLabel').textContent = value.message;
+      $('#progressPercent').textContent = value.phase === 'install' ? '잠시만 기다려 주세요' : percent + '%';
+      $('.progress-track').classList.toggle('is-indeterminate', value.phase === 'install');
+      if (value.phase === 'install') $('.progress-track').removeAttribute('aria-valuenow');
+    });
+  }
+
   $$('[data-screen]').forEach(button => {
     button.addEventListener('click', () => showScreen(button.dataset.screen));
   });
@@ -190,8 +236,9 @@
   });
   nextButton.addEventListener('click', () => {
     if (screen === 'welcome') showScreen('options');
-    else if (screen === 'options' && validatePath()) showScreen('progress');
+    else if (screen === 'options' && validatePath()) { if (bridge) void install(); else showScreen('progress'); }
     else if (screen === 'error') {
+      if (bridge) { void install(); return; }
       if (validatePath()) {
         $('#failToggle').checked = false;
         showScreen('progress');
@@ -201,6 +248,7 @@
       }
     } else if (screen === 'done') {
       const launch = $('#launchAfter').checked;
+      if (bridge) { void finish(launch); return; }
       showScreen('closed');
       announce(launch
         ? '실행 버튼 동작을 확인했습니다. 미리보기이므로 실제 앱은 실행하지 않았습니다.'
@@ -213,7 +261,14 @@
     pathInput.focus();
     pathInput.select();
   });
-  $('#changePathBtn').addEventListener('click', () => {
+  $('#changePathBtn').addEventListener('click', async () => {
+    if (bridge) {
+      try {
+        const folder = await bridge.chooseFolder();
+        if (folder) { pathInput.value = folder; setPaths(); }
+      } catch (error) { announce(error.message); }
+      return;
+    }
     pathInput.focus();
     pathInput.select();
     announce('미리보기에서는 설치 위치를 직접 입력해 주세요. 실제 폴더 선택창은 열지 않습니다.');
@@ -234,6 +289,7 @@
   $('#cancelBtn').addEventListener('click', requestClose);
   $('#keepBtn').addEventListener('click', keepGoing);
   $('#confirmCancelBtn').addEventListener('click', () => {
+    if (bridge) { void finish(false); return; }
     showScreen('closed');
     announce('설치창 닫기 동작을 확인했습니다. 현재 실행 중인 앱에는 영향을 주지 않습니다.');
   });
@@ -264,18 +320,27 @@
 
   applyOperationCopy();
   showScreen('welcome');
-  fetch('/api/preview-config')
-    .then(response => {
+  const configPromise = bridge ? bridge.info() : fetch('/api/preview-config').then(response => {
       if (!response.ok) throw new Error('미리보기 설정을 불러오지 못했습니다.');
       return response.json();
-    })
+    });
+  configPromise
     .then(config => {
       pathInput.value = config.installPath;
+      if (bridge) {
+        operation = config.operation;
+        applyOperationCopy();
+        pathInput.readOnly = operation === 'update';
+        $('#changePathBtn').disabled = operation === 'update';
+        $('#errorPathBtn').hidden = operation === 'update';
+        document.title = 'hcom_gui ' + (operation === 'update' ? '업데이트' : '설치');
+        showScreen('welcome');
+      }
       $$('.version-label').forEach(node => { node.textContent = 'v' + config.version; });
       $$('.data-path').forEach(node => { node.textContent = config.dataPath; });
       configReady = true;
       nextButton.disabled = screen === 'progress';
       setPaths();
     })
-    .catch(() => announce('미리보기 설정을 불러오지 못했습니다. 페이지를 새로고침해 주세요.'));
+    .catch(error => announce(bridge ? error.message : '미리보기 설정을 불러오지 못했습니다. 페이지를 새로고침해 주세요.'));
 })();
