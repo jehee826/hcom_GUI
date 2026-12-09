@@ -1,7 +1,14 @@
 ﻿; hcom_gui 커스텀 NSIS 설치 스크립트
 ; - 세련된 모노크롬 브랜딩과 명확한 한국어 안내 문구
-; - 실행 중인 구버전을 자동 정리해 제자리 업데이트 지원
 ; - 사용자 데이터(%LOCALAPPDATA%\hcom_gui)는 업데이트·재설치 시 보존
+
+!ifndef BUILD_UNINSTALLER
+  Var isExistingInstallation
+  Var setupWelcomeTitle
+  Var setupWelcomeText
+  Var setupFinishTitle
+  Var setupFinishText
+!endif
 
 !macro customHeader
   !ifndef MUI_WELCOMEFINISHPAGE_BITMAP_NOSTRETCH
@@ -13,16 +20,25 @@
 !macroend
 
 !macro customWelcomePage
-  !define MUI_WELCOMEPAGE_TITLE "hcom_gui 설치 및 업데이트"
+  !define MUI_WELCOMEPAGE_TITLE "$setupWelcomeTitle"
   !define MUI_WELCOMEPAGE_TITLE_3LINES
-  !define MUI_WELCOMEPAGE_TEXT "프로젝트별 격리 AI 세션 워크스페이스 hcom_gui를 설치합니다.$\r$\n$\r$\n• 프로젝트마다 독립된 HCOM_DIR, Codex, Antigravity 세션 유지$\r$\n• 최신 설치 파일(.exe)을 실행하면 기존 설정과 데이터(%LOCALAPPDATA%\hcom_gui)를 유지한 채 제자리 업데이트됩니다.$\r$\n$\r$\n계속하려면 [다음]을 클릭하세요."
+  !define MUI_WELCOMEPAGE_TEXT "$setupWelcomeText"
   !insertmacro MUI_PAGE_WELCOME
 !macroend
 
+!macro customPageAfterChangeDir
+  Function ShowSetupProgress
+    ${if} $isExistingInstallation == "1"
+      !insertmacro MUI_HEADER_TEXT "업데이트 중…" "hcom_gui를 업데이트하고 있습니다. 잠시만 기다려 주세요."
+    ${endIf}
+  FunctionEnd
+  !define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowSetupProgress
+!macroend
+
 !macro customFinishPage
-  !define MUI_FINISHPAGE_TITLE "hcom_gui 설치가 완료되었습니다"
+  !define MUI_FINISHPAGE_TITLE "$setupFinishTitle"
   !define MUI_FINISHPAGE_TITLE_3LINES
-  !define MUI_FINISHPAGE_TEXT "hcom_gui가 준비되었습니다. 로컬 Git 프로젝트를 등록해 프로젝트별 AI 세션을 바로 시작할 수 있습니다."
+  !define MUI_FINISHPAGE_TEXT "$setupFinishText"
   !ifndef HIDE_RUN_AFTER_FINISH
     Function StartApp
       ${if} ${isUpdated}
@@ -39,13 +55,19 @@
 !macroend
 
 !macro customInit
-  ; 업데이트 설치 시 실행 중인 기존 hcom_gui.exe를 먼저 종료해 파일 잠금을 해제한다.
-  nsExec::ExecToStack 'taskkill /IM "hcom_gui.exe" /T'
-  Pop $0
-  Pop $1
-  Sleep 700
-  nsExec::ExecToStack 'taskkill /IM "hcom_gui.exe" /F /T'
-  Pop $0
-  Pop $1
-  Sleep 400
+  ; 설치가 시작되기 전에는 기존 앱과 세션을 유지한다. 파일 잠금은 설치 단계에서 처리한다.
+  StrCpy $isExistingInstallation "0"
+  ${if} ${isUpdated}
+  ${orIf} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+    StrCpy $isExistingInstallation "1"
+    StrCpy $setupWelcomeTitle "hcom_gui 업데이트"
+    StrCpy $setupWelcomeText "hcom_gui를 새 버전으로 업데이트합니다.$\r$\n$\r$\n계속하려면 [다음]을 클릭하세요."
+    StrCpy $setupFinishTitle "hcom_gui 업데이트가 완료되었습니다"
+    StrCpy $setupFinishText "업데이트를 마쳤습니다. 이어서 프로젝트 작업을 시작하세요.$\r$\n$\r$\n프로젝트와 대화 데이터는 유지됩니다."
+  ${else}
+    StrCpy $setupWelcomeTitle "hcom_gui 설치"
+    StrCpy $setupWelcomeText "프로젝트별 AI 작업 공간 hcom_gui를 설치합니다.$\r$\n$\r$\n계속하려면 [다음]을 클릭하세요."
+    StrCpy $setupFinishTitle "hcom_gui 설치가 완료되었습니다"
+    StrCpy $setupFinishText "hcom_gui가 준비되었습니다. 프로젝트를 등록하고 첫 대화를 시작해 보세요."
+  ${endIf}
 !macroend
