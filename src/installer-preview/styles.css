@@ -91,6 +91,7 @@ h1 span { font-size: 15px; font-weight: 400; color: var(--secondary); margin-lef
 .screen { flex: 1; min-width: 0; animation: reveal .24s ease-out; }
 .eyebrow { font-size: 11px; color: var(--secondary); font-weight: 600; letter-spacing: .5px; margin-bottom: 13px; }
 h2 { font-size: 31px; line-height: 1.37; letter-spacing: -1.4px; font-weight: 650; margin: 0; }
+.screen h2:focus { outline: none; }
 .lead { margin: 16px 0 0; font-size: 13px; line-height: 1.95; color: var(--secondary); word-break: keep-all; }
 .features { display: flex; flex-direction: column; gap: 18px; margin: 25px 0 22px; }
 .features > div { display: flex; align-items: center; gap: 14px; }
