@@ -13,7 +13,7 @@
     "build": "node scripts/build.ts",
     "dev:web": "node scripts/dev-web.ts",
     "preview:installer": "node scripts/preview-installer.ts",
-    "dist": "npm run build && electron-builder --win --x64 --publish never",
+    "dist": "npm run dist:installer",
     "dist:installer": "npm run build && node scripts/package-installer.ts",
     "test": "node --test test/*.test.ts"
   },
