@@ -31,6 +31,8 @@ await cp(join(root, 'src', 'installer-preview'), join(stage, 'ui'), { recursive:
 await copyFile(join(root, 'build', 'icon.png'), join(stage, 'ui', 'icon.png'));
 let html = await readFile(join(stage, 'ui', 'index.html'), 'utf8');
 html = html.replaceAll('src="/', 'src="').replaceAll('href="/', 'href="');
+html = html.replace('<html lang="ko">', '<html lang="ko" data-installer="true">');
+html = html.replace('<head>', '<head><meta http-equiv="Content-Security-Policy" content="default-src &#39;self&#39;; script-src &#39;self&#39;; style-src &#39;self&#39; &#39;unsafe-inline&#39;; img-src &#39;self&#39;; connect-src &#39;none&#39;; object-src &#39;none&#39;; base-uri &#39;none&#39;">');
 await writeFile(join(stage, 'ui', 'index.html'), html);
 await writeFile(join(output, 'payload.json'), JSON.stringify({
   guid, productName, executable: productName + '.exe', shortcutName: productName,
