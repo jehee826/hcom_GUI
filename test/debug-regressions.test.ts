@@ -239,6 +239,28 @@ test('renderMarkdownSafe 는 비정상 코드펜스·빈 헤딩에서도 무한 
     ['http://127.0.0.1:3000/board/', 'http://127.0.0.1:8000/docs', 'https://example.com/test'],
   );
 
+  const localRendered = fn([
+    '[git-workflow](C:/Users/Dev/.agents/skills/git-workflow/SKILL.md)',
+    '**[공백 경로](<C:/Program Files (x86)/app/readme.md>)**',
+    '[행 번호](/workspace/app.ts:12)',
+    '[파일 URI](file:///C:/Users/Dev/My%20Project/app.ts#L7)',
+    '[실행 URI](javascript:alert(1))',
+    '[공유 URI](file://server/share/file.md)',
+  ].join('\n'));
+  const localAnchors: StubNode[] = [];
+  const collectLocal = (node: StubNode): void => {
+    if (node.attrs['data-local-file']) localAnchors.push(node);
+    for (const child of node.children) collectLocal(child);
+  };
+  collectLocal(localRendered);
+  assert.deepEqual(localAnchors.map(node => node.textContent), ['git-workflow', '공백 경로', '행 번호', '파일 URI']);
+  assert.deepEqual(localAnchors.map(node => node.attrs['data-local-file']), [
+    'C:/Users/Dev/.agents/skills/git-workflow/SKILL.md',
+    'C:/Program Files (x86)/app/readme.md',
+    '/workspace/app.ts',
+    'C:/Users/Dev/My Project/app.ts',
+  ]);
+
   assert.ok(allClasses.some(c => c.includes('md-h1')), 'md-h1 클래스가 생성되어야 합니다.');
   assert.ok(allClasses.some(c => c.includes('md-h2')), 'md-h2 클래스가 생성되어야 합니다.');
   assert.ok(allClasses.some(c => c.includes('md-h3')), 'md-h3 클래스가 생성되어야 합니다.');

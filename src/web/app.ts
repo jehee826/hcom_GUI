@@ -10,6 +10,7 @@ interface BridgeConfig {
 interface HcomGuiBridge {
   getConfig(): Promise<BridgeConfig>;
   pickFolder(): Promise<string | null>;
+  revealLocalFile(path: string): Promise<{ error?: string }>;
 }
 
 declare global {
@@ -1350,8 +1351,47 @@ function createSafeExternalLink(href: string, label: string): HTMLAnchorElement 
   }
 }
 
+function localFileReferencePath(href: string): string | null {
+  let path = href.trim();
+  if (/^file:/i.test(path)) {
+    try {
+      const url = new URL(path);
+      if (url.hostname && url.hostname !== 'localhost') return null;
+      path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:[\/\\])/i, '$1');
+    } catch { return null; }
+  } else {
+    path = path.replace(/#L\d+(?:-L?\d+)?$/, '');
+  }
+  path = path.replace(/:\d+(?::\d+)?$/, '');
+  if (/[\u0000-\u001f\u007f]/.test(path)) return null;
+  return /^[a-z]:[\/\\]/i.test(path) || /^\/(?!\/)/.test(path) ? path : null;
+}
+
+function createSafeLocalFileLink(href: string, label: string): HTMLAnchorElement | null {
+  const path = localFileReferencePath(href);
+  if (!path) return null;
+  const anchor = document.createElement('a');
+  anchor.className = 'md-link';
+  anchor.href = '#';
+  anchor.textContent = label;
+  anchor.title = `${t('탐색기에서 파일 위치 열기')}: ${path}`;
+  anchor.setAttribute('data-local-file', path);
+  anchor.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!window.hcomGui?.revealLocalFile) {
+      showNotice(t('파일 위치 열기는 데스크톱 앱에서 지원합니다.'), false);
+      return;
+    }
+    void window.hcomGui.revealLocalFile(path).then(result => {
+      if (result.error) showNotice(result.error, true);
+    }).catch(() => showNotice(t('파일 위치를 열 수 없습니다.'), true));
+  });
+  return anchor;
+}
+
 function appendInlineMarkdown(parent: HTMLElement, text: string, depth = 0): void {
-  const regex = /(`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*]+\*\*|https?:\/\/[^\s<>"'`]+)/g;
+  const regex = /(`[^`]+`|\[[^\]]+\]\((?:[^()\n]|\([^()\n]*\))*\)|\*\*[^*]+\*\*|https?:\/\/[^\s<>"'`]+)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
@@ -1376,8 +1416,9 @@ function appendInlineMarkdown(parent: HTMLElement, text: string, depth = 0): voi
         parent.appendChild(code);
       }
     } else if (token.startsWith('[') && token.includes('](') && token.endsWith(')')) {
-      const mdLink = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-      const anchor = mdLink ? createSafeExternalLink(mdLink[2]!, mdLink[1]!) : null;
+      const mdLink = token.match(/^\[([^\]]+)\]\((?:<([^>]+)>|([\s\S]+))\)$/);
+      const href = mdLink ? (mdLink[2] ?? mdLink[3] ?? '').trim() : '';
+      const anchor = mdLink ? createSafeExternalLink(href, mdLink[1]!) ?? createSafeLocalFileLink(href, mdLink[1]!) : null;
       if (anchor) {
         parent.appendChild(anchor);
       } else {
