@@ -2,6 +2,19 @@
 ; - 세련된 모노크롬 브랜딩과 명확한 한국어 안내 문구
 ; - 사용자 데이터(%LOCALAPPDATA%\hcom_gui)는 업데이트·재설치 시 보존
 
+!macro customCheckAppRunning
+  ; 이름이 같은 다른 설치본을 종료하지 않고 대상 실행 파일만 확인한다.
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\check-app-running.ps1 "${BUILD_RESOURCES_DIR}\check-app-running.ps1"
+  System::Call 'kernel32::SetEnvironmentVariable(t "HCOM_SETUP_TARGET_EXE", t "$INSTDIR\${APP_EXECUTABLE_FILENAME}")'
+  nsExec::Exec '"$PowerShellPath" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\check-app-running.ps1"'
+  Pop $0
+  ${if} $0 != 0
+    SetErrorLevel 17
+    Quit
+  ${endIf}
+!macroend
+
 !ifndef BUILD_UNINSTALLER
   Var isExistingInstallation
   Var setupWelcomeTitle
