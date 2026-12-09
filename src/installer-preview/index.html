@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>hcom_gui · 설치창 미리보기</title>
+  <link rel="icon" href="/icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true"><defs>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6" /></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6" /></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9H3Z" /></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8Zm-9 9 9 5 9-5M3 16l9 5 9-5" /></symbol>
+    <symbol id="team" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m1-15a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 4v2" /></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/><path d="m8 12 3 3 5-6" /></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6" /></symbol>
+  </defs></svg>
+  <div class="preview-shell">
+    <header class="preview-heading">
+      <div><span class="preview-kicker">설치창 디자인</span><h1>설치창 미리보기<span>hcom_gui</span></h1></div>
+      <button id="themeBtn" class="theme-button" type="button" aria-pressed="false">다크 테마 보기</button>
+    </header>
+    <div class="preview-toolbar" aria-label="미리보기 제어">
+      <nav class="stage-tabs" aria-label="미리보기 화면 선택">
+        <button type="button" data-screen="welcome" aria-pressed="true">시작</button>
+        <button type="button" data-screen="options" aria-pressed="false">설치 옵션</button>
+        <button type="button" data-screen="progress" aria-pressed="false">진행</button>
+        <button type="button" data-screen="done" aria-pressed="false">완료</button>
+        <button type="button" data-screen="error" aria-pressed="false">오류</button>
+      </nav>
+      <div class="simulation-controls">
+        <label><input id="failToggle" type="checkbox" /> 오류 재현</label>
+        <button id="pauseBtn" type="button" disabled>일시 정지</button>
+      </div>
+    </div>
+    <article class="installer-window" aria-label="hcom_gui 설치창 시안">
+      <div class="titlebar">
+        <span><img src="/icon.png" alt="" width="17" height="17" /> hcom_gui 설치</span>
+        <button id="closeBtn" class="window-close" type="button" aria-label="설치창 닫기"><svg><use href="#close" /></svg></button>
+      </div>
+      <div class="window-layout">
+        <aside class="brand-panel">
+          <div class="wordmark"><img src="/icon.png" alt="" width="38" height="38" /><strong>hcom_gui</strong></div>
+          <p class="brand-caption">대화에서 실행까지,<br />하나의 워크스페이스.</p>
+          <ol class="setup-steps" aria-label="설치 단계">
+            <li data-step="0"><span class="step-dot">1</span><div><strong>설치 준비</strong><small>새로운 작업 공간의 시작</small></div></li>
+            <li data-step="1"><span class="step-dot">2</span><div><strong>옵션 확인</strong><small>나에게 맞는 설치 환경</small></div></li>
+            <li data-step="2"><span class="step-dot">3</span><div><strong>설치 및 시작</strong><small>준비를 마치고 바로 시작</small></div></li>
+          </ol>
+          <div class="brand-bottom"><span class="platform-dot"></span> Windows · x64 <span class="version-label">v—</span></div>
+        </aside>
+        <main class="setup-main">
+          <div id="welcome" class="screen" data-view="welcome">
+            <div class="eyebrow">프로젝트의 새로운 시작</div>
+            <h2>새로운 작업 공간을<br />준비하세요.</h2>
+            <p class="lead">Codex와 Antigravity를 연결하고,<br />프로젝트별 대화를 한 곳에서 관리하세요.</p>
+            <div class="features">
+              <div><svg><use href="#layers" /></svg><span><strong>프로젝트별 독립 세션</strong><small>작업의 맥락이 서로 섞이지 않도록.</small></span></div>
+              <div><svg><use href="#team" /></svg><span><strong>AI 워커와 함께하는 흐름</strong><small>계획부터 실행과 검수까지 한 화면에서.</small></span></div>
+              <div><svg><use href="#folder" /></svg><span><strong>익숙한 로컬 프로젝트 그대로</strong><small>내 작업 폴더를 연결하고 바로 시작하세요.</small></span></div>
+            </div>
+            <div class="quiet-note"><svg><use href="#shield" /></svg><p>업데이트해도 <strong>프로젝트와 대화 데이터는 유지</strong>됩니다.</p></div>
+          </div>
+          <div id="options" class="screen" data-view="options" hidden>
+            <div class="eyebrow">나에게 맞는 설치 환경</div><h2>설치 환경을<br />확인해 주세요.</h2>
+            <p class="lead">앱을 설치할 위치와 시작 옵션을 선택하세요.</p>
+            <label class="field-label" for="installPath">설치 위치</label>
+            <div class="path-field"><svg><use href="#folder" /></svg><input id="installPath" type="text" spellcheck="false" autocomplete="off" aria-describedby="pathError" /><button id="changePathBtn" type="button">변경</button></div>
+            <p id="pathError" class="field-error" role="alert" hidden></p>
+            <div class="options-list">
+              <label><input id="desktopShortcut" type="checkbox" checked /><span><strong>바탕 화면 바로가기 만들기</strong><small>자주 쓰는 작업 공간을 더 가까이.</small></span></label>
+              <label><input id="launchAfter" type="checkbox" checked /><span><strong>설치 후 hcom_gui 실행</strong><small>설치가 끝나면 바로 작업을 시작합니다.</small></span></label>
+            </div>
+            <div class="data-note"><svg><use href="#shield" /></svg><div><strong>사용자 데이터는 별도로 보관됩니다.</strong><code class="data-path">%LOCALAPPDATA%\hcom_gui</code></div></div>
+          </div>
+          <div id="progress" class="screen" data-view="progress" hidden>
+            <div class="eyebrow">설치 진행 중</div><h2>작업 공간을<br />준비하고 있습니다.</h2>
+            <p class="lead">설치가 완료될 때까지 잠시만 기다려 주세요.</p>
+            <div class="progress-block"><div class="progress-caption"><strong id="progressLabel">설치 파일 준비 중</strong><span id="progressPercent">0%</span></div><div class="progress-track" role="progressbar" aria-label="설치 진행률" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progressFill"></div></div></div>
+            <ol class="progress-tasks"><li data-task="0"><span></span>설치 파일 준비</li><li data-task="1"><span></span>앱 파일 설치</li><li data-task="2"><span></span>바로가기 및 시작 옵션 적용</li></ol>
+            <div class="install-destination"><span>설치 위치</span><code class="chosen-path"></code></div>
+          </div>
+          <div id="done" class="screen" data-view="done" hidden>
+            <div class="result-icon success"><svg><use href="#check" /></svg></div>
+            <div class="eyebrow">바로 시작할 수 있습니다</div><h2>준비가 끝났습니다.</h2>
+            <p class="lead">프로젝트를 등록하고,<br />첫 번째 대화를 시작해 보세요.</p>
+            <div class="result-summary"><div><span>설치된 앱</span><strong>hcom_gui <span class="version-label">v—</span></strong></div><div><span>설치 위치</span><code class="chosen-path"></code></div><div><span>사용자 데이터</span><strong>기존 데이터 유지</strong></div></div>
+          </div>
+          <div id="error" class="screen" data-view="error" hidden>
+            <div class="result-icon error-icon">!</div><div class="eyebrow">다시 시도할 수 있습니다</div><h2>설치를 마치지<br />못했습니다.</h2>
+            <p class="lead">선택한 경로에 파일을 쓸 수 없습니다.<br />설치 위치를 확인하고 다시 시도해 주세요.</p>
+            <div class="error-detail"><strong>설치 위치에 접근할 수 없습니다.</strong><code class="chosen-path"></code><p>다른 설치 위치를 선택하거나 해당 폴더의 접근 권한을 확인해 주세요.</p></div>
+            <button id="errorPathBtn" class="text-button" type="button">설치 위치 변경 <span aria-hidden="true">↗</span></button>
+          </div>
+          <div id="closed" class="screen closed-screen" data-view="closed" hidden><div class="eyebrow">미리보기</div><h2>설치창을 닫았습니다.</h2><p class="lead">아래 버튼으로 다시 확인할 수 있습니다.</p><button id="restartBtn" class="primary" type="button">다시 미리보기</button></div>
+          <footer class="setup-footer"><span id="footerHint" class="footer-hint">설치 준비가 되면 계속 진행하세요.</span><div class="footer-actions"><button id="backBtn" class="secondary" type="button" hidden>이전</button><button id="cancelBtn" class="secondary" type="button">취소</button><button id="nextBtn" class="primary" type="button"><span>설치 준비</span><svg><use href="#arrow" /></svg></button></div></footer>
+        </main>
+      </div>
+      <div id="cancelOverlay" class="dialog-overlay" hidden><div class="cancel-dialog" role="dialog" aria-modal="true" aria-labelledby="cancelTitle"><div class="eyebrow">잠시만요</div><h3 id="cancelTitle">설치 화면을 닫을까요?</h3><p>나중에 다시 설치를 시작할 수 있습니다.</p><div><button id="keepBtn" class="secondary" type="button">계속 진행</button><button id="confirmCancelBtn" class="primary" type="button">닫기</button></div></div></div>
+    </article>
+    <div class="preview-footnote"><p><span class="preview-dot"></span><strong>미리보기입니다.</strong> 실제 파일 설치·앱 실행·현재 앱 종료는 하지 않습니다.</p><p>‘변경’을 누르면 설치 경로를 직접 입력할 수 있습니다.</p></div>
+    <p id="previewStatus" class="preview-status" role="status" aria-live="polite"></p>
+  </div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

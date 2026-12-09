@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "build": "node scripts/build.ts",
     "dev:web": "node scripts/dev-web.ts",
+    "preview:installer": "node scripts/preview-installer.ts",
     "dist": "npm run build && electron-builder --win --x64 --publish never",
     "test": "node --test test/*.test.ts"
   },
