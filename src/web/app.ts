@@ -6335,7 +6335,7 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
       } else if (check.ok && upd?.note) {
         const noteSpan = document.createElement('span');
         noteSpan.className = 'cli-update-note';
-        noteSpan.textContent = upd.note;
+        noteSpan.textContent = t(upd.note);
         rightWrap.appendChild(noteSpan);
         if (upd.canSelfUpdate) {
           const updating = state.cliUpdatingKeys.has(key);
