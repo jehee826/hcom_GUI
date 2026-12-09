@@ -3,6 +3,7 @@
  * AI 프롬프트, 프로젝트명, 대화 내용, CLI 원문은 번역 대상에서 제외한다.
  */
 export const EN_DICTIONARY: Readonly<Record<string, string>> = {
+  '자동 업데이트 관리': 'Automatic updates',
   '사진·동영상 첨부': 'Attach photos or videos',
   '{name} 미리보기': 'Preview {name}',
   '{name} 첨부 삭제': 'Remove {name}',
