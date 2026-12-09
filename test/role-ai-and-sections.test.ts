@@ -8,6 +8,7 @@ import test from 'node:test';
 import { extractAgyToolCall, extractAgyToolCalls } from '../src/agy/index.ts';
 import { HcomAdapter, type CommandResult, type HcomEvent, type Participant, type ProjectScope, type TerminalState, type WorkerBinding } from '../src/hcom/index.ts';
 import { ProjectManager, type CodexClient, type HcomClient } from '../src/runtime/index.ts';
+import { buildRequestModeInstructions } from '../src/runtime/orchestrator-prompt.ts';
 import { startGuiServer } from '../src/server/index.ts';
 import { parseAgyUsagePayload, parseCodexUsagePayload } from '../src/server/usage.ts';
 import { ProjectStore } from '../src/store/index.ts';
@@ -229,8 +230,8 @@ test('역할별 AI 전환 시 프로젝트별 독립 설정·세션 ID 보존/�
     // Run turn on A (codex) and B (agy)
     const reqA1 = await manager.submitRequest(pidA, 'req-a1', 'hello A');
     const reqB1 = await manager.submitRequest(pidB, 'req-b1', 'hello B');
-    assert.equal(reqA1.finalText, '[Codex] hello A');
-    assert.equal(reqB1.finalText, '[Antigravity] hello B');
+    assert.equal(reqA1.finalText, '[Codex] ' + buildRequestModeInstructions('hello A') + '\n\nhello A');
+    assert.equal(reqB1.finalText, '[Antigravity] ' + buildRequestModeInstructions('hello B') + '\n\nhello B');
 
     const aCodexThread = manager.getProjectSnapshot(pidA).codex.threadId;
     const bAgyConv = manager.getProjectSnapshot(pidB).codex.threadId;
@@ -249,7 +250,7 @@ test('역할별 AI 전환 시 프로젝트별 독립 설정·세션 ID 보존/�
 
     // Second consecutive turn on agy must NOT repeat context handoff
     const reqA2b = await manager.submitRequest(pidA, 'req-a2b', 'agy second turn');
-    assert.equal(reqA2b.finalText, '[Antigravity] agy second turn');
+    assert.equal(reqA2b.finalText, '[Antigravity] ' + buildRequestModeInstructions('agy second turn') + '\n\nagy second turn');
 
     await manager.switchOrchestratorEngine(pidA, 'codex');
     assert.equal(manager.getProjectSnapshot(pidA).codex.threadId, aCodexThread);

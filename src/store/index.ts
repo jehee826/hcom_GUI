@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { AttachmentRecord } from '../attachments/index.ts';
 
 export type AiEngine = 'codex' | 'agy';
 export type CodexSessionStatus = 'stopped' | 'starting' | 'ready' | 'running' | 'needs_attention' | 'disconnected' | 'error';
@@ -138,6 +139,7 @@ export interface RequestRecord {
   readonly mode: RequestMode;
   readonly targetWorkerId: string | null;
   readonly prompt: string;
+  readonly attachments?: AttachmentRecord[];
   readonly status: RequestStatus;
   readonly round: number;
   readonly codexTurnId: string | null;
@@ -463,6 +465,7 @@ function mapRequest(row: Row): RequestRecord {
     mode: rawMode === 'direct_worker' ? 'direct_worker' : 'codex',
     targetWorkerId: asNullableString(row.target_worker_id),
     prompt: asString(row.prompt),
+    attachments: JSON.parse(asString(row.attachments_json) || '[]') as AttachmentRecord[],
     status: asString(row.status) as RequestStatus,
     round: row.round === undefined || row.round === null ? 0 : asNumber(row.round),
     codexTurnId: asNullableString(row.codex_turn_id),
@@ -718,6 +721,7 @@ export class ProjectStore {
     this.ensureColumn('requests', 'user_replies_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('requests', 'progress_summary_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('requests', 'file_changes_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('requests', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
 
     this.ensureColumn('delegations', 'round', 'INTEGER NOT NULL DEFAULT 1');
     this.ensureColumn('delegations', 'summary_text', 'TEXT');
@@ -1355,11 +1359,12 @@ export class ProjectStore {
     projectId: string;
     requestId: string;
     prompt: string;
+    attachments?: readonly AttachmentRecord[];
     mode?: RequestMode;
     targetWorkerId?: string | null;
   }): { request: RequestRecord; created: boolean } {
     if (!input.requestId.trim()) throw new Error('요청 ID(requestId)가 필요합니다.');
-    if (!input.prompt.trim()) throw new Error('요청 내용이 비어 있습니다.');
+    if (!input.prompt.trim() && !input.attachments?.length) throw new Error('요청 내용이 비어 있습니다.');
     return this.transaction(() => {
       if (!this.getProject(input.projectId)) throw new Error(`등록되지 않은 프로젝트입니다: ${input.projectId}`);
       const existing = this.db.prepare('SELECT * FROM requests WHERE project_id = ? AND request_id = ?').get(input.projectId, input.requestId) as Row | undefined;
@@ -1369,10 +1374,10 @@ export class ProjectStore {
         INSERT INTO requests (
           project_id, request_id, mode, target_worker_id, prompt, status, round,
           codex_turn_id, review_turn_id, pending_question, pending_question_options_json,
-          user_replies_json, final_text, error, created_at, updated_at
+          user_replies_json, final_text, error, created_at, updated_at, attachments_json
         )
-        VALUES (?, ?, ?, ?, ?, 'accepted', 0, NULL, NULL, NULL, '[]', '[]', NULL, NULL, ?, ?)
-      `).run(input.projectId, input.requestId, input.mode ?? 'codex', input.targetWorkerId ?? null, input.prompt, now, now);
+        VALUES (?, ?, ?, ?, ?, 'accepted', 0, NULL, NULL, NULL, '[]', '[]', NULL, NULL, ?, ?, ?)
+      `).run(input.projectId, input.requestId, input.mode ?? 'codex', input.targetWorkerId ?? null, input.prompt, now, now, JSON.stringify(input.attachments ?? []));
       return { request: this.getRequest(input.projectId, input.requestId)!, created: true };
     });
   }
@@ -1380,6 +1385,10 @@ export class ProjectStore {
   getRequest(projectId: string, requestId: string): RequestRecord | undefined {
     const row = this.db.prepare('SELECT * FROM requests WHERE project_id = ? AND request_id = ?').get(projectId, requestId) as Row | undefined;
     return row ? mapRequest(row) : undefined;
+  }
+
+  isAttachmentReferenced(projectId: string, attachmentId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM requests, json_each(requests.attachments_json) AS attachment WHERE requests.project_id = ? AND json_extract(attachment.value, '$.id') = ? LIMIT 1").get(projectId, attachmentId));
   }
 
   listRequests(projectId: string): RequestRecord[] {
