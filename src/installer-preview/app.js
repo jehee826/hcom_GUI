@@ -203,7 +203,6 @@
       $('#error .lead').textContent = '문제를 확인한 뒤 다시 시도해 주세요.';
       $('#error .error-detail strong').textContent = '설치를 완료하지 못했습니다.';
       $('#error .error-detail p').textContent = error.message;
-      announce(error.message);
     } finally {
       installing = false;
       $('#closeBtn').disabled = false;
