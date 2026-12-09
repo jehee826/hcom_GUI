@@ -156,6 +156,13 @@ export interface UpdateCodexSettingsInput {
   readonly sandboxMode?: StoredCodexSandboxMode;
 }
 
+export interface SideQuestionSettings {
+  readonly aiEngine?: AiEngine;
+  readonly model?: string | null;
+  readonly reasoningEffort?: string | null;
+  readonly serviceTier?: 'priority' | null;
+}
+
 export interface ProjectEventDelta {
   readonly project?: ProjectRecord;
   readonly codex?: CodexSessionRecord;
@@ -1775,15 +1782,22 @@ export class ProjectManager {
     projectId: string,
     question: string,
     history: ReadonlyArray<{ question: string; answer: string }> = [],
-  ): Promise<{ answer: string; engine: AiEngine; model: string | null }> {
+    settings: SideQuestionSettings = {},
+  ): Promise<{ answer: string; engine: AiEngine; model: string | null; reasoningEffort: string | null; serviceTier: 'priority' | null }> {
     const project = this.requireProject(projectId);
     const trimmed = question.trim();
     if (!trimmed) throw new Error('사이드 질문 내용이 비어 있습니다.');
 
     const codexRec = this.store.getCodexSession(projectId);
-    const engine: AiEngine = codexRec?.aiEngine ?? 'codex';
+    const engine: AiEngine = settings.aiEngine ?? codexRec?.aiEngine ?? 'codex';
     const cwd = codexRec?.cwd ?? project.rootPath;
-    const model = codexRec?.model ?? (engine === 'codex' ? this.options.model ?? null : null);
+    const sameEngine = engine === (codexRec?.aiEngine ?? 'codex');
+    const inheritedModel = sameEngine ? codexRec?.model ?? (engine === 'codex' ? this.options.model ?? null : null) : null;
+    const inheritedEffort = sameEngine ? codexRec?.reasoningEffort ?? (engine === 'codex' ? this.options.codexEffort ?? null : null) : null;
+    const model = settings.model !== undefined ? settings.model : inheritedModel;
+    const reasoningEffort = settings.reasoningEffort !== undefined ? settings.reasoningEffort : inheritedEffort;
+    const inheritedTier = sameEngine && (codexRec?.serviceTier === 'priority' || codexRec?.serviceTier === 'fast') ? 'priority' : null;
+    const serviceTier = engine === 'codex' ? (settings.serviceTier !== undefined ? settings.serviceTier : inheritedTier) : null;
 
     const clip = (text: string, max: number): string => {
       const normalized = text.replace(/\r\n/g, '\n').trim();
@@ -1834,8 +1848,8 @@ export class ProjectManager {
           command: this.agyCommand,
           cwd,
           settingsPath: btwSettingsPath,
-          model: codexRec?.model ?? undefined,
-          effort: codexRec?.reasoningEffort ?? undefined,
+          model: model ?? undefined,
+          effort: reasoningEffort ?? undefined,
           sandbox: 'read-only',
           env: this.options.env ?? process.env,
           hcomDir: project.hcomDir,
@@ -1845,9 +1859,9 @@ export class ProjectManager {
         client = await this.createCodex({
           command: this.options.codexCommand,
           cwd,
-          model: codexRec?.model ?? this.options.model,
-          effort: codexRec?.reasoningEffort ?? this.options.codexEffort,
-          serviceTier: codexRec?.serviceTier ?? undefined,
+          model: model ?? undefined,
+          effort: reasoningEffort ?? undefined,
+          serviceTier: serviceTier ?? undefined,
           sandbox: 'read-only',
           env: this.options.env ?? process.env,
           hcomDir: project.hcomDir,
@@ -1863,6 +1877,8 @@ export class ProjectManager {
         answer: (turn.finalText ?? '').trim() || '(응답 없음)',
         engine,
         model,
+        reasoningEffort,
+        serviceTier,
       };
     } finally {
       if (client) {
