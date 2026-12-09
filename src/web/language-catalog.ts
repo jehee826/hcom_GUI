@@ -272,7 +272,7 @@ export const EN_DICTIONARY: Readonly<Record<string, string>> = {
   '작업 완료 후 오케스트레이터 AI를 전환할 수 있습니다': 'You can switch the orchestrator AI after the current task finishes',
   '사이드 채팅으로 보낼 질문을 입력하세요': 'Enter a question for side chat',
   '코드 수정 없이 설계·계획을 세울 작업을 입력하세요': 'Enter a task to plan and design without editing files',
-  '워커 위임 없이 오케스트레이터가 빠르게 처리할 작업을 입력하세요': 'Enter a task for the orchestrator to handle quickly without delegating',
+  '이번 요청만 워커 위임 없이 처리할 작업을 입력하세요': 'Enter a task to handle without delegation for this request only',
   '바로 Enter(전체 Git diff 리뷰) 또는 집중 검토 조건 입력': 'Press Enter (full Git diff review) or enter focus criteria',
   '결과 검수 중': 'Reviewing results',
   '명령 승인 대기 중': 'Waiting for command approval',
