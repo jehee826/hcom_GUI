@@ -2794,7 +2794,7 @@ function buildCodexTimelinePanel(
       tm.textContent = shortTime(entry.ts);
       btn.append(main, tm);
       row.appendChild(btn);
-    } else if (detailText && detailText.length > 60) {
+    } else if (detailText && (detailText.length > 60 || entry.kind === 'commentary')) {
       const open = state.expandedCodexSubitems.has(subKey);
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -2890,8 +2890,9 @@ function tickLiveElapsedTimers(): void {
 
 function buildThinkingBox(req: RequestRecord): HTMLElement {
   const allEntries = getRequestProgressEntries(req);
-  // commentary(사용자에게 직접 안내하는 진행 문구)는 본문에 상시 표시하므로 접히는 내부 로그에서는 제외한다.
-  const entries = allEntries.filter(entry => entry.kind !== 'commentary');
+  // 최종 답변이 나오면 진행 안내를 본문 대신 작업 로그에 남긴다.
+  const hasFinalAnswer = Boolean(req.finalText?.trim()) && req.status !== 'waiting_user';
+  const entries = hasFinalAnswer ? allEntries : allEntries.filter(entry => entry.kind !== 'commentary');
   const isActive = ACTIVE_REQUEST_STATUSES.has(req.status);
   const isExpanded = state.expandedRequestLogs.has(req.requestId);
 
@@ -3170,9 +3171,10 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
   turn.className = 'assistant-turn';
   turn.appendChild(buildThinkingBox(req));
 
-  // 오케스트레이터의 사용자 안내 문구(commentary)는 로그가 닫혀 있어도 본문에 바로 표시한다.
+  // 최종 답변 전과 사용자 질문 대기 중에는 진행 안내를 본문에 표시한다.
+  const hasFinalAnswer = Boolean(req.finalText?.trim()) && req.status !== 'waiting_user';
   const commentaryEntries = getRequestProgressEntries(req).filter(e => e.kind === 'commentary');
-  if (commentaryEntries.length > 0) {
+  if (!hasFinalAnswer && commentaryEntries.length > 0) {
     const commentaryWrap = document.createElement('div');
     commentaryWrap.className = 'assistant-commentary';
     const seenTexts = new Set<string>();
