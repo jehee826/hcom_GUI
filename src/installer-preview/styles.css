@@ -165,6 +165,20 @@ code { font-family: "Cascadia Code", Consolas, monospace; }
 .preview-footnote strong { color: var(--ink); font-weight: 500; }
 .preview-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--secondary); margin: 0 6px 1px 0; }
 .preview-status { color: var(--secondary); min-height: 20px; font-size: 11px; margin: 10px 2px 0; }
+
+html[data-installer="true"] body { background: var(--paper); overflow: hidden; }
+html[data-installer="true"] .preview-heading,
+html[data-installer="true"] .preview-toolbar,
+html[data-installer="true"] .preview-footnote { display: none; }
+html[data-installer="true"] .preview-shell { max-width: none; padding: 0; }
+html[data-installer="true"] .installer-window { height: 100vh; border: 0; border-radius: 0; box-shadow: none; }
+html[data-installer="true"] .window-layout { min-height: calc(100vh - 43px); }
+html[data-installer="true"] .titlebar { -webkit-app-region: drag; }
+html[data-installer="true"] .titlebar button { -webkit-app-region: no-drag; }
+html[data-installer="true"] .setup-footer { margin-top: auto; }
+html[data-installer="true"] .preview-status { position: fixed; bottom: 10px; left: 25px; right: 25px; z-index: 4; pointer-events: none; white-space: pre-line; }
+.progress-track.is-indeterminate #progressFill { width: 35% !important; animation: install-indeterminate 1.7s ease-in-out infinite; }
+@keyframes install-indeterminate { from { transform: translateX(-120%); } to { transform: translateX(400%); } }
 .dialog-overlay { position: absolute; inset: 43px 0 0; background: #0005; display: grid; place-items: center; padding: 25px; backdrop-filter: blur(4px); z-index: 2; }
 .cancel-dialog { width: 100%; max-width: 345px; border: 1px solid var(--border); background: var(--paper); padding: 28px; border-radius: 15px; box-shadow: var(--shadow); }
 .cancel-dialog h3 { font-size: 21px; letter-spacing: -.7px; margin: 0; }
