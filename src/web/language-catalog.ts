@@ -3,6 +3,9 @@
  * AI 프롬프트, 프로젝트명, 대화 내용, CLI 원문은 번역 대상에서 제외한다.
  */
 export const EN_DICTIONARY: Readonly<Record<string, string>> = {
+  '탐색기에서 파일 위치 열기': 'Show file in Explorer',
+  '파일 위치 열기는 데스크톱 앱에서 지원합니다.': 'Showing a file in Explorer is available in the desktop app.',
+  '파일 위치를 열 수 없습니다.': 'Could not show the file in Explorer.',
   '사이드 채팅 AI': 'Side chat AI',
   '사이드 채팅 모델 및 추론 강도': 'Side chat model and reasoning effort',
   '이 사이드 채팅에만 적용됩니다.': 'Applies to this side chat only.',
