@@ -20,12 +20,12 @@
   };
 
   function renderProgress() {
+    $('.installer-window').dataset.previewPaused = String(paused || !overlay.hidden);
     $('#progressPercent').textContent = percent + '%';
     $('#progressFill').style.width = percent + '%';
     $('.progress-track').setAttribute('aria-valuenow', String(percent));
     const phase = percent < 28 ? 0 : percent < 80 ? 1 : 2;
-    const labels = ['설치 파일 준비 중', '앱 파일 설치 중', '시작 옵션 적용 중'];
-    $('#progressLabel').textContent = paused ? '미리보기를 일시 정지했습니다' : labels[phase];
+    $('#progressLabel').textContent = paused ? '일시 정지 중' : '설치 중…';
     $$('[data-task]').forEach((node, index) => {
       node.classList.toggle('active', index === phase);
       node.classList.toggle('passed', index < phase);
@@ -48,6 +48,7 @@
 
   function dismissDialog(restoreFocus = true) {
     overlay.hidden = true;
+    $('.installer-window').dataset.previewPaused = String(paused);
     $('.window-layout').inert = false;
     $('.titlebar').inert = false;
     $('.preview-toolbar').inert = false;
@@ -60,6 +61,8 @@
     dismissDialog(false);
     screen = name;
     paused = false;
+    $('.installer-window').dataset.currentScreen = name;
+    $('.installer-window').dataset.previewPaused = 'false';
     announce('');
     $$('[data-view]').forEach(node => { node.hidden = node.dataset.view !== name; });
     $$('[data-screen]').forEach(node => {
@@ -121,6 +124,7 @@
     resumeAfterDialog = screen === 'progress' && !paused;
     stopTimer();
     overlay.hidden = false;
+    $('.installer-window').dataset.previewPaused = 'true';
     $('.window-layout').inert = true;
     $('.titlebar').inert = true;
     $('.preview-toolbar').inert = true;

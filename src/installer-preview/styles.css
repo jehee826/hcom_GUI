@@ -167,6 +167,41 @@ code { font-family: "Cascadia Code", Consolas, monospace; }
 .cancel-dialog > div:last-child { display: flex; justify-content: flex-end; gap: 8px; }
 @keyframes reveal { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes pulse { 50% { opacity: .5; } }
+/* 진행 화면 전용: 브랜드 패널 없이 넓은 단일 화면 + 떠다니는 옅은 점 배경 */
+.install-brand { display: none; }
+.installer-window[data-current-screen="progress"] { --dot-far: #7c7c8a26; --dot-near: #6e6e7e30; }
+html[data-theme="dark"] .installer-window[data-current-screen="progress"] { --dot-far: #c4c8d41c; --dot-near: #c4c8d426; }
+.installer-window[data-current-screen="progress"] .window-layout { position: relative; isolation: isolate; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr); background: var(--paper); }
+.installer-window[data-current-screen="progress"] .window-layout::before,
+.installer-window[data-current-screen="progress"] .window-layout::after { content: ""; position: absolute; inset: -200px; z-index: 0; pointer-events: none; will-change: transform; }
+.installer-window[data-current-screen="progress"] .window-layout::before {
+  background-image: radial-gradient(circle at 18px 24px, var(--dot-far) 1.6px, transparent 2.4px), radial-gradient(circle at 70px 88px, var(--dot-far) 1.4px, transparent 2.2px), radial-gradient(circle at 104px 40px, var(--dot-far) 1.8px, transparent 2.6px);
+  background-size: 120px 120px;
+  animation: installer-drift-far 64s linear infinite;
+}
+.installer-window[data-current-screen="progress"] .window-layout::after {
+  background-image: radial-gradient(circle at 30px 46px, var(--dot-near) 2.4px, transparent 3.2px), radial-gradient(circle at 120px 130px, var(--dot-near) 2px, transparent 2.8px), radial-gradient(circle at 150px 28px, var(--dot-near) 2.8px, transparent 3.6px), radial-gradient(circle at 66px 160px, var(--dot-near) 2.2px, transparent 3px);
+  background-size: 180px 180px;
+  animation: installer-drift-near 38s linear infinite;
+}
+.installer-window[data-preview-paused="true"][data-current-screen="progress"] .window-layout::before,
+.installer-window[data-preview-paused="true"][data-current-screen="progress"] .window-layout::after { animation-play-state: paused; }
+.installer-window[data-current-screen="progress"] .brand-panel { display: none; }
+.installer-window[data-current-screen="progress"] .setup-main { position: relative; z-index: 1; padding: 0; }
+.installer-window[data-current-screen="progress"] .setup-footer { display: none; }
+#progress[data-view="progress"] { display: flex; flex-direction: column; align-items: center; padding: 0 8% 52px; }
+#progress[data-view="progress"] .eyebrow, #progress[data-view="progress"] .lead, #progress[data-view="progress"] .progress-tasks, #progress[data-view="progress"] .install-destination { display: none; }
+#progress[data-view="progress"] h2 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.installer-window[data-current-screen="progress"] .install-brand { display: flex; flex-direction: column; align-items: center; gap: 16px; margin-top: clamp(48px, 11vh, 92px); text-align: center; }
+.installer-window[data-current-screen="progress"] .install-brand img { width: 104px; height: 104px; border-radius: 24px; box-shadow: 0 10px 30px #1a1a2420, 0 2px 6px #1a1a2410; }
+.installer-window[data-current-screen="progress"] .install-brand strong { font-size: 21px; letter-spacing: -.7px; font-weight: 650; }
+#progress[data-view="progress"] .progress-block { width: 100%; margin-top: auto; padding-top: 40px; }
+#progress[data-view="progress"] .progress-caption { justify-content: flex-end; gap: 9px; margin-bottom: 11px; }
+#progress[data-view="progress"] .progress-caption strong { font-size: 13px; font-weight: 500; }
+#progress[data-view="progress"] .progress-caption > span { font-size: 11.5px; font-weight: 500; letter-spacing: 0; color: var(--secondary); }
+#progress[data-view="progress"] .progress-track { height: 3px; background: var(--border); }
+@keyframes installer-drift-far { from { transform: translate3d(0, 0, 0); } to { transform: translate3d(120px, -120px, 0); } }
+@keyframes installer-drift-near { from { transform: translate3d(0, 0, 0); } to { transform: translate3d(-180px, -180px, 0); } }
 @media (max-width: 820px) {
   .preview-shell { padding: 24px 16px; }
   .window-layout { grid-template-columns: 195px minmax(0, 1fr); }
@@ -198,4 +233,6 @@ code { font-family: "Cascadia Code", Consolas, monospace; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
+  .installer-window[data-current-screen="progress"] .window-layout::before,
+  .installer-window[data-current-screen="progress"] .window-layout::after { transform: none; will-change: auto; }
 }
