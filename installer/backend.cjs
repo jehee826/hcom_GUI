@@ -11,7 +11,8 @@ async function command(file, args, options = {}) {
   return exec(file, args, { windowsHide: true, maxBuffer: 4 * 1024 * 1024, ...options });
 }
 async function powershell(script, env = {}) {
-  return command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { env: { ...process.env, ...env } });
+  const source = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " + script;
+  return command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')], { env: { ...process.env, ...env } });
 }
 async function exists(file) { return fs.stat(file).then(() => true, () => false); }
 function contains(parent, target) {
@@ -19,10 +20,12 @@ function contains(parent, target) {
   return !relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
 }
 async function regValue(key, name) {
-  try {
-    const { stdout } = await command('reg.exe', ['query', key, '/v', name, '/reg:64']);
-    return stdout.split(/\r?\n/).map(line => line.match(/^\s*\S+\s+REG_\w+\s+(.+?)\s*$/)?.[1]).find(Boolean) || null;
-  } catch (error) { if (error.code === 1) return null; throw error; }
+  // reg.exe의 콘솔 코드 페이지로 한국어 설치 경로가 손상되지 않도록 UTF-8로 읽는다.
+  const { stdout } = await powershell(
+    "$ErrorActionPreference='Stop'; $hive=if($env:HCOM_SETUP_KEY.StartsWith('HKCU\\')){[Microsoft.Win32.RegistryHive]::CurrentUser}else{[Microsoft.Win32.RegistryHive]::LocalMachine}; $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,[Microsoft.Win32.RegistryView]::Registry64); try { $key=$base.OpenSubKey($env:HCOM_SETUP_KEY.Substring(5)); if($key){try{[Console]::Write([string]$key.GetValue($env:HCOM_SETUP_VALUE))}finally{$key.Dispose()}} } finally{$base.Dispose()}",
+    { HCOM_SETUP_KEY: key, HCOM_SETUP_VALUE: name },
+  );
+  return stdout.trim() || null;
 }
 async function hashFile(file) {
   const hash = createHash('sha256');
