@@ -12,6 +12,7 @@
   let resumeAfterDialog = false;
   let previousFocus = null;
   let configReady = false;
+  let operation = 'install';
 
   const announce = message => { $('#previewStatus').textContent = message; };
   const stopTimer = () => { clearInterval(timer); timer = null; };
@@ -19,13 +20,47 @@
     $$('.chosen-path').forEach(node => { node.textContent = pathInput.value.trim(); });
   };
 
+  function applyOperationCopy() {
+    const updating = operation === 'update';
+    const action = updating ? '업데이트' : '설치';
+    const copy = {
+      windowTitle: 'hcom_gui ' + action,
+      optionsTab: action + ' 옵션',
+      firstStep: action + ' 준비',
+      lastStep: action + ' 및 시작',
+      welcomeEyebrow: updating ? '작업 공간의 새로운 버전' : '프로젝트의 새로운 시작',
+      welcomeTitle: updating ? '작업 공간을\n업데이트하세요.' : '새로운 작업 공간을\n준비하세요.',
+      optionsTitle: action + ' 환경을\n확인해 주세요.',
+      optionsLead: '앱을 ' + action + '할 위치와 시작 옵션을 선택하세요.',
+      launchTitle: action + ' 후 hcom_gui 실행',
+      launchNote: action + '가 끝나면 바로 작업을 시작합니다.',
+      progressEyebrow: action + ' 진행 중',
+      progressTitle: updating ? '작업 공간을\n업데이트하고 있습니다.' : '작업 공간을\n준비하고 있습니다.',
+      progressLead: action + '가 완료될 때까지 잠시만 기다려 주세요.',
+      doneTitle: updating ? '업데이트가 끝났습니다.' : '준비가 끝났습니다.',
+      doneLead: updating ? '업데이트를 마쳤습니다.\n이어서 프로젝트 작업을 시작하세요.' : '프로젝트를 등록하고,\n첫 번째 대화를 시작해 보세요.',
+      errorTitle: action + '를 마치지\n못했습니다.',
+      closedTitle: action + ' 창을 닫았습니다.',
+      cancelTitle: action + ' 화면을 닫을까요?',
+      cancelNote: '나중에 다시 ' + action + '를 시작할 수 있습니다.',
+    };
+    $$('[data-copy]').forEach(node => { node.textContent = copy[node.dataset.copy]; });
+    $$('[data-operation]').forEach(button => {
+      button.setAttribute('aria-pressed', String(button.dataset.operation === operation));
+    });
+    $('.installer-window').setAttribute('aria-label', 'hcom_gui ' + action + '창 시안');
+    $('#closeBtn').setAttribute('aria-label', action + '창 닫기');
+    $('.setup-steps').setAttribute('aria-label', action + ' 단계');
+    $('.progress-track').setAttribute('aria-label', action + ' 진행률');
+  }
+
   function renderProgress() {
     $('.installer-window').dataset.previewPaused = String(paused || !overlay.hidden);
     $('#progressPercent').textContent = percent + '%';
     $('#progressFill').style.width = percent + '%';
     $('.progress-track').setAttribute('aria-valuenow', String(percent));
     const phase = percent < 28 ? 0 : percent < 80 ? 1 : 2;
-    $('#progressLabel').textContent = paused ? '일시 정지 중' : '설치 중…';
+    $('#progressLabel').textContent = paused ? '일시 정지 중' : (operation === 'update' ? '업데이트 중…' : '설치 중…');
     $$('[data-task]').forEach((node, index) => {
       node.classList.toggle('active', index === phase);
       node.classList.toggle('passed', index < phase);
@@ -53,6 +88,8 @@
     $('.titlebar').inert = false;
     $('.preview-toolbar').inert = false;
     $('.preview-heading').inert = false;
+    const operationControl = $('.preview-operation');
+    if (operationControl) operationControl.inert = false;
     if (restoreFocus && previousFocus instanceof HTMLElement) previousFocus.focus();
   }
 
@@ -75,11 +112,12 @@
       if (index === step && name !== 'closed') node.setAttribute('aria-current', 'step');
       else node.removeAttribute('aria-current');
     });
+    const action = operation === 'update' ? '업데이트' : '설치';
     const captions = {
-      welcome: ['설치 준비', '설치 준비가 되면 계속 진행하세요.'],
-      options: ['설치 시작', '설치 위치와 시작 옵션을 확인해 주세요.'],
-      progress: ['설치 중…', '설치 과정을 재현하는 중입니다.'],
-      done: [$('#launchAfter').checked ? 'hcom_gui 시작' : '닫기', '프로젝트와 대화 데이터는 유지됩니다.'],
+      welcome: [action + ' 준비', action + ' 준비가 되면 계속 진행하세요.'],
+      options: [action + ' 시작', ''],
+      progress: [action + ' 중…', action + ' 과정을 재현하는 중입니다.'],
+      done: [$('#launchAfter').checked ? 'hcom_gui 시작' : '닫기', ''],
       error: ['다시 시도', '문제를 확인하고 다시 진행하세요.'],
       closed: ['', ''],
     };
@@ -129,6 +167,8 @@
     $('.titlebar').inert = true;
     $('.preview-toolbar').inert = true;
     $('.preview-heading').inert = true;
+    const operationControl = $('.preview-operation');
+    if (operationControl) operationControl.inert = true;
     $('#keepBtn').focus();
   }
 
@@ -139,6 +179,14 @@
 
   $$('[data-screen]').forEach(button => {
     button.addEventListener('click', () => showScreen(button.dataset.screen));
+  });
+  $$('[data-operation]').forEach(button => {
+    button.addEventListener('click', () => {
+      if (operation === button.dataset.operation) return;
+      operation = button.dataset.operation;
+      applyOperationCopy();
+      showScreen('welcome');
+    });
   });
   nextButton.addEventListener('click', () => {
     if (screen === 'welcome') showScreen('options');
@@ -156,7 +204,7 @@
       showScreen('closed');
       announce(launch
         ? '실행 버튼 동작을 확인했습니다. 미리보기이므로 실제 앱은 실행하지 않았습니다.'
-        : '설치 완료 후 닫기 동작을 확인했습니다. 실제 설치는 하지 않았습니다.');
+        : (operation === 'update' ? '업데이트' : '설치') + ' 완료 후 닫기 동작을 확인했습니다. 실제 파일은 변경하지 않았습니다.');
     }
   });
   $('#backBtn').addEventListener('click', () => showScreen(screen === 'options' ? 'welcome' : 'options'));
@@ -214,6 +262,7 @@
     }
   });
 
+  applyOperationCopy();
   showScreen('welcome');
   fetch('/api/preview-config')
     .then(response => {

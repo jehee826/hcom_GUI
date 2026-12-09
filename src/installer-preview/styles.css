@@ -50,6 +50,10 @@ h1 { font-size: 22px; letter-spacing: -.6px; margin: 0; font-weight: 650; }
 h1 span { font-size: 15px; font-weight: 400; color: var(--secondary); margin-left: 13px; }
 .theme-button { border: 1px solid var(--border); border-radius: 9px; padding: 8px 12px; background: var(--paper); color: var(--ink); font-size: 12px; }
 .preview-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 16px; }
+.preview-operation { display: flex; gap: 3px; padding: 4px; border: 1px solid var(--border); border-radius: 11px; background: var(--rail); }
+.preview-operation button { border: 0; color: var(--secondary); background: transparent; border-radius: 7px; font-size: 12px; padding: 7px 12px; white-space: nowrap; }
+.preview-operation button[aria-pressed="true"] { background: var(--button); color: var(--button-text); font-weight: 600; }
+[data-copy] { white-space: pre-line; }
 .stage-tabs { display: flex; gap: 3px; padding: 4px; border: 1px solid var(--border); border-radius: 11px; background: var(--rail); }
 .stage-tabs button { border: 0; color: var(--secondary); background: transparent; border-radius: 7px; font-size: 12px; padding: 7px 13px; white-space: nowrap; }
 .stage-tabs button[aria-pressed="true"] { background: var(--paper); color: var(--ink); box-shadow: 0 1px 4px #0001; font-weight: 600; }
@@ -97,6 +101,7 @@ h2 { font-size: 31px; line-height: 1.37; letter-spacing: -1.4px; font-weight: 65
 .quiet-note svg { width: 17px; height: 17px; color: var(--secondary); }
 .quiet-note p { margin: 0; color: var(--secondary); font-size: 10.5px; line-height: 1.7; }
 .quiet-note strong { color: var(--ink); font-weight: 500; }
+#done .quiet-note { margin-top: 18px; }
 .setup-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-top: 1px solid var(--border); margin-top: 26px; padding: 20px 0 23px; }
 .footer-hint { color: var(--muted); font-size: 10px; line-height: 1.6; max-width: 155px; }
 .footer-actions { display: flex; gap: 7px; margin-left: auto; }
