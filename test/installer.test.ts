@@ -28,7 +28,7 @@ test('업데이트 중 실패하면 앱 파일·등록 정보·바로가기와 �
   const guid = randomUUID();
   const installKey = 'HKCU\\Software\\' + guid;
   const uninstallKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\' + guid;
-  const target = join(root, 'app');
+  const target = join(root, '설치 앱');
   await mkdir(target); await mkdir(join(root, 'desktop')); await mkdir(join(root, 'start'));
   await mkdir(join(root, 'data')); await writeFile(join(root, 'data', 'state.sqlite'), 'keep-user-data');
   const payload = join(root, 'payload.exe'); await writeFile(payload, 'fixture');
