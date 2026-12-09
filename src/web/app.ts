@@ -2392,7 +2392,7 @@ function renderHeaderAndComposer(): void {
   const modePlaceholders: Record<'btw' | 'plan' | 'fast' | 'review', string> = {
     btw: t('사이드 채팅으로 보낼 질문을 입력하세요'),
     plan: t('코드 수정 없이 설계·계획을 세울 작업을 입력하세요'),
-    fast: t('워커 위임 없이 오케스트레이터가 빠르게 처리할 작업을 입력하세요'),
+    fast: t('이번 요청만 워커 위임 없이 처리할 작업을 입력하세요'),
     review: t('바로 Enter(전체 Git diff 리뷰) 또는 집중 검토 조건 입력'),
   };
   input.placeholder = state.composerModeChip
@@ -6932,7 +6932,7 @@ async function handleSendPrompt(): Promise<void> {
     prompt = `[모드: /plan — 파일 수정·명령 실행·워커 위임 없이 현재 코드를 분석해 설계안, 수정 대상 파일, 워커 분배 계획만 먼저 제시하세요.]\n\n${prompt}`;
   } else if (activeMode === 'fast') {
     setComposerModeChip(null);
-    prompt = `[모드: /fast — 워커 위임(delegate_work) 없이 오케스트레이터가 직접 가장 빠르고 간결하게 처리하세요.]\n\n${prompt}`;
+    prompt = `[모드: /fast — 이번 사용자 요청 1회에만 워커 위임(delegate_work) 없이 오케스트레이터가 직접 빠르고 간결하게 처리하세요. 이 모드는 다음 새 사용자 요청에는 적용하지 않습니다.]\n\n${prompt}`;
   } else if (activeMode === 'review') {
     setComposerModeChip(null);
     prompt = prompt
@@ -6953,7 +6953,7 @@ async function handleSendPrompt(): Promise<void> {
     }
     const fastMatch = prompt.match(/^\/fast\s+([\s\S]+)$/i);
     if (fastMatch) {
-      prompt = `[모드: /fast — 워커 위임(delegate_work) 없이 오케스트레이터가 직접 가장 빠르고 간결하게 처리하세요.]\n\n${fastMatch[1]!.trim()}`;
+      prompt = `[모드: /fast — 이번 사용자 요청 1회에만 워커 위임(delegate_work) 없이 오케스트레이터가 직접 빠르고 간결하게 처리하세요. 이 모드는 다음 새 사용자 요청에는 적용하지 않습니다.]\n\n${fastMatch[1]!.trim()}`;
     }
     const reviewArgMatch = prompt.match(/^\/review(?:\s+([\s\S]+))?$/i);
     if (reviewArgMatch) {

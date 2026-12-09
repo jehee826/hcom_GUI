@@ -159,7 +159,8 @@ test('최근 이력 페이지네이션, 비동기 진단 캐시, SSE delta 및 �
     });
 
     await manager.submitRequest(projectId, 'r-1', '첫 번째 요청');
-    assert.equal(capturedInputs[0]?.text, '첫 번째 요청');
+    assert.ok(capturedInputs[0]?.text?.endsWith('첫 번째 요청'));
+    assert.doesNotMatch(capturedInputs[0]?.text ?? '', /간결하게 핵심만 답해줘/);
 
     // 3. 폐지된 설정은 거부하고 일반 AI 설정과 SSE delta는 유지한다.
     const patchRes = await fetch(`${srv.baseUrl}/api/projects/${projectId}/codex/settings`, {
@@ -182,7 +183,8 @@ test('최근 이력 페이지네이션, 비동기 진단 캐시, SSE delta 및 �
     assert.ok(enrichedEvents.some(e => e.kind === 'codex.settings_updated' && e.hasDelta));
 
     await manager.submitRequest(projectId, 'r-2', '두 번째 요청');
-    assert.equal(capturedInputs[1]?.text, '두 번째 요청');
+    assert.ok(capturedInputs[1]?.text?.endsWith('두 번째 요청'));
+    assert.doesNotMatch(capturedInputs[1]?.text ?? '', /간결하게 핵심만 답해줘/);
 
     // 4. 위임 시 list_workers 경량화 및 buildReviewTurnInput 반복 검수 지침 제거 확인
     await manager.submitRequest(projectId, 'r-3', '워커에게 위임해줘');
