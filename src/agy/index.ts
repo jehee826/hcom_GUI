@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { isAbsolute, win32 } from 'node:path';
+import { dirname, isAbsolute, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { CodexSandboxMode, DynamicTool, Progress, ToolOutput, ToolResult, TurnResult } from '../codex/index.ts';
+import type { CodexSandboxMode, DynamicTool, Progress, TurnInput, ToolResult, TurnResult } from '../codex/index.ts';
 import { sessionEnvironment } from '../session-env.ts';
 import { killProcessTree } from '../process-tree.ts';
 
@@ -157,7 +157,7 @@ export class AgyOrchestratorSession {
     return !this.closed;
   }
 
-  async runTurn(input: { text: string } | { toolOutput: ToolOutput }, signal?: AbortSignal): Promise<TurnResult> {
+  async runTurn(input: TurnInput, signal?: AbortSignal): Promise<TurnResult> {
     if (this.closed) throw new Error('세션이 이미 종료되었습니다.');
     if (!this.threadId) throw new Error('세션을 먼저 시작하거나 재개해야 합니다.');
     if (this.activeChild) throw new Error('이미 진행 중인 턴이 있습니다.');
@@ -173,6 +173,9 @@ export class AgyOrchestratorSession {
       const header = !this.protocolSent ? this.buildToolHeader() : '';
       prompt = header ? `${header}${text}` : text;
       this.protocolSent = true;
+      if (input.images?.length) {
+        prompt += '\n\n[첨부 이미지 경로]\n' + JSON.stringify(input.images) + '\n이미지 보기 도구로 위 파일들을 확인한 뒤 답변하세요.';
+      }
     } else {
       prompt = [
         `[도구 실행 결과: ${input.toolOutput.name}]`,
@@ -186,7 +189,7 @@ export class AgyOrchestratorSession {
     let currentPrompt = prompt;
     for (let hop = 0; hop <= maxToolHops; hop++) {
       if (signal?.aborted) throw new Error('사용자 요청에 의해 취소되었습니다.');
-      const exec = await this.executeSinglePrint(currentPrompt, turnId, signal);
+      const exec = await this.executeSinglePrint(currentPrompt, turnId, signal, 'text' in input ? input.images : undefined);
       if (exec.conversationId) {
         this.threadId = exec.conversationId;
       }
@@ -262,7 +265,7 @@ export class AgyOrchestratorSession {
     };
   }
 
-  private buildCliArgs(prompt: string): string[] {
+  private buildCliArgs(prompt: string, images: readonly string[] = []): string[] {
     const args: string[] = ['--output-format', 'stream-json'];
     if (this.options.settingsPath) {
       args.push('--settings', this.options.settingsPath);
@@ -283,11 +286,12 @@ export class AgyOrchestratorSession {
     if (this.threadId && !isPendingAgyThreadId(this.threadId)) {
       args.push('--conversation', this.threadId);
     }
+    for (const dir of new Set(images.map(path => dirname(path)))) args.push('--add-dir', dir);
     args.push('--print', prompt);
     return args;
   }
 
-  private executeSinglePrint(prompt: string, turnId: string, signal?: AbortSignal): Promise<{
+  private executeSinglePrint(prompt: string, turnId: string, signal?: AbortSignal, images: readonly string[] = []): Promise<{
     conversationId?: string;
     status: string;
     response: string;
@@ -298,7 +302,7 @@ export class AgyOrchestratorSession {
         reject(new Error('사용자 요청에 의해 취소되었습니다.'));
         return;
       }
-      const args = this.buildCliArgs(prompt);
+      const args = this.buildCliArgs(prompt, images);
       const env = sessionEnvironment(this.options.env, this.options.hcomDir);
       const child = spawn(this.options.command, args, {
         cwd: this.options.cwd,

@@ -29,6 +29,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
   if (m.params.toolOutput && (m.params.input.length || m.params.toolOutput.name !== 'worker')) throw Error('invalid output');
   const id = 'turn-' + ++turn;
   turnInput = m.params.input[0]?.text;
+  if (turnInput === 'image input' && (m.params.input[1]?.type !== 'localImage' || m.params.input[1]?.path !== '/tmp/attached.png')) throw Error('missing local image input');
   const event = (method, params) => send({method,params:{threadId:'thread-1',turnId:id,...params}});
   event('item/completed',{item:{type:'agentMessage',phase:'commentary',text:'중간'}});
   event('item/completed',{item:{type:'agentMessage',phase:'final_answer',text:'다른 턴'},turnId:'other'});
@@ -75,6 +76,14 @@ test('저장한 스레드를 정확히 재개한다', async () => {
   const session = await connect();
   try { assert.equal(await session.resumeThread('thread-1'), 'thread-1'); }
   finally { await session.close(); }
+});
+
+test('이미지 첨부를 App Server localImage 입력으로 전달한다', async () => {
+  const session = await connect();
+  try {
+    await session.startThread();
+    assert.equal((await session.runTurn({ text: 'image input', images: ['/tmp/attached.png'] })).status, 'completed');
+  } finally { await session.close(); }
 });
 
 test('스레드 시작이 진행 중이면 같은 연결에서 두 번째 시작이나 재개를 거절한다', async () => {

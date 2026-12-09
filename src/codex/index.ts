@@ -9,6 +9,7 @@ type RpcId = string | number;
 export type DynamicTool = { type: 'function'; name: string; description: string; inputSchema: JsonObject; deferLoading?: boolean };
 export type ToolResult = { contentItems: Array<{ type: 'inputText'; text: string }>; success: boolean };
 export type ToolOutput = { name: string; namespace?: string | null; output: string };
+export type TurnInput = { text: string; images?: readonly string[] } | { toolOutput: ToolOutput };
 export type Progress = { method: string; params: JsonObject };
 export type TurnResult = {
   threadId: string; turnId: string;
@@ -133,7 +134,7 @@ export class CodexSession {
       this.bindingThread = false;
     }
   }
-  async runTurn(input: { text: string } | { toolOutput: ToolOutput }, signal?: AbortSignal): Promise<TurnResult> {
+  async runTurn(input: TurnInput, signal?: AbortSignal): Promise<TurnResult> {
     const threadId = this.threadId;
     if (!threadId) throw new Error('스레드를 먼저 연결해야 합니다.');
     if (!this.isAlive()) throw new Error('App Server 연결이 닫혔습니다.');
@@ -179,7 +180,7 @@ export class CodexSession {
         ...(this.currentModel ? { model: this.currentModel } : {}),
         ...(this.currentEffort ? { effort: this.currentEffort } : {}),
         ...this.serviceTierParam(),
-        ...('text' in input ? { input: [{ type: 'text', text: input.text }] } : { input: [], toolOutput: input.toolOutput }),
+        ...('text' in input ? { input: [{ type: 'text', text: input.text }, ...(input.images ?? []).map(path => ({ type: 'localImage', path }))] } : { input: [], toolOutput: input.toolOutput }),
       }));
       const turnId = obj(result.turn).id;
       if (!nonempty(turnId)) throw new Error('턴 ID가 없습니다.');
