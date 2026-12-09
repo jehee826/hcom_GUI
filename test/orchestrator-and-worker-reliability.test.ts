@@ -146,7 +146,8 @@ test('오케스트레이터 세션 생성 시 developerInstructions가 오케스
     const snap = manager.registerProject(repoDir, { name: 'OrchSpecProj' });
     const req = await manager.submitRequest(snap.project.projectId, 'req-orch-1', '간단 게시판 만들어줘');
     assert.equal(req.status, 'completed');
-    assert.equal(capturedFirstPrompt, '간단 게시판 만들어줘');
+    assert.ok(capturedFirstPrompt.endsWith('간단 게시판 만들어줘'));
+    assert.equal(req.prompt, '간단 게시판 만들어줘');
     assert.ok(capturedSessionOptions?.developerInstructions);
     assert.match(capturedSessionOptions.developerInstructions, /최종 책임 오케스트레이터/);
     assert.match(capturedSessionOptions.developerInstructions, /OrchSpecProj/);

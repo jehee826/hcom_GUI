@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
@@ -6,6 +7,7 @@ import type { CodexSandboxMode } from '../src/codex/index.ts';
 import { ProjectManager } from '../src/runtime/index.ts';
 import { startGuiServer, type GuiServerHandle } from '../src/server/index.ts';
 import { defaultCodexCandidates, resolveExecutable } from '../src/server/diagnostics.ts';
+import { resolveLocalFileTarget } from './local-file.ts';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = resolve(CURRENT_DIR, '..');
@@ -167,6 +169,17 @@ async function startApp(): Promise<void> {
     version: app.getVersion(),
     dataDir,
   }));
+
+  ipcMain.handle('hcomGui:revealLocalFile', async (_event, reference: unknown) => {
+    try {
+      const path = resolveLocalFileTarget(reference);
+      await lstat(path);
+      shell.showItemInFolder(path);
+      return {};
+    } catch {
+      return { error: '파일 위치를 열 수 없습니다. 경로와 파일 존재 여부를 확인해 주세요.' };
+    }
+  });
 
   ipcMain.handle('hcomGui:pickFolder', async () => {
     const browser = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;

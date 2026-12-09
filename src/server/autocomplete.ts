@@ -23,7 +23,7 @@ export interface ProjectFileItem {
 const BUILTIN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
   { name: 'btw', description: '메인 대화와 분리된 사이드 채팅 질문 (/btw <질문>)', source: 'builtin' },
   { name: 'plan', description: '코드 수정 없이 설계·작업 계획·분배안만 먼저 수립', source: 'builtin' },
-  { name: 'fast', description: '워커 위임 없이 오케스트레이터 단독으로 빠르게 처리', source: 'builtin' },
+  { name: 'fast', description: '이번 요청만 워커 위임 없이 오케스트레이터 단독으로 빠르게 처리', source: 'builtin' },
   { name: 'review', description: '현재 작업트리 변경 사항(git diff) 코드 리뷰 요청', source: 'builtin' },
   { name: 'compact', description: '현재 대화 맥락을 핵심 요약으로 압축해 새 세션으로 인계', source: 'builtin' },
   { name: 'model', description: '모델 및 추론 강도 선택 열기', source: 'builtin' },

@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { canonicalizePath } from '../projects/git.ts';
-import type { EnrichedProjectEvent, ProjectManager } from '../runtime/index.ts';
+import type { EnrichedProjectEvent, ProjectManager, SideQuestionSettings } from '../runtime/index.ts';
 import type { AiEngine, StoredCodexSandboxMode, WorkerPermissionMode } from '../store/index.ts';
 import { createDiagnosticsLoader, deriveRoleCapabilities, type CliDiagnostics } from './diagnostics.ts';
 import { createCliUpdateManager, type CliUpdateKey, type CliUpdateManager } from './cli-updates.ts';
@@ -522,6 +522,42 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         res.status(400).json({ error: '사이드 질문 내용(question)이 필요합니다.' });
         return;
       }
+      const settings: {
+        aiEngine?: SideQuestionSettings['aiEngine'];
+        model?: string | null;
+        reasoningEffort?: string | null;
+        serviceTier?: 'priority' | null;
+      } = {};
+      if (body.aiEngine !== undefined) {
+        if (body.aiEngine !== 'codex' && body.aiEngine !== 'agy') {
+          res.status(400).json({ error: '유효하지 않은 사이드 채팅 AI입니다.' });
+          return;
+        }
+        settings.aiEngine = body.aiEngine;
+      }
+      if (body.model !== undefined) {
+        if (body.model !== null && (typeof body.model !== 'string' || !body.model.trim()
+          || body.model.length > 256 || /[\s\u0000-\u001f]/.test(body.model.trim()))) {
+          res.status(400).json({ error: '유효하지 않은 사이드 채팅 모델입니다.' });
+          return;
+        }
+        settings.model = typeof body.model === 'string' ? body.model.trim() : null;
+      }
+      if (body.reasoningEffort !== undefined) {
+        if (body.reasoningEffort !== null && (typeof body.reasoningEffort !== 'string'
+          || !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(body.reasoningEffort))) {
+          res.status(400).json({ error: '유효하지 않은 사이드 채팅 추론 강도입니다.' });
+          return;
+        }
+        settings.reasoningEffort = body.reasoningEffort as string | null;
+      }
+      if (body.serviceTier !== undefined) {
+        if (body.serviceTier !== null && body.serviceTier !== 'priority') {
+          res.status(400).json({ error: '유효하지 않은 사이드 채팅 처리 속도입니다.' });
+          return;
+        }
+        settings.serviceTier = body.serviceTier as 'priority' | null;
+      }
       const rawHistory = Array.isArray(body.history) ? body.history : [];
       const history = rawHistory
         .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
@@ -530,7 +566,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
           answer: typeof item.answer === 'string' ? item.answer : '',
         }))
         .filter(item => item.question.trim() && item.answer.trim());
-      const result = await manager.askSideQuestion(projectId, question, history);
+      const result = await manager.askSideQuestion(projectId, question, history, settings);
       res.json(result);
     } catch (error) {
       sendError(res, error);

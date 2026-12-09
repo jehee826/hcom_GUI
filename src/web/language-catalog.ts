@@ -3,6 +3,12 @@
  * AI 프롬프트, 프로젝트명, 대화 내용, CLI 원문은 번역 대상에서 제외한다.
  */
 export const EN_DICTIONARY: Readonly<Record<string, string>> = {
+  '탐색기에서 파일 위치 열기': 'Show file in Explorer',
+  '파일 위치 열기는 데스크톱 앱에서 지원합니다.': 'Showing a file in Explorer is available in the desktop app.',
+  '파일 위치를 열 수 없습니다.': 'Could not show the file in Explorer.',
+  '사이드 채팅 AI': 'Side chat AI',
+  '사이드 채팅 모델 및 추론 강도': 'Side chat model and reasoning effort',
+  '이 사이드 채팅에만 적용됩니다.': 'Applies to this side chat only.',
   '언어 설정을 저장하지 못했습니다. 다시 시도해 주세요.': 'Could not save the language setting. Please try again.',
   '{secs}초 작업함': 'Worked for {secs}s',
   '{mins}분 {remSecs}초 작업함': 'Worked for {mins}m {remSecs}s',
@@ -272,7 +278,7 @@ export const EN_DICTIONARY: Readonly<Record<string, string>> = {
   '작업 완료 후 오케스트레이터 AI를 전환할 수 있습니다': 'You can switch the orchestrator AI after the current task finishes',
   '사이드 채팅으로 보낼 질문을 입력하세요': 'Enter a question for side chat',
   '코드 수정 없이 설계·계획을 세울 작업을 입력하세요': 'Enter a task to plan and design without editing files',
-  '워커 위임 없이 오케스트레이터가 빠르게 처리할 작업을 입력하세요': 'Enter a task for the orchestrator to handle quickly without delegating',
+  '이번 요청만 워커 위임 없이 처리할 작업을 입력하세요': 'Enter a task to handle without delegation for this request only',
   '바로 Enter(전체 Git diff 리뷰) 또는 집중 검토 조건 입력': 'Press Enter (full Git diff review) or enter focus criteria',
   '결과 검수 중': 'Reviewing results',
   '명령 승인 대기 중': 'Waiting for command approval',

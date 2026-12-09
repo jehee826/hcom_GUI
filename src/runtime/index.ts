@@ -39,7 +39,9 @@ import {
 export { extractTerminalActivityLine } from './progress-format.ts';
 import {
   buildOrchestratorDeveloperInstructions,
+  buildRequestModeInstructions,
   formatWorkspaceChangesForReview,
+  isFastRequestPrompt,
 } from './orchestrator-prompt.ts';
 import {
   ProjectStore,
@@ -152,6 +154,13 @@ export interface UpdateCodexSettingsInput {
   readonly reasoningEffort?: string | null;
   readonly serviceTier?: string | null;
   readonly sandboxMode?: StoredCodexSandboxMode;
+}
+
+export interface SideQuestionSettings {
+  readonly aiEngine?: AiEngine;
+  readonly model?: string | null;
+  readonly reasoningEffort?: string | null;
+  readonly serviceTier?: 'priority' | null;
 }
 
 export interface ProjectEventDelta {
@@ -1753,8 +1762,10 @@ export class ProjectManager {
     this.emitEvent(projectId, 'request.accepted', { requestId, prompt, mode: 'codex' });
 
     const handoffContext = this.buildCrossEngineHandoffPrompt(projectId, requestId);
+    const modeInstructions = buildRequestModeInstructions(prompt);
     const parts: string[] = [];
     if (handoffContext) parts.push(handoffContext);
+    parts.push(modeInstructions);
     parts.push(handoffContext ? `[현재 사용자 요청]\n${prompt}` : prompt);
     const turnText = parts.join('\n\n');
 
@@ -1771,15 +1782,22 @@ export class ProjectManager {
     projectId: string,
     question: string,
     history: ReadonlyArray<{ question: string; answer: string }> = [],
-  ): Promise<{ answer: string; engine: AiEngine; model: string | null }> {
+    settings: SideQuestionSettings = {},
+  ): Promise<{ answer: string; engine: AiEngine; model: string | null; reasoningEffort: string | null; serviceTier: 'priority' | null }> {
     const project = this.requireProject(projectId);
     const trimmed = question.trim();
     if (!trimmed) throw new Error('사이드 질문 내용이 비어 있습니다.');
 
     const codexRec = this.store.getCodexSession(projectId);
-    const engine: AiEngine = codexRec?.aiEngine ?? 'codex';
+    const engine: AiEngine = settings.aiEngine ?? codexRec?.aiEngine ?? 'codex';
     const cwd = codexRec?.cwd ?? project.rootPath;
-    const model = codexRec?.model ?? (engine === 'codex' ? this.options.model ?? null : null);
+    const sameEngine = engine === (codexRec?.aiEngine ?? 'codex');
+    const inheritedModel = sameEngine ? codexRec?.model ?? (engine === 'codex' ? this.options.model ?? null : null) : null;
+    const inheritedEffort = sameEngine ? codexRec?.reasoningEffort ?? (engine === 'codex' ? this.options.codexEffort ?? null : null) : null;
+    const model = settings.model !== undefined ? settings.model : inheritedModel;
+    const reasoningEffort = settings.reasoningEffort !== undefined ? settings.reasoningEffort : inheritedEffort;
+    const inheritedTier = sameEngine && (codexRec?.serviceTier === 'priority' || codexRec?.serviceTier === 'fast') ? 'priority' : null;
+    const serviceTier = engine === 'codex' ? (settings.serviceTier !== undefined ? settings.serviceTier : inheritedTier) : null;
 
     const clip = (text: string, max: number): string => {
       const normalized = text.replace(/\r\n/g, '\n').trim();
@@ -1830,8 +1848,8 @@ export class ProjectManager {
           command: this.agyCommand,
           cwd,
           settingsPath: btwSettingsPath,
-          model: codexRec?.model ?? undefined,
-          effort: codexRec?.reasoningEffort ?? undefined,
+          model: model ?? undefined,
+          effort: reasoningEffort ?? undefined,
           sandbox: 'read-only',
           env: this.options.env ?? process.env,
           hcomDir: project.hcomDir,
@@ -1841,9 +1859,9 @@ export class ProjectManager {
         client = await this.createCodex({
           command: this.options.codexCommand,
           cwd,
-          model: codexRec?.model ?? this.options.model,
-          effort: codexRec?.reasoningEffort ?? this.options.codexEffort,
-          serviceTier: codexRec?.serviceTier ?? undefined,
+          model: model ?? undefined,
+          effort: reasoningEffort ?? undefined,
+          serviceTier: serviceTier ?? undefined,
           sandbox: 'read-only',
           env: this.options.env ?? process.env,
           hcomDir: project.hcomDir,
@@ -1859,6 +1877,8 @@ export class ProjectManager {
         answer: (turn.finalText ?? '').trim() || '(응답 없음)',
         engine,
         model,
+        reasoningEffort,
+        serviceTier,
       };
     } finally {
       if (client) {
@@ -1896,7 +1916,8 @@ export class ProjectManager {
     });
     this.emitEvent(projectId, 'request.user_replied', { requestId, replyKey: trimmedKey, question, answer: trimmedAnswer });
 
-    const followup = `[사용자 답변]\n질문: ${question || '(질문 기록 없음)'}\n답변: ${trimmedAnswer}`;
+    const modeInstructions = buildRequestModeInstructions(existing.prompt);
+    const followup = `${modeInstructions}\n\n[사용자 답변]\n질문: ${question || '(질문 기록 없음)'}\n답변: ${trimmedAnswer}`;
     const result = await this.locks.run(`request:${projectId}`, async () => {
       return this.runCodexRequestLoop(projectId, requestId, { text: followup });
     });
@@ -3797,6 +3818,16 @@ export class ProjectManager {
       const task = asNonEmptyString(args.task);
       if (!active || !callId || !workerId || !task) {
         return { success: false, contentItems: [{ type: 'inputText', text: '유효하지 않은 위임 요청 인자입니다.' }] };
+      }
+      const currentRequestPrompt = this.store.getRequest(projectId, active.requestId)?.prompt ?? '';
+      if (isFastRequestPrompt(currentRequestPrompt)) {
+        return {
+          success: false,
+          contentItems: [{
+            type: 'inputText',
+            text: '거절됨: 현재 요청은 /fast 모드(이번 요청 1회 한정)이므로 워커에게 위임할 수 없습니다. 오케스트레이터가 직접 처리해 완료하세요.',
+          }],
+        };
       }
       if (active.pendingQuestion) {
         return { success: false, contentItems: [{ type: 'inputText', text: '한 턴에는 위임 또는 사용자 질문 중 하나만 요청할 수 있습니다.' }] };
