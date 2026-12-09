@@ -566,8 +566,15 @@ const state = {
     title: string;
     expanded: boolean;
     draft: string;
+    aiEngine: AiEngine;
+    model: string | null;
+    reasoningEffort: string | null;
+    serviceTier: 'priority' | null;
     highlightUntil?: number;
-    messages: Array<{ question: string; answer: string; pending?: boolean; error?: string; startedAt?: number; durationSec?: number }>;
+    messages: Array<{
+      question: string; answer: string; pending?: boolean; error?: string; startedAt?: number; durationSec?: number;
+      engine?: AiEngine; model?: string | null; reasoningEffort?: string | null; serviceTier?: 'priority' | null;
+    }>;
   }>>(),
 };
 
@@ -4463,6 +4470,65 @@ function renderSideChatPanel(focusThreadId?: string): void {
       const body = document.createElement('div');
       body.className = 'sidechat-card-body';
 
+      const controls = document.createElement('div');
+      controls.className = 'sidechat-settings';
+      const engineSelect = document.createElement('select');
+      engineSelect.className = 'sidechat-engine-select';
+      engineSelect.setAttribute('aria-label', t('사이드 채팅 AI'));
+      engineSelect.disabled = isPending;
+      for (const engine of ['codex', 'agy'] as const) {
+        const option = document.createElement('option');
+        option.value = engine;
+        option.textContent = engineLabel(engine);
+        engineSelect.appendChild(option);
+      }
+      engineSelect.value = thread.aiEngine;
+      engineSelect.addEventListener('change', () => {
+        thread.aiEngine = engineSelect.value === 'agy' ? 'agy' : 'codex';
+        thread.model = null;
+        thread.reasoningEffort = null;
+        thread.serviceTier = null;
+        closePopover();
+        renderSideChatPanel();
+      });
+
+      const modelBtn = document.createElement('button');
+      modelBtn.type = 'button';
+      modelBtn.className = 'sidechat-model-btn';
+      modelBtn.disabled = isPending;
+      modelBtn.title = t('사이드 채팅 모델 및 추론 강도');
+      modelBtn.setAttribute('aria-label', modelBtn.title);
+      const syncModelLabel = () => {
+        const catalog = catalogForEngine(thread.aiEngine);
+        modelBtn.textContent = `${shortModelLabel(thread.model, catalog)} · ${effortDisplay(thread.reasoningEffort, catalog, thread.model)}${thread.serviceTier ? ' · Fast' : ''}`;
+      };
+      syncModelLabel();
+      modelBtn.addEventListener('click', () => {
+        openModelEffortPopover({
+          anchor: modelBtn,
+          source: thread.aiEngine,
+          currentModel: thread.model,
+          currentEffort: thread.reasoningEffort,
+          currentFast: thread.serviceTier === 'priority',
+          onChange: next => {
+            thread.model = next.model;
+            thread.reasoningEffort = next.effort;
+            syncModelLabel();
+          },
+          ...(thread.aiEngine === 'codex' ? {
+            onToggleFast: (fast: boolean) => {
+              thread.serviceTier = fast ? 'priority' : null;
+              syncModelLabel();
+            },
+          } : {}),
+        });
+      });
+      const settingsHint = document.createElement('span');
+      settingsHint.className = 'sidechat-settings-hint';
+      settingsHint.textContent = t('이 사이드 채팅에만 적용됩니다.');
+      controls.append(engineSelect, modelBtn, settingsHint);
+      body.appendChild(controls);
+
       if (thread.messages.length > 0) {
         const msgsEl = document.createElement('div');
         msgsEl.className = 'sidechat-messages';
@@ -4512,6 +4578,11 @@ function renderSideChatPanel(focusThreadId?: string): void {
               const meta = document.createElement('div');
               meta.className = 'sidechat-meta';
               meta.textContent = t('완료 · {sec}초', { sec: msg.durationSec });
+              if (msg.engine) {
+                meta.textContent += ` · ${engineLabel(msg.engine)} · ${msg.model ?? t('기본 모델')}`;
+                if (msg.reasoningEffort) meta.textContent += ` · ${msg.reasoningEffort}`;
+                if (msg.serviceTier) meta.textContent += ' · Fast';
+              }
               aEl.appendChild(meta);
             }
             turn.appendChild(aEl);
@@ -4572,9 +4643,16 @@ function renderSideChatPanel(focusThreadId?: string): void {
 async function askInSideChat(projectId: string, threadId: string, question: string): Promise<void> {
   const threads = getProjectSideChats(projectId);
   const thread = threads.find(t => t.id === threadId);
-  if (!thread) return;
+  if (!thread || thread.messages.some(message => message.pending)) return;
   const trimmed = question.trim();
   if (!trimmed) return;
+  closePopover();
+  const settings = {
+    aiEngine: thread.aiEngine,
+    model: thread.model,
+    reasoningEffort: thread.reasoningEffort,
+    serviceTier: thread.aiEngine === 'codex' ? thread.serviceTier : null,
+  };
 
   const history = thread.messages
     .filter(m => !m.pending && !m.error && m.answer)
@@ -4587,7 +4665,7 @@ async function askInSideChat(projectId: string, threadId: string, question: stri
   thread.expanded = true;
   thread.highlightUntil = Date.now() + 1200;
   const startedAt = Date.now();
-  const entry: { question: string; answer: string; pending?: boolean; error?: string; startedAt?: number; durationSec?: number } = {
+  const entry: (typeof thread.messages)[number] = {
     question: trimmed,
     answer: '',
     pending: true,
@@ -4597,12 +4675,19 @@ async function askInSideChat(projectId: string, threadId: string, question: stri
   renderSideChatPanel();
 
   try {
-    const res = await api<{ answer?: string }>(`/api/projects/${encodeURIComponent(projectId)}/btw`, {
+    const res = await api<{
+      answer?: string; engine: AiEngine; model: string | null;
+      reasoningEffort: string | null; serviceTier: 'priority' | null;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/btw`, {
       method: 'POST',
-      body: JSON.stringify({ question: trimmed, history }),
+      body: JSON.stringify({ question: trimmed, history, ...settings }),
     });
     entry.pending = false;
     entry.answer = (res.answer ?? '').trim() || t('(응답 없음)');
+    entry.engine = res.engine;
+    entry.model = res.model;
+    entry.reasoningEffort = res.reasoningEffort;
+    entry.serviceTier = res.serviceTier;
     entry.durationSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
     thread.highlightUntil = Date.now() + 1200;
   } catch (error) {
@@ -4619,11 +4704,19 @@ function createSideChat(projectId: string, initialQuestion?: string): void {
   const threads = getProjectSideChats(projectId);
   const id = `btw-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const trimmed = initialQuestion?.trim() ?? '';
+  const snapshot = state.activeDetail?.snapshot.project.projectId === projectId
+    ? state.activeDetail.snapshot : state.projects.find(project => project.project.projectId === projectId);
+  const codex = snapshot?.codex;
+  const aiEngine = getOrchestratorEngine(codex);
   threads.unshift({
     id,
     title: trimmed ? (trimmed.length > 32 ? `${trimmed.slice(0, 32)}…` : trimmed) : '새 사이드 채팅',
     expanded: true,
     draft: '',
+    aiEngine,
+    model: codex?.model ?? null,
+    reasoningEffort: codex?.reasoningEffort ?? null,
+    serviceTier: aiEngine === 'codex' && (codex?.serviceTier === 'priority' || codex?.serviceTier === 'fast') ? 'priority' : null,
     messages: [],
   });
   if (trimmed) {

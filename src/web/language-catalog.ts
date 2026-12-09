@@ -3,6 +3,9 @@
  * AI 프롬프트, 프로젝트명, 대화 내용, CLI 원문은 번역 대상에서 제외한다.
  */
 export const EN_DICTIONARY: Readonly<Record<string, string>> = {
+  '사이드 채팅 AI': 'Side chat AI',
+  '사이드 채팅 모델 및 추론 강도': 'Side chat model and reasoning effort',
+  '이 사이드 채팅에만 적용됩니다.': 'Applies to this side chat only.',
   '언어 설정을 저장하지 못했습니다. 다시 시도해 주세요.': 'Could not save the language setting. Please try again.',
   '{secs}초 작업함': 'Worked for {secs}s',
   '{mins}분 {remSecs}초 작업함': 'Worked for {mins}m {remSecs}s',
