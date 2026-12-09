@@ -1,4 +1,5 @@
 import { applyStaticTranslations, getLanguage, setLanguage, t } from './i18n.js';
+import { AttachmentComposer, renderMessageAttachments, type ChatAttachment } from './attachments.js';
 
 interface BridgeConfig {
   baseUrl: string;
@@ -155,6 +156,7 @@ interface RequestRecord {
   mode: 'codex' | 'direct_worker';
   targetWorkerId: string | null;
   prompt: string;
+  attachments?: ChatAttachment[];
   status: string;
   round: number;
   codexTurnId: string | null;
@@ -930,6 +932,13 @@ function createCopyIconButton(text: string, title = t('복사')): HTMLButtonElem
   });
   return btn;
 }
+
+const attachmentComposer = new AttachmentComposer({
+  getProjectId: () => state.activeDetail?.snapshot.project.projectId === state.selectedProjectId ? state.selectedProjectId : null,
+  getConfig: () => state.config,
+  onChange: () => syncComposerSendButton(),
+  onError: message => showNotice(message, true),
+});
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
@@ -1939,6 +1948,7 @@ async function handleDeleteProject(projectId: string, projectName: string): Prom
       { method: 'DELETE' },
     );
     state.projects = state.projects.filter(p => p.project.projectId !== projectId);
+    attachmentComposer.clear(projectId);
     state.unreadCompletedProjects.delete(projectId);
     const keyPrefix = `${projectId}:`;
     for (const k of [...state.workerLogs.keys()]) { if (k.startsWith(keyPrefix)) state.workerLogs.delete(k); }
@@ -2324,12 +2334,12 @@ function syncComposerSendButton(): void {
     return;
   }
 
-  const hasDraft = input.value.trim().length > 0 || state.composerModeChip === 'review';
+  const hasDraft = input.value.trim().length > 0 || state.composerModeChip === 'review' || attachmentComposer.hasFiles(state.selectedProjectId);
   const activeReq = getActiveCancellableRequest();
   const showStop = Boolean(activeReq) && !hasDraft && !state.composerModeChip;
 
   // 대기 상태에서 입력이 비어 있으면 비활성 회색으로 표시해 Codex Desktop과 동일하게 동작한다.
-  sendBtn.disabled = !showStop && !hasDraft;
+  sendBtn.disabled = !showStop && (!hasDraft || attachmentComposer.isBlocked(state.selectedProjectId));
   sendBtn.classList.toggle('is-stop', showStop);
   sendBtn.dataset.mode = showStop ? 'stop' : 'send';
   sendBtn.title = showStop ? t('작업 취소') : t('전송 (Enter)');
@@ -2339,6 +2349,7 @@ function syncComposerSendButton(): void {
 }
 
 function renderHeaderAndComposer(): void {
+  attachmentComposer.render();
   const detail = state.activeDetail;
   const headerName = el<HTMLSpanElement>('headerProjectName');
   const renameProjectBtn = document.getElementById('renameProjectBtn') as HTMLButtonElement | null;
@@ -3158,6 +3169,7 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
   const bubble = document.createElement('div');
   bubble.className = 'user-bubble';
   bubble.textContent = req.prompt;
+  if (req.attachments?.length) bubble.appendChild(renderMessageAttachments(req.attachments, state.config, projectId));
   const userActions = document.createElement('div');
   userActions.className = 'user-bubble-actions';
   const userTime = document.createElement('span');
@@ -3583,6 +3595,7 @@ interface WorkerReportItem {
   status: string;
   time: string;
   prompt: string;
+  attachments?: ChatAttachment[];
   report: string | null;
   requestEventId: number | null;
   replyEventId: number | null;
@@ -3628,6 +3641,7 @@ function collectWorkerReports(projectId: string, workerId: string): WorkerReport
         status: req.status,
         time: shortTime(req.updatedAt || req.createdAt),
         prompt: req.prompt,
+        attachments: req.attachments,
         report: req.finalText ?? (req.status === 'cancelled' ? null : req.error) ?? null,
         requestEventId: linkedDel?.requestEventId ?? null,
         replyEventId: linkedDel?.replyEventId ?? null,
@@ -3885,7 +3899,7 @@ function populateWorkerReportAndLogs(
       turnGroup.className = 'worker-turn-group';
 
       // 오른쪽 수신 메시지 말풍선 (Codex가 보냄 / 직접 지시)
-      if (item.prompt) {
+      if (item.prompt || item.attachments?.length) {
         const incomingWrap = document.createElement('div');
         incomingWrap.className = 'worker-incoming-wrap';
 
@@ -3906,6 +3920,7 @@ function populateWorkerReportAndLogs(
         promptText.className = `worker-incoming-text${isLong && !isPromptOpen ? ' is-clamped' : ''}`;
         promptText.textContent = item.prompt;
         bubble.appendChild(promptText);
+        if (item.attachments?.length) bubble.appendChild(renderMessageAttachments(item.attachments, state.config, projectId));
 
         if (isLong) {
           const moreBtn = document.createElement('button');
@@ -5326,6 +5341,7 @@ async function selectProject(projectId: string): Promise<void> {
   state.unreadCompletedProjects.delete(projectId);
   state.selectedProjectId = projectId;
   state.composerTarget = 'codex';
+  attachmentComposer.render();
   try {
     await api(`/api/projects/${encodeURIComponent(projectId)}/select`, { method: 'POST' });
     if (state.selectedProjectId !== projectId) return;
@@ -7052,7 +7068,16 @@ async function handleSendPrompt(): Promise<void> {
   const input = el<HTMLTextAreaElement>('promptInput');
   let prompt = input.value.trim();
   const activeMode = state.composerModeChip;
-  if (!prompt && activeMode !== 'review') return;
+  const hasAttachments = attachmentComposer.hasFiles(projectId);
+  if (!prompt && activeMode !== 'review' && !hasAttachments) return;
+  if (attachmentComposer.isBlocked(projectId)) {
+    showNotice(t('첨부 준비가 끝나면 전송할 수 있습니다.'), true);
+    return;
+  }
+  if (hasAttachments && (activeMode === 'btw' || /^\/(?:btw|compact|model|workers|settings|usage)(?:\s|$)/i.test(prompt))) {
+    showNotice(t('첨부 파일은 기본 대화 또는 워커 채팅으로 보내세요.'), true);
+    return;
+  }
 
   // 인라인 칩 모드(btw / plan / fast / review) 처리
   if (activeMode === 'btw') {
@@ -7106,7 +7131,9 @@ async function handleSendPrompt(): Promise<void> {
   }
 
   const target = state.composerTarget || 'codex';
+  const attachmentIds = attachmentComposer.records(projectId).map(record => record.id);
   const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  attachmentComposer.setSending(projectId, true);
   input.value = '';
   autoResizePromptInput();
   syncComposerSendButton();
@@ -7128,16 +7155,17 @@ async function handleSendPrompt(): Promise<void> {
       }
       const res = await api<{ request?: RequestRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(targetWorkerId)}/messages`, {
         method: 'POST',
-        body: JSON.stringify({ requestId, prompt }),
+        body: JSON.stringify({ requestId, prompt, attachmentIds }),
       });
       if (res.request) applyEventDelta(projectId, { request: res.request });
     } else {
       const res = await api<{ request?: RequestRecord }>(`/api/projects/${encodeURIComponent(projectId)}/requests`, {
         method: 'POST',
-        body: JSON.stringify({ requestId, prompt }),
+        body: JSON.stringify({ requestId, prompt, attachmentIds }),
       });
       if (res.request) applyEventDelta(projectId, { request: res.request });
     }
+    attachmentComposer.clear(projectId);
   } catch (error) {
     if (!input.value.trim() && state.selectedProjectId === projectId) {
       input.value = prompt;
@@ -7145,6 +7173,8 @@ async function handleSendPrompt(): Promise<void> {
       syncComposerSendButton();
     }
     showNotice(error instanceof Error ? error.message : String(error), true);
+  } finally {
+    attachmentComposer.setSending(projectId, false);
   }
 }
 
@@ -7190,6 +7220,7 @@ async function handleCancelRequest(projectId: string, requestId: string): Promis
 }
 
 function bindEvents(): void {
+  attachmentComposer.mount();
   el<HTMLDivElement>('bannerNotice').addEventListener('click', () => { showNotice(null); });
   // Close custom popovers on outside click / Escape / resize
   el<HTMLDivElement>('popoverPortal').addEventListener('click', event => {
@@ -7737,7 +7768,7 @@ function bindEvents(): void {
     }
   });
   el<HTMLButtonElement>('sendBtn').addEventListener('click', () => {
-    if (promptInput.value.trim().length > 0 || state.composerModeChip === 'review') {
+    if (promptInput.value.trim().length > 0 || state.composerModeChip === 'review' || attachmentComposer.hasFiles(state.selectedProjectId)) {
       void handleSendPrompt();
       return;
     }
