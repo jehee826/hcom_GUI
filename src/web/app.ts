@@ -10,6 +10,7 @@ interface BridgeConfig {
 interface HcomGuiBridge {
   getConfig(): Promise<BridgeConfig>;
   pickFolder(): Promise<string | null>;
+  revealLocalFile(path: string): Promise<{ error?: string }>;
 }
 
 declare global {
@@ -566,8 +567,15 @@ const state = {
     title: string;
     expanded: boolean;
     draft: string;
+    aiEngine: AiEngine;
+    model: string | null;
+    reasoningEffort: string | null;
+    serviceTier: 'priority' | null;
     highlightUntil?: number;
-    messages: Array<{ question: string; answer: string; pending?: boolean; error?: string; startedAt?: number; durationSec?: number }>;
+    messages: Array<{
+      question: string; answer: string; pending?: boolean; error?: string; startedAt?: number; durationSec?: number;
+      engine?: AiEngine; model?: string | null; reasoningEffort?: string | null; serviceTier?: 'priority' | null;
+    }>;
   }>>(),
 };
 
@@ -1343,8 +1351,47 @@ function createSafeExternalLink(href: string, label: string): HTMLAnchorElement 
   }
 }
 
+function localFileReferencePath(href: string): string | null {
+  let path = href.trim();
+  if (/^file:/i.test(path)) {
+    try {
+      const url = new URL(path);
+      if (url.hostname && url.hostname !== 'localhost') return null;
+      path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:[\/\\])/i, '$1');
+    } catch { return null; }
+  } else {
+    path = path.replace(/#L\d+(?:-L?\d+)?$/, '');
+  }
+  path = path.replace(/:\d+(?::\d+)?$/, '');
+  if (/[\u0000-\u001f\u007f]/.test(path)) return null;
+  return /^[a-z]:[\/\\]/i.test(path) || /^\/(?!\/)/.test(path) ? path : null;
+}
+
+function createSafeLocalFileLink(href: string, label: string): HTMLAnchorElement | null {
+  const path = localFileReferencePath(href);
+  if (!path) return null;
+  const anchor = document.createElement('a');
+  anchor.className = 'md-link';
+  anchor.href = '#';
+  anchor.textContent = label;
+  anchor.title = `${t('탐색기에서 파일 위치 열기')}: ${path}`;
+  anchor.setAttribute('data-local-file', path);
+  anchor.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!window.hcomGui?.revealLocalFile) {
+      showNotice(t('파일 위치 열기는 데스크톱 앱에서 지원합니다.'), false);
+      return;
+    }
+    void window.hcomGui.revealLocalFile(path).then(result => {
+      if (result.error) showNotice(result.error, true);
+    }).catch(() => showNotice(t('파일 위치를 열 수 없습니다.'), true));
+  });
+  return anchor;
+}
+
 function appendInlineMarkdown(parent: HTMLElement, text: string, depth = 0): void {
-  const regex = /(`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*]+\*\*|https?:\/\/[^\s<>"'`]+)/g;
+  const regex = /(`[^`]+`|\[[^\]]+\]\((?:[^()\n]|\([^()\n]*\))*\)|\*\*[^*]+\*\*|https?:\/\/[^\s<>"'`]+)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
@@ -1369,8 +1416,9 @@ function appendInlineMarkdown(parent: HTMLElement, text: string, depth = 0): voi
         parent.appendChild(code);
       }
     } else if (token.startsWith('[') && token.includes('](') && token.endsWith(')')) {
-      const mdLink = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-      const anchor = mdLink ? createSafeExternalLink(mdLink[2]!, mdLink[1]!) : null;
+      const mdLink = token.match(/^\[([^\]]+)\]\((?:<([^>]+)>|([\s\S]+))\)$/);
+      const href = mdLink ? (mdLink[2] ?? mdLink[3] ?? '').trim() : '';
+      const anchor = mdLink ? createSafeExternalLink(href, mdLink[1]!) ?? createSafeLocalFileLink(href, mdLink[1]!) : null;
       if (anchor) {
         parent.appendChild(anchor);
       } else {
@@ -2392,7 +2440,7 @@ function renderHeaderAndComposer(): void {
   const modePlaceholders: Record<'btw' | 'plan' | 'fast' | 'review', string> = {
     btw: t('사이드 채팅으로 보낼 질문을 입력하세요'),
     plan: t('코드 수정 없이 설계·계획을 세울 작업을 입력하세요'),
-    fast: t('워커 위임 없이 오케스트레이터가 빠르게 처리할 작업을 입력하세요'),
+    fast: t('이번 요청만 워커 위임 없이 처리할 작업을 입력하세요'),
     review: t('바로 Enter(전체 Git diff 리뷰) 또는 집중 검토 조건 입력'),
   };
   input.placeholder = state.composerModeChip
@@ -4463,6 +4511,65 @@ function renderSideChatPanel(focusThreadId?: string): void {
       const body = document.createElement('div');
       body.className = 'sidechat-card-body';
 
+      const controls = document.createElement('div');
+      controls.className = 'sidechat-settings';
+      const engineSelect = document.createElement('select');
+      engineSelect.className = 'sidechat-engine-select';
+      engineSelect.setAttribute('aria-label', t('사이드 채팅 AI'));
+      engineSelect.disabled = isPending;
+      for (const engine of ['codex', 'agy'] as const) {
+        const option = document.createElement('option');
+        option.value = engine;
+        option.textContent = engineLabel(engine);
+        engineSelect.appendChild(option);
+      }
+      engineSelect.value = thread.aiEngine;
+      engineSelect.addEventListener('change', () => {
+        thread.aiEngine = engineSelect.value === 'agy' ? 'agy' : 'codex';
+        thread.model = null;
+        thread.reasoningEffort = null;
+        thread.serviceTier = null;
+        closePopover();
+        renderSideChatPanel();
+      });
+
+      const modelBtn = document.createElement('button');
+      modelBtn.type = 'button';
+      modelBtn.className = 'sidechat-model-btn';
+      modelBtn.disabled = isPending;
+      modelBtn.title = t('사이드 채팅 모델 및 추론 강도');
+      modelBtn.setAttribute('aria-label', modelBtn.title);
+      const syncModelLabel = () => {
+        const catalog = catalogForEngine(thread.aiEngine);
+        modelBtn.textContent = `${shortModelLabel(thread.model, catalog)} · ${effortDisplay(thread.reasoningEffort, catalog, thread.model)}${thread.serviceTier ? ' · Fast' : ''}`;
+      };
+      syncModelLabel();
+      modelBtn.addEventListener('click', () => {
+        openModelEffortPopover({
+          anchor: modelBtn,
+          source: thread.aiEngine,
+          currentModel: thread.model,
+          currentEffort: thread.reasoningEffort,
+          currentFast: thread.serviceTier === 'priority',
+          onChange: next => {
+            thread.model = next.model;
+            thread.reasoningEffort = next.effort;
+            syncModelLabel();
+          },
+          ...(thread.aiEngine === 'codex' ? {
+            onToggleFast: (fast: boolean) => {
+              thread.serviceTier = fast ? 'priority' : null;
+              syncModelLabel();
+            },
+          } : {}),
+        });
+      });
+      const settingsHint = document.createElement('span');
+      settingsHint.className = 'sidechat-settings-hint';
+      settingsHint.textContent = t('이 사이드 채팅에만 적용됩니다.');
+      controls.append(engineSelect, modelBtn, settingsHint);
+      body.appendChild(controls);
+
       if (thread.messages.length > 0) {
         const msgsEl = document.createElement('div');
         msgsEl.className = 'sidechat-messages';
@@ -4512,6 +4619,11 @@ function renderSideChatPanel(focusThreadId?: string): void {
               const meta = document.createElement('div');
               meta.className = 'sidechat-meta';
               meta.textContent = t('완료 · {sec}초', { sec: msg.durationSec });
+              if (msg.engine) {
+                meta.textContent += ` · ${engineLabel(msg.engine)} · ${msg.model ?? t('기본 모델')}`;
+                if (msg.reasoningEffort) meta.textContent += ` · ${msg.reasoningEffort}`;
+                if (msg.serviceTier) meta.textContent += ' · Fast';
+              }
               aEl.appendChild(meta);
             }
             turn.appendChild(aEl);
@@ -4572,9 +4684,16 @@ function renderSideChatPanel(focusThreadId?: string): void {
 async function askInSideChat(projectId: string, threadId: string, question: string): Promise<void> {
   const threads = getProjectSideChats(projectId);
   const thread = threads.find(t => t.id === threadId);
-  if (!thread) return;
+  if (!thread || thread.messages.some(message => message.pending)) return;
   const trimmed = question.trim();
   if (!trimmed) return;
+  closePopover();
+  const settings = {
+    aiEngine: thread.aiEngine,
+    model: thread.model,
+    reasoningEffort: thread.reasoningEffort,
+    serviceTier: thread.aiEngine === 'codex' ? thread.serviceTier : null,
+  };
 
   const history = thread.messages
     .filter(m => !m.pending && !m.error && m.answer)
@@ -4587,7 +4706,7 @@ async function askInSideChat(projectId: string, threadId: string, question: stri
   thread.expanded = true;
   thread.highlightUntil = Date.now() + 1200;
   const startedAt = Date.now();
-  const entry: { question: string; answer: string; pending?: boolean; error?: string; startedAt?: number; durationSec?: number } = {
+  const entry: (typeof thread.messages)[number] = {
     question: trimmed,
     answer: '',
     pending: true,
@@ -4597,12 +4716,19 @@ async function askInSideChat(projectId: string, threadId: string, question: stri
   renderSideChatPanel();
 
   try {
-    const res = await api<{ answer?: string }>(`/api/projects/${encodeURIComponent(projectId)}/btw`, {
+    const res = await api<{
+      answer?: string; engine: AiEngine; model: string | null;
+      reasoningEffort: string | null; serviceTier: 'priority' | null;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/btw`, {
       method: 'POST',
-      body: JSON.stringify({ question: trimmed, history }),
+      body: JSON.stringify({ question: trimmed, history, ...settings }),
     });
     entry.pending = false;
     entry.answer = (res.answer ?? '').trim() || t('(응답 없음)');
+    entry.engine = res.engine;
+    entry.model = res.model;
+    entry.reasoningEffort = res.reasoningEffort;
+    entry.serviceTier = res.serviceTier;
     entry.durationSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
     thread.highlightUntil = Date.now() + 1200;
   } catch (error) {
@@ -4619,11 +4745,19 @@ function createSideChat(projectId: string, initialQuestion?: string): void {
   const threads = getProjectSideChats(projectId);
   const id = `btw-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const trimmed = initialQuestion?.trim() ?? '';
+  const snapshot = state.activeDetail?.snapshot.project.projectId === projectId
+    ? state.activeDetail.snapshot : state.projects.find(project => project.project.projectId === projectId);
+  const codex = snapshot?.codex;
+  const aiEngine = getOrchestratorEngine(codex);
   threads.unshift({
     id,
     title: trimmed ? (trimmed.length > 32 ? `${trimmed.slice(0, 32)}…` : trimmed) : '새 사이드 채팅',
     expanded: true,
     draft: '',
+    aiEngine,
+    model: codex?.model ?? null,
+    reasoningEffort: codex?.reasoningEffort ?? null,
+    serviceTier: aiEngine === 'codex' && (codex?.serviceTier === 'priority' || codex?.serviceTier === 'fast') ? 'priority' : null,
     messages: [],
   });
   if (trimmed) {
@@ -6932,7 +7066,7 @@ async function handleSendPrompt(): Promise<void> {
     prompt = `[모드: /plan — 파일 수정·명령 실행·워커 위임 없이 현재 코드를 분석해 설계안, 수정 대상 파일, 워커 분배 계획만 먼저 제시하세요.]\n\n${prompt}`;
   } else if (activeMode === 'fast') {
     setComposerModeChip(null);
-    prompt = `[모드: /fast — 워커 위임(delegate_work) 없이 오케스트레이터가 직접 가장 빠르고 간결하게 처리하세요.]\n\n${prompt}`;
+    prompt = `[모드: /fast — 이번 사용자 요청 1회에만 워커 위임(delegate_work) 없이 오케스트레이터가 직접 빠르고 간결하게 처리하세요. 이 모드는 다음 새 사용자 요청에는 적용하지 않습니다.]\n\n${prompt}`;
   } else if (activeMode === 'review') {
     setComposerModeChip(null);
     prompt = prompt
@@ -6953,7 +7087,7 @@ async function handleSendPrompt(): Promise<void> {
     }
     const fastMatch = prompt.match(/^\/fast\s+([\s\S]+)$/i);
     if (fastMatch) {
-      prompt = `[모드: /fast — 워커 위임(delegate_work) 없이 오케스트레이터가 직접 가장 빠르고 간결하게 처리하세요.]\n\n${fastMatch[1]!.trim()}`;
+      prompt = `[모드: /fast — 이번 사용자 요청 1회에만 워커 위임(delegate_work) 없이 오케스트레이터가 직접 빠르고 간결하게 처리하세요. 이 모드는 다음 새 사용자 요청에는 적용하지 않습니다.]\n\n${fastMatch[1]!.trim()}`;
     }
     const reviewArgMatch = prompt.match(/^\/review(?:\s+([\s\S]+))?$/i);
     if (reviewArgMatch) {
