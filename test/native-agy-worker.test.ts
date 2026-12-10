@@ -30,6 +30,41 @@ function makeUnusedHcom(scope: ProjectScope, counters: { launch: number; send: n
   };
 }
 
+test('워커 직접 대화의 사용량 소진은 해당 워커에만 기록하고 메인 세션 오류는 보존한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-worker-quota-'));
+  const folder = join(root, 'project');
+  mkdirSync(folder);
+  const error = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"Individual quota reached"}';
+  const manager = new ProjectManager({
+    dataDir: join(root, 'data'), codexCommand: 'unused', agyWorkerMode: 'native',
+    createHcom: scope => makeUnusedHcom(scope, { launch: 0, send: 0 }),
+    createAgyOrchestrator: async () => ({
+      isAlive: () => true,
+      async startThread() { return 'agy-pending-quota'; },
+      async resumeThread(id) { return id; },
+      async runTurn() { return { threadId: 'agy-pending-quota', turnId: 'quota', status: 'failed', reason: error }; },
+      async close() {},
+    }),
+  });
+  try {
+    const snapshot = manager.registerProject(folder);
+    const projectId = snapshot.project.projectId;
+    manager.store.updateCodexSession(projectId, { lastError: '기존 메인 오류' });
+    const workerId = snapshot.workers[0]!.workerId;
+    const { request } = await manager.sendDirectWorkerMessage(projectId, workerId, 'quota-direct', 'hello');
+    assert.equal(request.status, 'failed');
+    assert.equal(request.mode, 'direct_worker');
+    assert.equal(request.targetWorkerId, workerId);
+    assert.equal(request.error, error);
+    assert.equal(manager.store.getWorker(projectId, workerId)?.lastError, error);
+    assert.equal(manager.store.getWorker(projectId, workerId)?.status, 'error');
+    assert.equal(manager.store.getCodexSession(projectId)?.lastError, '기존 메인 오류');
+  } finally {
+    await manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('native agy 워커는 hcom PTY 없이 stream-json으로 직접 대화·병렬 위임·세션 재개·종료를 수행한다', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hcom-native-agy-worker-'));
   const dataDir = join(root, 'data');

@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import type { CodexSandboxMode, DynamicTool, Progress, TurnInput, ToolResult, TurnResult } from '../codex/index.ts';
 import { sessionEnvironment } from '../session-env.ts';
 import { killProcessTree } from '../process-tree.ts';
+import { usageLimit } from '../web/usage-limit.ts';
 
 export interface AgyOrchestratorOptions {
   readonly command: string;
@@ -319,6 +320,7 @@ export class AgyOrchestratorSession {
       let finalResponse = '';
       let streamedText = '';
       let stderr = '';
+      let quotaError: string | undefined;
       let timedOut = false;
       let aborted = false;
       let answerStarted = false;
@@ -345,7 +347,13 @@ export class AgyOrchestratorSession {
       signal?.addEventListener('abort', onAbort, { once: true });
 
       child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+        if (!quotaError && usageLimit(stderr) === 'quota') {
+          quotaError = stderr.trim();
+          killProcessTree(child);
+        }
+      });
 
       const rl = createInterface({ input: child.stdout });
       rl.on('line', line => {
@@ -421,6 +429,10 @@ export class AgyOrchestratorSession {
 
         if (evName === 'result') {
           const res = asObj(parsed.result);
+          if (res.status === 'ERROR' && usageLimit(JSON.stringify(res)) === 'quota') {
+            quotaError = JSON.stringify(res);
+            killProcessTree(child);
+          }
           const resConvId = asNonEmpty(res.conversation_id);
           if (resConvId) conversationId = resConvId;
           if (typeof res.status === 'string') finalStatus = res.status;
@@ -465,6 +477,10 @@ export class AgyOrchestratorSession {
         signal?.removeEventListener('abort', onAbort);
         rl.close();
         if (this.activeChild === child) this.activeChild = undefined;
+        if (quotaError) {
+          resolve({ conversationId, status: 'ERROR', response: '', error: quotaError });
+          return;
+        }
         if (aborted) {
           reject(new Error('사용자 요청에 의해 취소되었습니다.'));
           return;
