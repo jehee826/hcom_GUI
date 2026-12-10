@@ -1,5 +1,9 @@
 import { applyStaticTranslations, getLanguage, setLanguage, t } from './i18n.js';
 import { AttachmentComposer, renderMessageAttachments, type ChatAttachment } from './attachments.js';
+import { chatTimeline, type ChatTimelineRecord } from './chat-display.js';
+import { usageLimit, structuredUsageLimit } from './usage-limit.js';
+import './composer-input.js';
+import type { ComposerInput } from './composer-input.js';
 
 interface BridgeConfig {
   baseUrl: string;
@@ -545,7 +549,7 @@ const state = {
   activeRefreshSeq: 0,
   fileDiffReqSeq: 0,
   usageReqSeq: 0,
-  slashCommandsCache: new Map<string, Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }>>(),
+  slashCommandsCache: new Map<string, ReturnType<typeof fetchProjectSlashCommands>>(),
   acOpen: false,
   acKind: null as 'slash' | 'mention' | null,
   acQuery: '',
@@ -829,6 +833,7 @@ function clearChildren(node: HTMLElement): void {
 let noticeHideTimer: number | null = null;
 
 function showNotice(text: string | null, isError = false, autoHideMs?: number): void {
+  if (isError && text) text = usageNotice(text) ?? text;
   if (noticeHideTimer !== null) {
     window.clearTimeout(noticeHideTimer);
     noticeHideTimer = null;
@@ -2286,7 +2291,7 @@ function getActiveCancellableRequest(): RequestRecord | null {
 }
 
 function autoResizePromptInput(): void {
-  const input = document.getElementById('promptInput') as HTMLTextAreaElement | null;
+  const input = document.getElementById('promptInput') as ComposerInput | null;
   if (!input) return;
   input.style.height = 'auto';
   const nextHeight = Math.min(200, Math.max(24, input.scrollHeight));
@@ -2294,8 +2299,8 @@ function autoResizePromptInput(): void {
   input.style.overflowY = input.scrollHeight > 200 ? 'auto' : 'hidden';
 }
 
-function isConversationNearBottom(scroller: HTMLElement): boolean {
-  return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 96;
+function isConversationNearBottom(scroller: HTMLElement, viewportHeight = scroller.clientHeight): boolean {
+  return scroller.scrollHeight - scroller.scrollTop - viewportHeight < 96;
 }
 
 function updateScrollBottomBtn(): void {
@@ -2318,7 +2323,7 @@ function scrollConversationToBottom(smooth = false): void {
 
 function syncComposerSendButton(): void {
   const sendBtn = el<HTMLButtonElement>('sendBtn');
-  const input = el<HTMLTextAreaElement>('promptInput');
+  const input = el<ComposerInput>('promptInput');
   const arrowIcon = document.getElementById('sendBtnArrowIcon');
   const stopIcon = document.getElementById('sendBtnStopIcon');
   const detail = state.activeDetail;
@@ -2350,6 +2355,7 @@ function syncComposerSendButton(): void {
 
 function renderHeaderAndComposer(): void {
   attachmentComposer.render();
+  syncOrchestratorUsageNotice();
   const detail = state.activeDetail;
   const headerName = el<HTMLSpanElement>('headerProjectName');
   const renameProjectBtn = document.getElementById('renameProjectBtn') as HTMLButtonElement | null;
@@ -2357,7 +2363,7 @@ function renderHeaderAndComposer(): void {
   const openFolderBtn = document.getElementById('openFolderBtn') as HTMLButtonElement | null;
   const emptyState = el<HTMLDivElement>('emptyState');
   const feedContainer = el<HTMLDivElement>('feedContainer');
-  const input = el<HTMLTextAreaElement>('promptInput');
+  const input = el<ComposerInput>('promptInput');
   const targetBtn = el<HTMLButtonElement>('targetPickerBtn');
   const engineBtn = document.getElementById('orchEnginePickerBtn') as HTMLButtonElement | null;
   const permBtn = el<HTMLButtonElement>('codexPermPickerBtn');
@@ -2904,7 +2910,8 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
   // 최종 답변이 나오면 진행 안내를 본문 대신 작업 로그에 남긴다.
   const hasFinalAnswer = Boolean(req.finalText?.trim()) && req.status !== 'waiting_user';
   const entries = hasFinalAnswer ? allEntries : allEntries.filter(entry => entry.kind !== 'commentary');
-  const isActive = ACTIVE_REQUEST_STATUSES.has(req.status);
+  const isUsageFailure = Boolean(usageNotice(req.error) || structuredUsageLimit(req.finalText));
+  const isActive = !isUsageFailure && ACTIVE_REQUEST_STATUSES.has(req.status);
   const isExpanded = state.expandedRequestLogs.has(req.requestId);
 
   const box = document.createElement('div');
@@ -2933,7 +2940,7 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
   } else {
     const endTs = entries.at(-1)?.ts ?? req.updatedAt ?? req.createdAt;
     const duration = formatWorkDuration(req.createdAt, endTs);
-    summary.textContent = formatCompletedWorkSummary(entries, duration, req.status);
+    summary.textContent = formatCompletedWorkSummary(entries, duration, isUsageFailure ? 'failed' : req.status);
   }
   toggle.appendChild(summary);
 
@@ -3039,6 +3046,9 @@ function buildInlineDelegationsElement(
     const delLogKey = `del:${del.delegationId}`;
     const isDelOpen = state.expandedInlineWorkerLogs.has(delLogKey);
     const replyBody = (del.replyText ?? del.summaryText ?? '').trim();
+    const replyNotice = del.status === 'failed' || del.status === 'timed_out'
+      ? usageNotice(replyBody, workerById.get(del.workerId))
+      : structuredUsageLimit(replyBody) ? usageNotice(replyBody, workerById.get(del.workerId)) : null;
 
     if (del.status === 'sent') {
       const actWrap = document.createElement('div');
@@ -3143,8 +3153,10 @@ function buildInlineDelegationsElement(
 
       const replyEl = document.createElement('div');
       replyEl.className = 'inline-delegation-reply';
-      replyEl.appendChild(renderMarkdownSafe(replyBody));
+      replyEl.appendChild(renderMarkdownSafe(replyNotice ?? replyBody));
       card.appendChild(replyEl);
+      const activity = card.querySelector(':scope > .inline-delegation-activity');
+      if (activity) card.appendChild(activity);
     } else if (del.status === 'timed_out' || del.status === 'failed') {
       const fallbackEl = document.createElement('div');
       fallbackEl.className = 'inline-delegation-waiting';
@@ -3160,9 +3172,12 @@ function buildInlineDelegationsElement(
 }
 
 function buildRequestGroupElement(req: RequestRecord, projectId: string, workerById: Map<string, WorkerRecord>): HTMLElement {
+  const limitNotice = usageNotice(req.error) ?? (structuredUsageLimit(req.finalText) ? usageNotice(req.finalText) : null);
+  const displayStatus = limitNotice ? 'failed' : req.status;
   const group = document.createElement('div');
   group.className = 'request-group';
   group.dataset.requestGroup = req.requestId;
+  group.dataset.chatUser = req.requestId;
 
   const userWrap = document.createElement('div');
   userWrap.className = 'user-bubble-wrap';
@@ -3181,22 +3196,25 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
 
   const turn = document.createElement('div');
   turn.className = 'assistant-turn';
-  turn.appendChild(buildThinkingBox(req));
+  turn.dataset.chatResponse = req.requestId;
 
   // 최종 답변 전과 사용자 질문 대기 중에는 진행 안내를 본문에 표시한다.
   const hasFinalAnswer = Boolean(req.finalText?.trim()) && req.status !== 'waiting_user';
   const commentaryEntries = getRequestProgressEntries(req).filter(e => e.kind === 'commentary');
-  if (!hasFinalAnswer && commentaryEntries.length > 0) {
-    const commentaryWrap = document.createElement('div');
-    commentaryWrap.className = 'assistant-commentary';
+  if (commentaryEntries.length > 0) {
     const seenTexts = new Set<string>();
     for (const c of commentaryEntries) {
+      const overlapsLaterUser = state.activeDetail?.requests.some(other => other.mode !== 'direct_worker'
+        && other.createdAt > req.createdAt && Date.parse(other.createdAt) > Date.parse(c.ts));
+      if (hasFinalAnswer && !overlapsLaterUser) continue;
       const text = (c.detail ?? c.summary).trim();
       if (!text || seenTexts.has(text)) continue;
       seenTexts.add(text);
+      const commentaryWrap = document.createElement('div');
+      commentaryWrap.className = 'assistant-turn assistant-commentary';
+      commentaryWrap.dataset.chatCommentary = req.requestId;
+      commentaryWrap.dataset.chatTime = c.ts;
       commentaryWrap.appendChild(renderMarkdownSafe(text));
-    }
-    if (commentaryWrap.childNodes.length > 0) {
       turn.appendChild(commentaryWrap);
     }
   }
@@ -3305,6 +3323,12 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     replyRow.append(replyInput, replyBtn);
     qBox.appendChild(replyRow);
     turn.appendChild(qBox);
+  } else if (limitNotice) {
+    const err = document.createElement('div');
+    err.className = 'assistant-error';
+    err.setAttribute('role', 'alert');
+    setUsageAlert(err, usageLimit(req.error) ? req.error : req.finalText);
+    turn.appendChild(err);
   } else if (req.finalText) {
     turn.appendChild(renderMarkdownSafe(req.finalText));
   } else if (req.error && req.status !== 'cancelled') {
@@ -3392,23 +3416,23 @@ function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange
   const footer = document.createElement('div');
   footer.className = 'assistant-footer';
 
-  const copyPayload = req.finalText
+  const copyPayload = limitNotice || req.finalText
     || commentaryEntries.map(c => (c.detail ?? c.summary).trim()).filter(Boolean).join('\n\n')
     || '';
   if (copyPayload) {
     footer.appendChild(createCopyIconButton(copyPayload, t('응답 복사')));
   }
 
-  const showStagePill = req.status !== 'completed' || req.mode === 'direct_worker' || req.round > 1;
+  const showStagePill = displayStatus !== 'completed' || req.mode === 'direct_worker' || req.round > 1;
   if (showStagePill) {
     const stagePill = document.createElement('span');
     const pillVariant = req.status === 'waiting_user' || req.status === 'waiting_approval'
       ? 'waiting'
-      : req.status === 'failed' || req.status === 'timed_out'
+      : displayStatus === 'failed' || displayStatus === 'timed_out'
         ? 'failed'
         : '';
     stagePill.className = `stage-pill${pillVariant ? ` ${pillVariant}` : ''}`;
-    stagePill.textContent = `${req.mode === 'direct_worker' ? `${t('직접')} · ` : ''}${statusLabel(req.status)}${req.round > 1 ? ` (${t('{round}차', { round: req.round })})` : ''}`;
+    stagePill.textContent = `${req.mode === 'direct_worker' ? `${t('직접')} · ` : ''}${statusLabel(displayStatus)}${req.round > 1 ? ` (${t('{round}차', { round: req.round })})` : ''}`;
     footer.appendChild(stagePill);
   }
 
@@ -3416,9 +3440,113 @@ function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange
   timeSpan.textContent = koreanClockTime(req.updatedAt || req.createdAt);
   footer.appendChild(timeSpan);
 
+  turn.appendChild(buildThinkingBox(req));
   turn.appendChild(footer);
   group.appendChild(turn);
   return group;
+}
+
+type UsageOwner = { aiEngine?: AiEngine; model?: string | null };
+
+function usageNotice(value: string | null | undefined, owner?: UsageOwner): string | null {
+  const limit = usageLimit(value);
+  if (limit === 'quota') {
+    const session = owner ?? state.activeDetail?.snapshot.codex;
+    const engine = session?.aiEngine ?? (owner ? 'agy' : 'codex');
+    const provider = state.usage?.providers?.find(item => item.id === engine);
+    const groups = provider?.groups ?? [];
+    const model = session?.model || resolveModelOption(engine === 'agy' ? getAgyCatalog() : state.models.codex, null)?.id || '';
+    const family = /gemini/i.test(model) ? /gemini/i
+      : /claude|gpt/i.test(model) ? /claude|gpt/i : null;
+    // 모델 그룹이 여럿이면 다른 모델의 초기화 시간을 대신 표시하지 않는다.
+    const windows = groups.length > 1
+      ? groups.find(group => family?.test(group.name + ' ' + (group.description ?? '')))
+      : groups[0] ?? provider ?? (engine === 'codex' ? state.usage?.codex : undefined);
+    const countdown = (window: UsageWindowSnapshot | null | undefined, weekly: boolean): string => {
+      if (!window || window.windowDurationMins !== (weekly ? 10080 : 300)) return t('확인 불가');
+      if (!window.resetsAt) return window.remainingPercent === 100 ? t('초기화 대기 없음') : t('확인 불가');
+      const reset = Date.parse(window.resetsAt);
+      if (!Number.isFinite(reset)) return t('확인 불가');
+      const minutes = Math.max(0, Math.ceil((reset - Date.now()) / 60_000));
+      return weekly
+        ? t('{days}일 {hours}시간 {minutes}분 후', { days: Math.floor(minutes / 1440), hours: Math.floor(minutes % 1440 / 60), minutes: minutes % 60 })
+        : t('{hours}시간 {minutes}분 후', { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
+    };
+    const weeklyExhausted = windows?.secondary?.windowDurationMins === 10080 && windows.secondary.usedPercent >= 100;
+    return [t('해당 모델의 사용량을 전부 소진했습니다.'),
+      t('5시간초기화: {time}', { time: weeklyExhausted ? t('주간 초기화 시 사용 가능') : countdown(windows?.primary, false) }),
+      t('주간초기화: {time}', { time: countdown(windows?.secondary, true) })].join('\n');
+  }
+  if (limit === 'rate') return t('AI 요청 제한에 도달했습니다. 잠시 후 다시 시도해 주세요.');
+  return null;
+}
+
+function setUsageAlert(element: HTMLElement, value: string | null | undefined, owner?: UsageOwner): void {
+  const session = owner ?? state.activeDetail?.snapshot.codex;
+  element.dataset.usageError = value ?? '';
+  element.dataset.usageEngine = session?.aiEngine ?? (owner ? 'agy' : 'codex');
+  element.dataset.usageModel = session?.model ?? '';
+  element.textContent = usageNotice(value, owner);
+}
+
+function refreshUsageAlerts(): void {
+  for (const element of document.querySelectorAll<HTMLElement>('[data-usage-error]')) {
+    const text = usageNotice(element.dataset.usageError, {
+      aiEngine: element.dataset.usageEngine as AiEngine, model: element.dataset.usageModel,
+    });
+    if (element.textContent !== text) element.textContent = text;
+  }
+}
+
+function arrangeChatTimeline(container: HTMLElement, records: readonly ChatTimelineRecord[]): void {
+  const users = new Map<string, HTMLElement>();
+  const responses = new Map<string, HTMLElement>();
+  const commentaries = new Map<string, HTMLElement[]>();
+  for (const record of records) {
+    const escaped = CSS.escape(record.requestId);
+    const user = container.querySelector<HTMLElement>('[data-chat-user="' + escaped + '"]');
+    const response = container.querySelector<HTMLElement>('[data-chat-response="' + escaped + '"]');
+    if (user) users.set(record.requestId, user);
+    const comments = Array.from(container.querySelectorAll<HTMLElement>('[data-chat-commentary="' + escaped + '"]'));
+    commentaries.set(record.requestId, comments);
+    comments.forEach(comment => comment.remove());
+    if (response) { responses.set(record.requestId, response); response.remove(); }
+  }
+  const shown = new Set<string>();
+  const timelineRecords = records.map(record => ({ ...record,
+    commentary: commentaries.get(record.requestId)?.map(comment => comment.dataset.chatTime!),
+  }));
+  for (const entry of chatTimeline(timelineRecords)) {
+    const node = entry.part === 'commentary' ? commentaries.get(entry.requestId)?.[entry.index!]
+      : (entry.part === 'user' ? users : responses).get(entry.requestId);
+    if (!node) continue;
+    node.classList.remove('hidden');
+    container.appendChild(node);
+    if (entry.part === 'assistant') shown.add(entry.requestId);
+  }
+  for (const [id, response] of responses) {
+    if (shown.has(id)) continue;
+    response.classList.add('hidden');
+    container.appendChild(response);
+  }
+}
+
+function syncOrchestratorUsageNotice(): void {
+  const feed = document.getElementById('messageFeed');
+  const detail = state.activeDetail;
+  if (!feed || !detail) return;
+  feed.querySelector('.orchestrator-usage-notice')?.remove();
+  const notice = usageNotice(detail.snapshot.codex.lastError);
+  // 이전 버전에서 직접 대화 오류가 메인 세션에 저장된 경우도 숨긴다.
+  if (detail.requests.some(record => record.mode === 'direct_worker'
+    && record.error && record.error === detail.snapshot.codex.lastError)) return;
+  const latest = detail.requests.filter(record => record.mode !== 'direct_worker').at(-1);
+  if (!notice || usageNotice(latest?.error) || structuredUsageLimit(latest?.finalText)) return;
+  const message = document.createElement('div');
+  message.className = 'assistant-error orchestrator-usage-notice';
+  message.setAttribute('role', 'alert');
+  setUsageAlert(message, detail.snapshot.codex.lastError);
+  feed.appendChild(message);
 }
 
 function renderTurnMinimap(): void {
@@ -3465,6 +3593,8 @@ function patchRequestGroup(requestId: string): void {
   const projectId = detail.snapshot.project.projectId;
   const workerById = new Map(detail.snapshot.workers.map(w => [w.workerId, w]));
   const nextEl = buildRequestGroupElement(req, projectId, workerById);
+  feed.querySelectorAll('[data-chat-commentary="' + CSS.escape(requestId) + '"]').forEach(node => node.remove());
+  feed.querySelector('[data-chat-response="' + CSS.escape(requestId) + '"]')?.remove();
   const existing = feed.querySelector<HTMLElement>(`[data-request-group="${CSS.escape(requestId)}"]`);
   if (existing) {
     existing.replaceWith(nextEl);
@@ -3474,6 +3604,8 @@ function patchRequestGroup(requestId: string): void {
     feed.appendChild(nextEl);
     renderTurnMinimap();
   }
+  arrangeChatTimeline(feed, detail.requests.filter(record => record.mode !== 'direct_worker'));
+  syncOrchestratorUsageNotice();
   if (wasNearBottom) scrollConversationToBottom(false);
   else updateScrollBottomBtn();
 }
@@ -3509,6 +3641,7 @@ function renderMessages(): void {
     desc.textContent = t('아래 입력창에서 바로 Codex에게 지시하거나, 우측 워커를 펼쳐 직접 대화 및 로그 확인을 진행할 수 있습니다.');
     placeholder.append(title, desc);
     feed.appendChild(placeholder);
+    syncOrchestratorUsageNotice();
     renderTurnMinimap();
     updateScrollBottomBtn();
     return;
@@ -3519,6 +3652,8 @@ function renderMessages(): void {
   for (const req of codexRequests) {
     feed.appendChild(buildRequestGroupElement(req, projectId, workerById));
   }
+  arrangeChatTimeline(feed, codexRequests);
+  syncOrchestratorUsageNotice();
   renderTurnMinimap();
   if (wasNearBottom) scrollConversationToBottom(false);
   else updateScrollBottomBtn();
@@ -3600,6 +3735,7 @@ interface WorkerReportItem {
   requestEventId: number | null;
   replyEventId: number | null;
   sortKey: number;
+  responseSortKey: number;
 }
 
 function collectWorkerReports(projectId: string, workerId: string): WorkerReportItem[] {
@@ -3629,6 +3765,7 @@ function collectWorkerReports(projectId: string, workerId: string): WorkerReport
         requestEventId: del.requestEventId,
         replyEventId: del.replyEventId,
         sortKey: (parentReq?.createdAt ? Date.parse(parentReq.createdAt) : 0) + del.round * 10,
+        responseSortKey: Date.parse(del.updatedAt ?? del.createdAt ?? parentReq?.updatedAt ?? '') || 0,
       });
     }
 
@@ -3646,6 +3783,7 @@ function collectWorkerReports(projectId: string, workerId: string): WorkerReport
         requestEventId: linkedDel?.requestEventId ?? null,
         replyEventId: linkedDel?.replyEventId ?? null,
         sortKey: Date.parse(req.createdAt) || 0,
+        responseSortKey: Date.parse(req.updatedAt) || 0,
       });
     }
   }
@@ -3668,6 +3806,7 @@ function collectWorkerReports(projectId: string, workerId: string): WorkerReport
     requestEventId: null,
     replyEventId: null,
     sortKey: idx,
+    responseSortKey: idx,
   }));
 }
 
@@ -3893,10 +4032,12 @@ function populateWorkerReportAndLogs(
     for (let idx = 0; idx < reports.length; idx++) {
       const item = reports[idx]!;
       const isLast = idx === reports.length - 1;
-      const isPending = item.status === 'working' || item.status === 'worker_working' || item.status === 'accepted';
+      const limitNotice = item.status !== 'completed' ? usageNotice(item.report, worker) : structuredUsageLimit(item.report) ? usageNotice(item.report, worker) : null;
+      const isPending = !limitNotice && (item.status === 'working' || item.status === 'worker_working' || item.status === 'accepted');
 
       const turnGroup = document.createElement('div');
       turnGroup.className = 'worker-turn-group';
+      turnGroup.dataset.chatUser = item.id;
 
       // 오른쪽 수신 메시지 말풍선 (Codex가 보냄 / 직접 지시)
       if (item.prompt || item.attachments?.length) {
@@ -3964,7 +4105,7 @@ function populateWorkerReportAndLogs(
 
       const turnStepsCount = filterWorkerStepsForTurn(logs, item).length;
       const arrow = isTurnLogOpen ? '▾' : '›';
-      if (isPending || (isLast && isWorking)) {
+      if (!limitNotice && (isPending || (isLast && isWorking))) {
         const dot = document.createElement('span');
         dot.className = 'thinking-dot active';
         const lbl = document.createElement('span');
@@ -3975,27 +4116,26 @@ function populateWorkerReportAndLogs(
       } else {
         const lbl = document.createElement('span');
         const stepBadge = turnStepsCount > 0 ? ` (${t('{count}단계', { count: turnStepsCount })})` : '';
-        lbl.textContent = item.status === 'completed'
+        lbl.textContent = item.status === 'completed' && !limitNotice
           ? `${t('작업 완료')}${stepBadge} ${arrow}`
-          : `${statusLabel(item.status)}${stepBadge} ${arrow}`;
+          : `${statusLabel(limitNotice ? 'failed' : item.status)}${stepBadge} ${arrow}`;
         workToggle.appendChild(lbl);
       }
-      replyWrap.appendChild(workToggle);
-
-      // 화살표 클릭 시 바로 이 자리 아래에 도구·명령·파일 변경 로그가 펼쳐짐
-      if (isTurnLogOpen) {
-        replyWrap.appendChild(buildWorkerInternalLogPanel(projectId, workerId, turnLogKey, logs, item));
-      }
-
       if (item.report) {
         const mdWrap = document.createElement('div');
         mdWrap.className = 'worker-report-md';
-        mdWrap.appendChild(renderMarkdownSafe(item.report));
+        if (limitNotice) {
+          mdWrap.classList.add('assistant-error');
+          mdWrap.setAttribute('role', 'alert');
+          setUsageAlert(mdWrap, item.report, worker);
+        } else {
+          mdWrap.appendChild(renderMarkdownSafe(item.report));
+        }
         replyWrap.appendChild(mdWrap);
 
         const foot = document.createElement('div');
         foot.className = 'worker-reply-footer';
-        foot.appendChild(createCopyIconButton(item.report, t('응답 복사')));
+        foot.appendChild(createCopyIconButton(limitNotice ?? item.report, t('응답 복사')));
         if (item.time) {
           const tm = document.createElement('span');
           tm.textContent = item.time;
@@ -4006,15 +4146,33 @@ function populateWorkerReportAndLogs(
         const note = document.createElement('div');
         note.className = 'muted-text';
         note.style.fontSize = '12px';
-        note.textContent = statusLabel(item.status);
+        note.textContent = statusLabel(limitNotice ? 'failed' : item.status);
         replyWrap.appendChild(note);
       }
 
+      const replyFooter = replyWrap.querySelector(':scope > .worker-reply-footer');
+      replyWrap.insertBefore(workToggle, replyFooter);
+      if (isTurnLogOpen) {
+        replyWrap.insertBefore(buildWorkerInternalLogPanel(projectId, workerId, turnLogKey, logs, item), replyFooter);
+      }
       turnGroup.appendChild(replyWrap);
+      replyWrap.dataset.chatResponse = item.id;
       thread.appendChild(turnGroup);
     }
+    arrangeChatTimeline(thread, reports.map(item => ({
+      requestId: item.id, status: item.status, createdAt: item.sortKey, updatedAt: item.responseSortKey,
+    })));
   }
 
+  const lastReport = reports.at(-1);
+  const reportHasUsageError = lastReport && (lastReport.status !== 'completed' ? usageNotice(lastReport.report) : structuredUsageLimit(lastReport.report));
+  if (usageNotice(worker?.lastError) && !reportHasUsageError) {
+    const notice = document.createElement('div');
+    notice.className = 'assistant-error';
+    notice.setAttribute('role', 'alert');
+    setUsageAlert(notice, worker?.lastError, worker);
+    thread.appendChild(notice);
+  }
   slot.appendChild(thread);
   if (autoScroll && wasNearBottom) {
     thread.scrollTop = thread.scrollHeight;
@@ -4324,7 +4482,7 @@ function patchWorkerCardElement(
 
   const errEl = body.querySelector<HTMLElement>('[data-role="worker-error"]');
   if (errEl) {
-    if (worker.lastError) {
+    if (worker.lastError && !usageNotice(worker.lastError)) {
       errEl.textContent = worker.lastError;
       errEl.classList.remove('hidden');
     } else {
@@ -5087,7 +5245,7 @@ function connectSse(projectId: string, afterSeq: number): void {
           state.activeDetail.latestSeq = parsed.seq;
         }
         if (parsed.delta && kind !== 'project.stopped' && kind !== 'project.folder_assigned' && kind !== 'hcom.db_reset') {
-          if (kind === 'request.finished') scheduleUsageRefresh();
+          if (kind === 'request.finished' || kind === 'request.failed') scheduleUsageRefresh();
           if (applyEventDelta(projectId, parsed.delta)) return;
         }
       } catch {}
@@ -5473,12 +5631,17 @@ function buildUsageTabsBar(
   return bar;
 }
 
+function isWeeklyUsageBlocked(window: UsageWindowSnapshot | null | undefined, weekly: UsageWindowSnapshot | null | undefined): boolean {
+  return window?.windowDurationMins === 300 && weekly?.windowDurationMins === 10080 && weekly.remainingPercent === 0;
+}
+
 function setUsageArcRemaining(arcId: string, remainingPercent: number | null): void {
   const path = document.getElementById(arcId);
   if (!path) return;
   // 기본은 100% 꽉 찬 상태로 표시하고, 사용할수록 남은 비율만큼 줄어든다.
   const pct = remainingPercent === null ? 100 : Math.max(0, Math.min(100, Math.round(remainingPercent)));
   path.setAttribute('stroke-dasharray', `${pct} 100`);
+  path.setAttribute('stroke-linecap', pct === 0 ? 'butt' : 'round');
   const sev = remainingPercent === null ? '' : remainingSeverityClass(pct);
   path.setAttribute('class', sev ? `usage-arc-fill ${sev}` : 'usage-arc-fill');
 }
@@ -5576,7 +5739,8 @@ function renderUsageHoverPopover(): void {
         }
         const windows = [group.primary, group.secondary].filter((w): w is UsageWindowSnapshot => Boolean(w));
         for (const win of windows) {
-          const rem = win.remainingPercent;
+          const weeklyBlocked = isWeeklyUsageBlocked(win, group.secondary);
+          const rem = weeklyBlocked ? 0 : win.remainingPercent;
           const sev = remainingSeverityClass(rem);
           const row = document.createElement('div');
           row.className = 'usage-hover-row';
@@ -5597,10 +5761,10 @@ function renderUsageHoverPopover(): void {
           fill.style.width = `${rem}%`;
           track.appendChild(fill);
 
-          if (win.resetsAt) {
+          if (win.resetsAt || weeklyBlocked) {
             const sub = document.createElement('div');
             sub.className = 'usage-hover-sub';
-            sub.textContent = formatResetCountdown(win.resetsAt);
+            sub.textContent = weeklyBlocked ? t('주간 초기화 시 사용 가능') : formatResetCountdown(win.resetsAt);
             row.append(top, track, sub);
           } else {
             row.append(top, track);
@@ -5668,7 +5832,8 @@ function renderUsage(): void {
   const activeEngine = getOrchestratorEngine(state.activeDetail?.snapshot.codex);
   const ringProvider = connected.find(p => p.id === activeEngine && (p.primary || p.secondary))
     ?? connected.find(p => p.primary || p.secondary);
-  setUsageArcRemaining('usageArc5h', ringProvider?.primary ? ringProvider.primary.remainingPercent : null);
+  setUsageArcRemaining('usageArc5h', isWeeklyUsageBlocked(ringProvider?.primary, ringProvider?.secondary)
+    ? 0 : ringProvider?.primary ? ringProvider.primary.remainingPercent : null);
   setUsageArcRemaining('usageArcWeek', ringProvider?.secondary ? ringProvider.secondary.remainingPercent : null);
 
   const hoverPop = document.getElementById('usageHoverPopover');
@@ -5758,7 +5923,8 @@ function renderUsageModal(): void {
       }
       const windows = [grp.primary, grp.secondary].filter((w): w is UsageWindowSnapshot => Boolean(w));
       for (const win of windows) {
-        const rem = win.remainingPercent;
+        const weeklyBlocked = isWeeklyUsageBlocked(win, grp.secondary);
+        const rem = weeklyBlocked ? 0 : win.remainingPercent;
         const sev = remainingSeverityClass(rem);
         const block = document.createElement('div');
         block.className = 'usage-meter-block';
@@ -5783,10 +5949,11 @@ function renderUsageModal(): void {
         const sub = document.createElement('div');
         sub.className = 'usage-meter-sub';
         const resetTxt = document.createElement('span');
-        resetTxt.textContent = formatResetCountdown(win.resetsAt);
+        resetTxt.textContent = weeklyBlocked ? t('주간 초기화 시 사용 가능') : formatResetCountdown(win.resetsAt);
         const usedTxt = document.createElement('span');
         usedTxt.textContent = t('{pct}% 사용됨', { pct: win.usedPercent });
-        sub.append(resetTxt, usedTxt);
+        sub.appendChild(resetTxt);
+        if (!weeklyBlocked) sub.appendChild(usedTxt);
 
         block.append(top, track, sub);
         card.appendChild(block);
@@ -5886,6 +6053,7 @@ async function loadUsage(refresh = false): Promise<void> {
     if (state.usageReqSeq === reqSeq) {
       state.usageLoading = false;
       renderUsage();
+      refreshUsageAlerts();
     }
   }
 }
@@ -6836,20 +7004,43 @@ function renderComposerAutocomplete(): void {
   activeEl?.scrollIntoView({ block: 'nearest' });
 }
 
-async function fetchProjectSlashCommands(projectId: string, engine: string): Promise<Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }>> {
+function fetchProjectSlashCommands(projectId: string, engine: string): Promise<Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }>> {
   const cacheKey = `${projectId}:${engine}`;
   const cached = state.slashCommandsCache.get(cacheKey);
   if (cached) return cached;
-  try {
-    const res = await api<{ commands?: Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }> }>(
-      `/api/projects/${encodeURIComponent(projectId)}/commands`,
-    );
-    const items = Array.isArray(res.commands) ? res.commands : [];
-    state.slashCommandsCache.set(cacheKey, items);
-    return items;
-  } catch {
-    return [];
-  }
+  const pending = api<{ commands?: Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }> }>(
+    `/api/projects/${encodeURIComponent(projectId)}/commands?refresh=1`,
+  ).then(res => Array.isArray(res.commands) ? res.commands : []).catch(() => []);
+  state.slashCommandsCache.set(cacheKey, pending);
+  return pending;
+}
+
+function tokenizeComposerSkill(): void {
+  const projectId = state.selectedProjectId;
+  const input = el<ComposerInput>('promptInput');
+  const value = input.value;
+  const matches = Array.from(value.matchAll(/(?:^|\s)\/([a-zA-Z0-9._-]+)(?=\s)/g))
+    .map(match => ({ name: match[1]!, start: match.index + match[0].length - match[1]!.length - 1 }))
+    .filter(match => !input.hasSkillAt(match.start));
+  if (!projectId || matches.length === 0) return;
+  const engine = state.projects.find(p => p.project.projectId === projectId)?.codex.aiEngine ?? 'codex';
+  void fetchProjectSlashCommands(projectId, engine).then(items => {
+    if (state.selectedProjectId !== projectId || input.value !== value) return;
+    const start = input.selectionStart, end = input.selectionEnd;
+    let changed = false;
+    for (const match of matches.reverse()) {
+      const skill = items.find(item => item.source === 'skill' && item.name.toLowerCase() === match.name.toLowerCase());
+      if (!skill) continue;
+      input.insertSkill(match.start, match.start + match.name.length + 1, skill.name);
+      changed = true;
+    }
+    if (changed) {
+      input.setSelectionRange(start, end);
+      closeComposerAutocomplete();
+      autoResizePromptInput();
+      syncComposerSendButton();
+    }
+  });
 }
 
 function setComposerModeChip(mode: 'btw' | 'plan' | 'fast' | 'review' | null): void {
@@ -6890,7 +7081,7 @@ async function handleCompactProjectSession(projectId: string): Promise<void> {
 
 function executeBuiltinSlashCommand(commandName: string, projectId: string): boolean {
   const normalized = commandName.trim().toLowerCase();
-  const input = el<HTMLTextAreaElement>('promptInput');
+  const input = el<ComposerInput>('promptInput');
   if (normalized === 'btw' || normalized === 'plan' || normalized === 'fast' || normalized === 'review') {
     input.value = '';
     setComposerModeChip(normalized);
@@ -6945,7 +7136,7 @@ function applyComposerAutocompleteItem(index: number): void {
     closeComposerAutocomplete();
     return;
   }
-  const input = el<HTMLTextAreaElement>('promptInput');
+  const input = el<ComposerInput>('promptInput');
   if (item.kind === 'builtin' && item.commandName) {
     closeComposerAutocomplete();
     executeBuiltinSlashCommand(item.commandName, projectId);
@@ -6953,6 +7144,19 @@ function applyComposerAutocompleteItem(index: number): void {
   }
   const before = input.value.slice(0, state.acStart);
   const after = input.value.slice(state.acEnd);
+  if (item.kind === 'skill') {
+    const name = item.insertText.trim().slice(1);
+    input.insertSkill(state.acStart, state.acEnd, name);
+    const cursor = state.acStart + name.length + 1;
+    closeComposerAutocomplete();
+    input.focus();
+    input.setSelectionRange(cursor, cursor);
+    if (/^\s/.test(after)) input.setSelectionRange(cursor + 1, cursor + 1);
+    else input.insertText(' ');
+    autoResizePromptInput();
+    syncComposerSendButton();
+    return;
+  }
   const nextVal = `${before}${item.insertText}${after}`;
   const nextCursor = before.length + item.insertText.length;
   input.value = nextVal;
@@ -6965,7 +7169,7 @@ function applyComposerAutocompleteItem(index: number): void {
 
 function updateComposerAutocomplete(): void {
   const projectId = state.selectedProjectId;
-  const input = document.getElementById('promptInput') as HTMLTextAreaElement | null;
+  const input = document.getElementById('promptInput') as ComposerInput | null;
   if (!projectId || !input || input.disabled) {
     closeComposerAutocomplete();
     return;
@@ -6977,6 +7181,7 @@ function updateComposerAutocomplete(): void {
     return;
   }
 
+  const openingSlash = trigger.kind === 'slash' && (!state.acOpen || state.acKind !== 'slash' || state.acStart !== trigger.start);
   state.acOpen = true;
   state.acKind = trigger.kind;
   state.acQuery = trigger.query;
@@ -6989,10 +7194,12 @@ function updateComposerAutocomplete(): void {
   if (trigger.kind === 'slash') {
     const engine = snap?.codex.aiEngine ?? 'codex';
     const seq = ++state.acReqSeq;
-    const cached = state.slashCommandsCache.get(`${projectId}:${engine}`);
+    const cacheKey = `${projectId}:${engine}`;
+    if (openingSlash) state.slashCommandsCache.delete(cacheKey);
+    const cached = state.slashCommandsCache.get(cacheKey);
     const buildSlashItems = (raw: Array<{ name: string; description: string; source: 'builtin' | 'skill'; scope?: 'project' | 'user' }>) => {
       const filtered = raw.filter(c => !needle || c.name.toLowerCase().includes(needle) || c.description.toLowerCase().includes(needle));
-      state.acItems = filtered.slice(0, 25).map(c => ({
+      state.acItems = filtered.map(c => ({
         kind: c.source,
         label: `/${c.name}`,
         description: c.description,
@@ -7004,16 +7211,15 @@ function updateComposerAutocomplete(): void {
       state.acLoading = false;
       renderComposerAutocomplete();
     };
-    if (cached) {
-      buildSlashItems(cached);
-    } else {
+    if (!cached) {
+      state.acItems = [];
       state.acLoading = true;
       renderComposerAutocomplete();
-      void fetchProjectSlashCommands(projectId, engine).then(raw => {
-        if (state.acReqSeq !== seq || !state.acOpen || state.acKind !== 'slash') return;
-        buildSlashItems(raw);
-      });
     }
+    void fetchProjectSlashCommands(projectId, engine).then(raw => {
+      if (state.acReqSeq !== seq || !state.acOpen || state.acKind !== 'slash') return;
+      buildSlashItems(raw);
+    });
     return;
   }
 
@@ -7065,7 +7271,7 @@ async function handleSendPrompt(): Promise<void> {
   const projectId = state.selectedProjectId;
   if (!projectId) return;
   closeComposerAutocomplete();
-  const input = el<HTMLTextAreaElement>('promptInput');
+  const input = el<ComposerInput>('promptInput');
   let prompt = input.value.trim();
   const activeMode = state.composerModeChip;
   const hasAttachments = attachmentComposer.hasFiles(projectId);
@@ -7356,6 +7562,17 @@ function bindEvents(): void {
   });
 
   const conversationScroll = el<HTMLElement>('conversationScroll');
+  let previousConversationHeight = conversationScroll.clientHeight;
+  const conversationResizeObserver = new ResizeObserver(() => {
+    const height = conversationScroll.clientHeight;
+    if (height === previousConversationHeight) return;
+    // 첨부·입력창 확장 전의 높이로 맨 아래를 보고 있었는지 판단한다.
+    const followBottom = isConversationNearBottom(conversationScroll, previousConversationHeight);
+    previousConversationHeight = height;
+    if (followBottom) scrollConversationToBottom(false);
+    else updateScrollBottomBtn();
+  });
+  conversationResizeObserver.observe(conversationScroll);
   conversationScroll.addEventListener('scroll', () => {
     updateScrollBottomBtn();
   }, { passive: true });
@@ -7697,12 +7914,12 @@ function bindEvents(): void {
     }
   });
 
-  const promptInput = el<HTMLTextAreaElement>('promptInput');
+  const promptInput = el<ComposerInput>('promptInput');
   document.getElementById('composerBtwChip')?.addEventListener('click', () => {
     setComposerModeChip(null);
     promptInput.focus();
   });
-  promptInput.addEventListener('input', () => {
+  promptInput.addEventListener('input', event => {
     if (!state.composerModeChip) {
       const chipTrigger = promptInput.value.match(/^\/(btw|plan|fast|review)\s+([\s\S]*)$/i);
       if (chipTrigger) {
@@ -7715,6 +7932,7 @@ function bindEvents(): void {
     autoResizePromptInput();
     syncComposerSendButton();
     updateComposerAutocomplete();
+    if (!(event instanceof InputEvent) || !event.isComposing) tokenizeComposerSkill();
   });
   promptInput.addEventListener('click', () => {
     updateComposerAutocomplete();
@@ -7992,7 +8210,10 @@ async function bootstrap(): Promise<void> {
   void loadModels(false);
   void loadUsage(false);
   window.setInterval(() => {
-    if (!document.hidden) tickLiveElapsedTimers();
+    if (!document.hidden) {
+      tickLiveElapsedTimers();
+      refreshUsageAlerts();
+    }
   }, 1000);
 }
 

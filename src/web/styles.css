@@ -1510,6 +1510,13 @@ html[data-theme="dark"] .banner-notice {
   box-shadow: 0 0 13px rgba(59, 130, 246, 0.48), inset 0 0 5px rgba(59, 130, 246, 0.22);
 }
 
+.composer-inline-skill {
+  display: inline;
+  margin: 0 2px;
+  vertical-align: baseline;
+  white-space: nowrap;
+}
+
 .composer-btw-chip.is-mode-plan {
   border-color: rgba(139, 92, 246, 0.65);
   background: rgba(139, 92, 246, 0.1);
@@ -1646,6 +1653,9 @@ html[data-theme="dark"] .banner-notice {
 }
 
 .composer-input {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   width: 100%;
   border: none;
   outline: none;
@@ -1662,6 +1672,12 @@ html[data-theme="dark"] .banner-notice {
 
 .composer-input::placeholder {
   color: #a3a3ae;
+}
+
+hcom-composer:empty::before {
+  content: attr(placeholder);
+  color: #a3a3ae;
+  pointer-events: none;
 }
 
 .composer-toolbar {

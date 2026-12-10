@@ -3,6 +3,16 @@
  * AI 프롬프트, 프로젝트명, 대화 내용, CLI 원문은 번역 대상에서 제외한다.
  */
 export const EN_DICTIONARY: Readonly<Record<string, string>> = {
+  '스킬 {name} 제거': 'Remove skill {name}',
+  '해당 모델의 사용량을 전부 소진했습니다.': 'This model has no usage quota remaining.',
+  '5시간초기화: {time}': '5-hour reset: {time}',
+  '주간초기화: {time}': 'Weekly reset: {time}',
+  '주간 초기화 시 사용 가능': 'Available after the weekly reset',
+  '확인 불가': 'Unavailable',
+  '초기화 대기 없음': 'No reset pending',
+  '{hours}시간 {minutes}분 후': 'In {hours}h {minutes}m',
+  '{days}일 {hours}시간 {minutes}분 후': 'In {days}d {hours}h {minutes}m',
+  'AI 요청 제한에 도달했습니다. 잠시 후 다시 시도해 주세요.': 'This AI has reached its request rate limit. Please try again shortly.',
   '자동 업데이트 관리': 'Automatic updates',
   '사진·동영상 첨부': 'Attach photos or videos',
   '{name} 미리보기': 'Preview {name}',
