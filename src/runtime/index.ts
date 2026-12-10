@@ -1,3 +1,4 @@
+import { usageLimit } from '../web/usage-limit.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
@@ -2284,7 +2285,9 @@ export class ProjectManager {
         pendingQuestionOptions: [],
         error: '사용자 요청에 의해 취소되었습니다.',
       });
-      this.store.updateCodexSession(projectId, { status: runtime?.codex ? 'ready' : 'stopped', lastError: null });
+      if (existing?.mode !== 'direct_worker') {
+        this.store.updateCodexSession(projectId, { status: runtime?.codex ? 'ready' : 'stopped', lastError: null });
+      }
       if (fallbackWorkerId) {
         const curW = this.store.getWorker(projectId, fallbackWorkerId);
         if (curW && curW.status !== 'stopped' && curW.status !== 'disconnected' && curW.status !== 'error') {
@@ -2308,7 +2311,7 @@ export class ProjectManager {
         this.store.updateDelegation(projectId, del.delegationId, { status: delStatus });
         const curWorker = this.store.getWorker(projectId, del.workerId);
         const keepDeadStatus = curWorker && (curWorker.status === 'stopped' || curWorker.status === 'disconnected' || curWorker.status === 'error');
-        const nextWorkerStatus: WorkerSessionStatus = status === 'needs_attention'
+        const nextWorkerStatus: WorkerSessionStatus = usageLimit(message) === 'quota' ? 'error' : status === 'needs_attention'
           ? 'needs_attention'
           : keepDeadStatus
             ? curWorker.status
@@ -2334,7 +2337,9 @@ export class ProjectManager {
       : codexConnected
         ? 'ready'
         : (this.store.getCodexSession(projectId)?.status === 'error' ? 'error' : 'stopped');
-    this.store.updateCodexSession(projectId, { status: codexNextStatus, lastError: message });
+    if (existing?.mode !== 'direct_worker') {
+      this.store.updateCodexSession(projectId, { status: codexNextStatus, lastError: message });
+    }
     this.emitEvent(projectId, 'request.failed', { requestId, status, error: message });
     return updated;
   }
@@ -2649,7 +2654,7 @@ export class ProjectManager {
             });
             const curWorker = this.store.getWorker(projectId, pending.worker.workerId);
             const keepDead = curWorker && (curWorker.status === 'stopped' || curWorker.status === 'disconnected' || curWorker.status === 'error');
-            const nextWorkerStatus: WorkerSessionStatus = keepDead ? curWorker.status : 'ready';
+            const nextWorkerStatus: WorkerSessionStatus = usageLimit(errorMessage) === 'quota' ? 'error' : keepDead ? curWorker.status : 'ready';
             this.store.updateWorker(projectId, pending.worker.workerId, { status: nextWorkerStatus, lastError: errorMessage });
             this.emitEvent(projectId, 'worker.status', { workerId: pending.worker.workerId, status: nextWorkerStatus, lastError: errorMessage });
             this.emitEvent(projectId, 'request.worker_working', {
