@@ -8,6 +8,7 @@ const { build, Platform, Arch } = require('electron-builder') as typeof import('
 const root = fileURLToPath(new URL('..', import.meta.url));
 const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
 const testing = process.env.HCOM_INSTALLER_TEST_BUILD === '1';
+const devBuild = process.env.HCOM_DEV_BUILD === '1';
 const productName = testing ? 'hcom_gui_test' : 'hcom_gui';
 const guid = testing ? '1956a802-a4d5-42fd-b82d-f197c0622fc4' : manifest.build.nsis.guid;
 const output = join(root, 'release', testing ? 'installer-test' : 'installer');
@@ -53,6 +54,6 @@ await build({
     files: ['*.cjs', 'ui/**/*', 'package.json'],
     extraResources: [{ from: payloadPath, to: 'payload.exe' }, { from: join(output, 'payload.json'), to: 'payload.json' }],
     win: { icon: join(root, 'build', 'icon.ico'), executableName: productName + '_setup' },
-    portable: { artifactName: productName + '-${version}-x64-setup.exe', unpackDirName: false, requestExecutionLevel: 'user' },
+    portable: { artifactName: productName + '-${version}' + (devBuild ? 'b' : '') + '-x64-setup.exe', unpackDirName: false, requestExecutionLevel: 'user' },
   },
 });
