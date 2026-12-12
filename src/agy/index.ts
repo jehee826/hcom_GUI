@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { promisify } from 'node:util';
 import { dirname, isAbsolute, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { CodexSandboxMode, DynamicTool, Progress, TurnInput, ToolResult, TurnResult } from '../codex/index.ts';
@@ -18,6 +19,7 @@ export interface AgyOrchestratorOptions {
   readonly sandbox?: CodexSandboxMode;
   readonly timeoutMs?: number;
   readonly developerInstructions?: string;
+  readonly ephemeral?: boolean;
   readonly dynamicTools?: DynamicTool[];
   readonly onToolCall?: (params: Record<string, unknown>) => Promise<ToolResult>;
   readonly onProgress?: (event: Progress) => void;
@@ -369,11 +371,13 @@ export class AgyOrchestratorSession {
         const evName = typeof parsed.event === 'string' ? parsed.event : '';
         const topConvId = asNonEmpty(parsed.conversation_id);
         if (topConvId) conversationId = topConvId;
+        if (topConvId && this.options.ephemeral) this.threadId = topConvId;
 
         if (evName === 'step_update') {
           const step = asObj(parsed.step_update);
           const stepConvId = asNonEmpty(step.conversation_id);
           if (stepConvId) conversationId = stepConvId;
+          if (stepConvId && this.options.ephemeral) this.threadId = stepConvId;
           const stepType = typeof step.step_type === 'string' ? step.step_type : '';
           const stepState = typeof step.state === 'string' ? step.state : '';
           const stepIndex = typeof step.step_index === 'number' ? step.step_index : -1;
@@ -435,6 +439,7 @@ export class AgyOrchestratorSession {
           }
           const resConvId = asNonEmpty(res.conversation_id);
           if (resConvId) conversationId = resConvId;
+          if (resConvId && this.options.ephemeral) this.threadId = resConvId;
           if (typeof res.status === 'string') finalStatus = res.status;
           if (typeof res.response === 'string') finalResponse = res.response;
           const usage = asObj(res.usage);
@@ -517,7 +522,16 @@ export class AgyOrchestratorSession {
     const child = this.activeChild;
     this.activeChild = undefined;
     if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise<void>(resolve => child.once('close', () => resolve()));
       killProcessTree(child);
+      await exited;
+    }
+    if (this.options.ephemeral && this.threadId && !isPendingAgyThreadId(this.threadId)) {
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(this.threadId)) throw new Error('임시 Antigravity 세션 ID가 잘못되었습니다.');
+      await promisify(execFile)(this.options.command, ['conversations', 'clean', '--yes', this.threadId], {
+        cwd: this.options.cwd, env: sessionEnvironment(this.options.env, this.options.hcomDir), windowsHide: true, timeout: 10_000,
+      });
+      this.threadId = undefined;
     }
   }
 }

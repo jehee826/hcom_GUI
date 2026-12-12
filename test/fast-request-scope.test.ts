@@ -46,10 +46,7 @@ test('isFastRequestPrompt와 모드 지시 빌더는 접두부/raw /fast만 인�
   assert.match(fastInst, /다음 새 요청에서는 기본/);
 
   const normalInst = buildRequestModeInstructions('일반 요청');
-  assert.match(normalInst, /기본 모드/);
-  assert.match(normalInst, /이어지지 않으며/);
-  assert.match(normalInst, /위임할 수 있습니다/);
-  assert.match(normalInst, /강제 위임은 하지 마세요/);
+  assert.equal(normalInst, '');
 
   const devInst = buildOrchestratorDeveloperInstructions('Demo', []);
   assert.match(devInst, /해당 요청 1회/);
@@ -281,7 +278,7 @@ test('/fast 요청은 ask_user 재개까지 위임을 차단하고 다음 일반
     const normalReq = await manager.submitRequest(projectId, 'req-normal-2', '이제 워커에게 위임해줘');
     assert.equal(normalReq.status, 'completed');
     assert.equal(normalReq.finalText, '위임 검수 후 완료함');
-    assert.match(capturedTexts[2] ?? '', /\[현재 요청 모드 지시 — 기본 모드\]/);
+    assert.equal(capturedTexts[2], '이제 워커에게 위임해줘');
     assert.equal(hcomSendCount, 1);
   } finally {
     await manager.shutdownAll();
