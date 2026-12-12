@@ -4204,3 +4204,12 @@ html[data-theme="dark"] .modal-backdrop {
     box-shadow: var(--shadow-modal);
   }
 }
+.session-activity {
+  padding: 9px 24px;
+  color: var(--text-secondary, #64748b);
+  background: var(--bg-secondary, #f8fafc);
+  font-size: 13px;
+}
+.session-activity::before { content: '◌'; display: inline-block; margin-right: 7px; animation: session-spin 1.2s linear infinite; }
+@keyframes session-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .session-activity::before { animation: none; } }
