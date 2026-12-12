@@ -108,7 +108,7 @@ export class CodexSession {
   async deleteThread(threadId: string): Promise<void> {
     if (!nonempty(threadId) || this.threadId === threadId) throw new Error('정리할 세션을 먼저 닫아 주세요.');
     try { await this.request('thread/delete', { threadId }); }
-    catch (error) { if (!/not found|does not exist|no such thread|unknown thread/i.test(String(error))) throw error; }
+    catch (error) { if (!/not found|does not exist|no such thread|unknown thread|no rollout found/i.test(String(error))) throw error; }
   }
   async compactThread(): Promise<void> {
     const result = await this.runOperation(undefined);
