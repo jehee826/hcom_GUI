@@ -114,6 +114,7 @@ interface HandoffRecord {
 }
 
 interface ProjectSnapshot {
+  compacting?: boolean;
   project: ProjectRecord;
   codex: CodexRecord;
   workers: WorkerRecord[];
@@ -193,6 +194,7 @@ interface DelegationRecord {
 }
 
 interface EventDelta {
+  compacting?: boolean;
   project?: ProjectRecord;
   codex?: CodexRecord;
   worker?: WorkerRecord;
@@ -2355,7 +2357,30 @@ function syncComposerSendButton(): void {
   stopIcon?.classList.toggle('hidden', !showStop);
 }
 
+let projectSseDisconnected = false;
+
+function renderSessionActivity(): void {
+  const element = document.getElementById('sessionActivity');
+  if (!element) return;
+  const text = !navigator.onLine ? t('연결 중… 인터넷 연결을 기다리고 있습니다.')
+    : projectSseDisconnected ? t('연결 중… 앱 서버에 다시 연결하고 있습니다.')
+    : state.activeDetail?.snapshot.compacting ? t('컨텍스트 압축 중…') : '';
+  element.textContent = text;
+  element.classList.toggle('hidden', !text);
+}
+
+function readableChatError(raw: string): string {
+  if (/httpConnectionFailed|responseStreamConnectionFailed|responseStreamDisconnected|error sending request|ECONNRESET|network unreachable/i.test(raw)) {
+    return t('네트워크 연결이 끊겼습니다. 연결이 돌아오면 같은 대화에서 이어서 요청해 주세요. 실행 중이던 작업은 자동으로 다시 실행하지 않았습니다.');
+  }
+  try {
+    const parsed = JSON.parse(raw) as { message?: string };
+    return parsed.message || raw;
+  } catch { return t(raw); }
+}
+
 function renderHeaderAndComposer(): void {
+  renderSessionActivity();
   attachmentComposer.render();
   syncOrchestratorUsageNotice();
   const detail = state.activeDetail;
@@ -2503,7 +2528,7 @@ function pickCodexHeadline(entries: readonly ProgressLogEntry[], status: string)
     const entry = entries[i]!;
     if (entry.kind === 'command_output' || entry.kind === 'answer_streaming' || entry.kind === 'liveness') continue;
     const text = entry.summary.trim();
-    if (text) return text;
+    if (text) return t(text);
   }
   return activePhaseLabel(status);
 }
@@ -3336,7 +3361,7 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
   } else if (req.error && req.status !== 'cancelled') {
     const err = document.createElement('div');
     err.className = 'assistant-error';
-    err.textContent = `[${statusLabel(req.status)}] ${req.error}`;
+    err.textContent = `[${statusLabel(req.status)}] ${readableChatError(req.error)}`;
     turn.appendChild(err);
   }
 
@@ -5070,6 +5095,11 @@ function applyEventDelta(projectId: string, delta: EventDelta): boolean {
     state.dirtyHeader = true;
     applied = true;
   }
+  if (delta.compacting !== undefined) {
+    detail.snapshot = { ...detail.snapshot, compacting: delta.compacting };
+    state.dirtyHeader = true;
+    applied = true;
+  }
 
   if (delta.worker) {
     const workers = [...detail.snapshot.workers];
@@ -5139,6 +5169,7 @@ function applyEventDelta(projectId: string, delta: EventDelta): boolean {
 }
 
 function closeSse(): void {
+  projectSseDisconnected = false;
   if (state.eventSource) {
     state.eventSource.close();
     state.eventSource = null;
@@ -5203,6 +5234,7 @@ function connectGlobalSse(): void {
           ...(parsed.delta.project ? { project: parsed.delta.project } : {}),
           ...(parsed.delta.codex ? { codex: parsed.delta.codex } : {}),
           ...(parsed.delta.handoff ? { handoff: parsed.delta.handoff } : {}),
+          ...(parsed.delta.compacting !== undefined ? { compacting: parsed.delta.compacting } : {}),
           workers: nextWorkers,
         };
         renderProjectList();
@@ -5219,8 +5251,10 @@ function connectSse(projectId: string, afterSeq: number): void {
   const source = new EventSource(url);
   state.eventSource = source;
   let sseDisconnected = false;
-  source.onerror = () => { sseDisconnected = true; };
+  source.onerror = () => { sseDisconnected = true; projectSseDisconnected = true; renderSessionActivity(); };
   source.onopen = () => {
+    projectSseDisconnected = false;
+    renderSessionActivity();
     if (sseDisconnected && state.selectedProjectId === projectId) {
       sseDisconnected = false;
       scheduleProjectRefresh(projectId);
@@ -5228,6 +5262,7 @@ function connectSse(projectId: string, afterSeq: number): void {
   };
 
   const structuralKinds = [
+    'codex.compaction',
     'project.registered',
     'project.renamed',
     'project.folder_assigned',
@@ -7087,7 +7122,7 @@ function setComposerModeChip(mode: 'btw' | 'plan' | 'fast' | 'review' | null): v
 
 async function handleCompactProjectSession(projectId: string): Promise<void> {
   try {
-    showNotice(t('대화 맥락을 압축해 새 세션으로 인계하는 중...'), false, 2000);
+    applyEventDelta(projectId, { compacting: true });
     const res = await api<{ snapshot: ProjectSnapshot; compactedCount: number }>(
       `/api/projects/${encodeURIComponent(projectId)}/compact`,
       { method: 'POST' },
@@ -7097,9 +7132,11 @@ async function handleCompactProjectSession(projectId: string): Promise<void> {
       if (idx >= 0) state.projects[idx] = res.snapshot;
       renderProjectList();
     }
-    showNotice(t('최근 {count}턴 맥락을 요약 압축했습니다. 다음 메시지부터 가벼운 새 세션으로 이어집니다.', { count: res.compactedCount }), false, 3200);
+    showNotice(t('기존 세션의 컨텍스트를 압축했습니다. 같은 대화에서 계속할 수 있습니다.'), false, 3200);
   } catch (error) {
-    showNotice(error instanceof Error ? error.message : String(error), true);
+    showNotice(readableChatError(error instanceof Error ? error.message : String(error)), true);
+  } finally {
+    applyEventDelta(projectId, { compacting: false });
   }
 }
 
@@ -7989,7 +8026,7 @@ function bindEvents(): void {
         renderComposerAutocomplete();
         return;
       }
-      if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+      if ((event.key === 'Tab' && !event.shiftKey) || (event.key === 'Enter' && !event.shiftKey)) {
         event.preventDefault();
         applyComposerAutocompleteItem(state.acActiveIndex);
         return;
@@ -8196,6 +8233,11 @@ async function handleRunCliUpdate(key: 'codex' | 'hcom' | 'agy', label: string):
 }
 
 async function bootstrap(): Promise<void> {
+  window.addEventListener('offline', renderSessionActivity);
+  window.addEventListener('online', () => {
+    renderSessionActivity();
+    if (state.selectedProjectId) scheduleProjectRefresh(state.selectedProjectId);
+  });
   window.addEventListener('pagehide', () => {
     for (const [projectId, threads] of state.sideChatsByProject) {
       for (const thread of threads) {
