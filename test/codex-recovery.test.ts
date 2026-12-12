@@ -10,10 +10,11 @@ import { ProjectManager, type HcomClient } from '../src/runtime/index.ts';
 const server = String.raw`
 const rl=require('readline').createInterface({input:process.stdin});
 const send=m=>process.stdout.write(JSON.stringify(m)+'\n');
+let deleted=false;
 rl.on('line',line=>{const m=JSON.parse(line);if(!m.id)return;
 if(m.method==='initialize')return send({id:m.id,result:{}});
 if(m.method==='thread/start'||m.method==='thread/resume')return send({id:m.id,result:{thread:{id:'original'}}});
-if(m.method==='thread/delete')return send({id:m.id,result:{}});
+if(m.method==='thread/delete'){if(deleted)return send({id:m.id,error:{code:-32600,message:'no rollout found for thread id gone'}});deleted=true;return send({id:m.id,result:{}});}
 if(m.method==='thread/compact/start'){
  send({method:'turn/started',params:{threadId:'original',turn:{id:'compact'}}});
  send({method:'item/started',params:{threadId:'original',turnId:'compact',item:{type:'contextCompaction'}}});
@@ -32,6 +33,8 @@ test('압축은 기존 스레드에서 완료를 기다리며 연결 재시도�
   const events: string[] = [];
   const client = await CodexSession.connect({ command: process.execPath, args: ['-e', server], cwd: process.cwd(), env: process.env, onProgress: e => events.push(e.method) });
   try {
+    await client.deleteThread('gone');
+    await client.deleteThread('gone');
     await client.resumeThread('original');
     await client.compactThread();
     assert.ok(events.includes('item/started'));
