@@ -494,6 +494,18 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
+  app.get('/api/projects/:projectId/codex/sessions', async (req, res) => {
+    try { res.json(await manager.listCodexSessions(paramString(req.params.projectId), queryString(req.query.cursor))); }
+    catch (error) { sendError(res, error); }
+  });
+  app.post('/api/projects/:projectId/codex/sessions/import', async (req, res) => {
+    try {
+      const threadId = typeof req.body?.threadId === 'string' ? req.body.threadId : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(threadId)) { res.status(400).json({ error: '유효하지 않은 Codex 세션 ID입니다.' }); return; }
+      res.json(await manager.importCodexSession(paramString(req.params.projectId), threadId));
+    } catch (error) { sendError(res, error); }
+  });
+
   app.post('/api/projects/:projectId/compact', async (req, res) => {
     try {
       const projectId = paramString(req.params.projectId);
