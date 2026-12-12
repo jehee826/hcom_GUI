@@ -577,6 +577,8 @@ const state = {
     model: string | null;
     reasoningEffort: string | null;
     serviceTier: 'priority' | null;
+    controller?: AbortController;
+    closing?: boolean;
     highlightUntil?: number;
     messages: Array<{
       question: string; answer: string; pending?: boolean; error?: string; startedAt?: number; durationSec?: number;
@@ -4671,11 +4673,10 @@ function renderSideChatPanel(focusThreadId?: string): void {
     delBtn.title = t('사이드 채팅 닫기');
     delBtn.setAttribute('aria-label', t('사이드 채팅 닫기'));
     delBtn.textContent = '×';
+    delBtn.disabled = Boolean(thread.closing);
     delBtn.addEventListener('click', ev => {
       ev.stopPropagation();
-      const idx = threads.findIndex(t => t.id === thread.id);
-      if (idx >= 0) threads.splice(idx, 1);
-      renderSideChatPanel();
+      void closeSideChat(projectId, thread.id);
     });
 
     actions.appendChild(delBtn);
@@ -4856,10 +4857,29 @@ function renderSideChatPanel(focusThreadId?: string): void {
   }
 }
 
+async function closeSideChat(projectId: string, threadId: string): Promise<void> {
+  const threads = getProjectSideChats(projectId);
+  const thread = threads.find(item => item.id === threadId);
+  if (!thread || thread.closing) return;
+  thread.closing = true;
+  thread.controller?.abort();
+  renderSideChatPanel();
+  try {
+    await api(`/api/projects/${encodeURIComponent(projectId)}/btw/${encodeURIComponent(threadId)}`, { method: 'DELETE' });
+    const index = threads.indexOf(thread);
+    if (index >= 0) threads.splice(index, 1);
+  } catch (error) {
+    showNotice(t('사이드 채팅을 정리하지 못했습니다. 다시 닫아 주세요.'), true);
+  } finally {
+    thread.closing = false;
+    if (state.selectedProjectId === projectId) renderSideChatPanel();
+  }
+}
+
 async function askInSideChat(projectId: string, threadId: string, question: string): Promise<void> {
   const threads = getProjectSideChats(projectId);
   const thread = threads.find(t => t.id === threadId);
-  if (!thread || thread.messages.some(message => message.pending)) return;
+  if (!thread || thread.closing || thread.messages.some(message => message.pending)) return;
   const trimmed = question.trim();
   if (!trimmed) return;
   closePopover();
@@ -4888,6 +4908,8 @@ async function askInSideChat(projectId: string, threadId: string, question: stri
     startedAt,
   };
   thread.messages.push(entry);
+  const controller = new AbortController();
+  thread.controller = controller;
   renderSideChatPanel();
 
   try {
@@ -4896,7 +4918,8 @@ async function askInSideChat(projectId: string, threadId: string, question: stri
       reasoningEffort: string | null; serviceTier: 'priority' | null;
     }>(`/api/projects/${encodeURIComponent(projectId)}/btw`, {
       method: 'POST',
-      body: JSON.stringify({ question: trimmed, history, ...settings }),
+      body: JSON.stringify({ chatId: threadId, question: trimmed, history, ...settings }),
+      signal: controller.signal,
     });
     entry.pending = false;
     entry.answer = (res.answer ?? '').trim() || t('(응답 없음)');
@@ -4908,8 +4931,9 @@ async function askInSideChat(projectId: string, threadId: string, question: stri
     thread.highlightUntil = Date.now() + 1200;
   } catch (error) {
     entry.pending = false;
-    entry.error = error instanceof Error ? error.message : String(error);
+    if (!controller.signal.aborted) entry.error = error instanceof Error ? error.message : String(error);
   }
+  if (thread.controller === controller) thread.controller = undefined;
   if (state.selectedProjectId === projectId) {
     renderSideChatPanel();
   }
@@ -8172,6 +8196,14 @@ async function handleRunCliUpdate(key: 'codex' | 'hcom' | 'agy', label: string):
 }
 
 async function bootstrap(): Promise<void> {
+  window.addEventListener('pagehide', () => {
+    for (const [projectId, threads] of state.sideChatsByProject) {
+      for (const thread of threads) {
+        thread.controller?.abort();
+        void api(`/api/projects/${encodeURIComponent(projectId)}/btw/${encodeURIComponent(thread.id)}`, { method: 'DELETE', keepalive: true }).catch(() => {});
+      }
+    }
+  });
   applyThemeMode(state.themeMode);
   applyStaticTranslations(document);
   try {
