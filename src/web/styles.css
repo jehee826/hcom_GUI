@@ -4211,5 +4211,10 @@ html[data-theme="dark"] .modal-backdrop {
   font-size: 13px;
 }
 .session-activity::before { content: '◌'; display: inline-block; margin-right: 7px; animation: session-spin 1.2s linear infinite; }
+.codex-session-list { display: flex; flex-direction: column; gap: 10px; max-height: 45vh; overflow-y: auto; }
+.codex-session-option { display: flex; flex-direction: column; gap: 6px; padding: 14px; border: 1px solid var(--border); border-radius: 12px; }
+.codex-session-option p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.codex-session-option small { color: var(--text-secondary); overflow-wrap: anywhere; }
+.codex-session-option button { align-self: flex-end; }
 @keyframes session-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .session-activity::before { animation: none; } }
