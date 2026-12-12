@@ -136,6 +136,9 @@ export function formatCodexItemProgress(
   ts: string,
 ): ProgressLogEntry | null {
   const itemType = typeof item.type === 'string' ? item.type : '';
+  if (itemType === 'contextCompaction') {
+    return { ts, source: 'codex', kind: 'compaction', summary: method === 'item/started' ? '컨텍스트 압축 중…' : '컨텍스트 압축 완료' };
+  }
   if (itemType === 'reasoning') {
     if (method !== 'item/completed') return null;
     const summaryArr = Array.isArray(item.summary) ? item.summary.filter((s): s is string => typeof s === 'string') : [];

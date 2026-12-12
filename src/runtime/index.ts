@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { AgyOrchestratorSession, isPendingAgyThreadId, type AgyOrchestratorOptions } from '../agy/index.ts';
 import { AttachmentStore, type AttachmentRecord } from '../attachments/index.ts';
 import { CodexSession, type CodexSandboxMode, type DynamicTool, type Progress, type SessionOptions, type ToolOutput, type ToolResult, type TurnInput, type TurnResult } from '../codex/index.ts';
+import { codexErrorMessage, isConnectionError } from '../codex/errors.ts';
 import { defaultAgyCandidates, resolveExecutable } from '../server/diagnostics.ts';
 import type { SessionTokenUsage } from '../server/usage.ts';
 import {
@@ -70,6 +71,8 @@ export interface CodexClient {
   resumeThread(threadId: string): Promise<string>;
   runTurn(input: TurnInput, signal?: AbortSignal): Promise<TurnResult>;
   isAlive?(): boolean;
+  compactThread?(): Promise<void>;
+  deleteThread?(threadId: string): Promise<void>;
   setRuntimeConfig?(patch: { model?: string | null; effort?: string | null; serviceTier?: string | null; sandbox?: CodexSandboxMode }): void;
   close(): Promise<void>;
 }
@@ -132,6 +135,7 @@ export interface ProjectManagerOptions {
 }
 
 export interface ProjectSnapshot {
+  readonly compacting?: boolean;
   readonly project: ProjectRecord;
   readonly codex: CodexSessionRecord;
   readonly workers: WorkerRecord[];
@@ -176,6 +180,7 @@ interface SideQuestionSession {
 }
 
 export interface ProjectEventDelta {
+  readonly compacting?: boolean;
   readonly project?: ProjectRecord;
   readonly codex?: CodexSessionRecord;
   readonly worker?: WorkerRecord;
@@ -361,6 +366,7 @@ export class ProjectManager {
   private readonly createHcom: (scope: ProjectScope) => HcomClient;
   private readonly locks = new KeyedLock();
   private readonly runtimes = new Map<string, ProjectRuntime>();
+  private readonly compactingProjects = new Set<string>();
   private readonly sideQuestions = new Map<string, SideQuestionSession>();
   private readonly closedSideQuestions = new Set<string>();
   private readonly eventSubscribers = new Set<(event: EnrichedProjectEvent) => void>();
@@ -498,8 +504,7 @@ export class ProjectManager {
   }
 
   /**
-   * 현재 프로젝트의 최근 대화 맥락을 핵심 요약으로 압축한 뒤 오케스트레이터 스레드를 새 세션으로 전환한다.
-   * 다음 메시지 전송 시 압축된 인계 맥락(needsContextHandoff)이 자동으로 이어진다.
+   * 기존 스레드 안에서 압축하며 세션 ID와 대화 이력을 유지한다.
    */
   async compactProjectSession(projectId: string): Promise<{ snapshot: ProjectSnapshot; compactedCount: number; summary: string }> {
     this.requireProject(projectId);
@@ -523,31 +528,23 @@ export class ProjectManager {
     );
     const summary = `[압축 요약 · 최근 ${recent.length}턴]\n${summaryLines.join('\n')}`;
 
-    const runtime = this.runtimes.get(projectId);
-    if (runtime) {
-      if (runtime.codex) {
-        await runtime.codex.close().catch(() => {});
-        runtime.codex = undefined;
-        runtime.codexCwd = undefined;
-        runtime.codexEngine = undefined;
+    return this.locks.run(`request:${projectId}`, async () => {
+      if (this.store.hasActiveRequest(projectId) || this.store.hasActiveDelegation(projectId)) throw new Error('진행 중인 작업이 끝난 뒤 대화를 압축할 수 있습니다.');
+      if (this.store.getCodexSession(projectId)?.aiEngine !== 'codex') throw new Error('현재 AI는 세션 내 압축을 지원하지 않습니다. 기존 세션을 유지합니다.');
+      const client = await this.ensureCodexSession(projectId);
+      if (!client.compactThread) throw new Error('현재 CLI는 세션 내 압축을 지원하지 않습니다.');
+      this.compactingProjects.add(projectId);
+      this.emitEvent(projectId, 'codex.compaction', { active: true });
+      try {
+        await client.compactThread();
+        this.store.updateHandoff(projectId, { lastCodexReview: summary });
+        this.tokenUsageByProject.delete(projectId);
+      } finally {
+        this.compactingProjects.delete(projectId);
+        this.emitEvent(projectId, 'codex.compaction', { active: false });
       }
-      if (runtime.codexParticipant) {
-        await runtime.hcom.stopCodex(runtime.codexParticipant).catch(() => {});
-        runtime.codexParticipant = undefined;
-        runtime.codexParticipantVerifiedAt = undefined;
-      }
-    }
-    this.store.resetCodexSessionThread(projectId);
-    this.store.updateCodexSession(projectId, { needsContextHandoff: true });
-    this.store.updateHandoff(projectId, { lastCodexReview: summary });
-    this.tokenUsageByProject.delete(projectId);
-    this.emitEvent(projectId, 'codex.session_reset', { projectId, compacted: true, compactedCount: recent.length });
-    this.emitEvent(projectId, 'handoff.updated', { compacted: true });
-    return {
-      snapshot: this.getProjectSnapshot(projectId),
-      compactedCount: recent.length,
-      summary,
-    };
+      return { snapshot: this.getProjectSnapshot(projectId), compactedCount: recent.length, summary };
+    });
   }
 
   async deleteProject(projectId: string): Promise<{ deletedProjectId: string; nextSelectedProjectId: string | null }> {
@@ -562,6 +559,16 @@ export class ProjectManager {
       throw new Error('진행 중인 작업이 끝난 뒤 프로젝트를 삭제할 수 있습니다.');
     }
     const codexRec = this.store.getCodexSession(projectId);
+    const codexThreadIds = new Set<string>();
+    const links = this.store.listCodexThreadLinks(projectId);
+    for (const link of links) if (link.owned) codexThreadIds.add(link.threadId);
+    const external = new Set(links.filter(link => !link.owned).map(link => link.threadId));
+    const mainThread = codexRec?.engineSessions.codex?.sessionId;
+    if (mainThread && !external.has(mainThread)) codexThreadIds.add(mainThread);
+    for (const worker of workers) {
+      const id = worker.engineSessions?.codex?.conversationId ?? (worker.aiEngine === 'codex' ? worker.conversationId : null);
+      if (id && !external.has(id)) codexThreadIds.add(id);
+    }
     const hasPersistedSessions = workers.some(w => Boolean(w.hcomName) || (w.status !== 'stopped' && w.status !== 'disconnected'))
       || Boolean(codexRec?.hcomName)
       || existsSync(project.hcomDir);
@@ -605,6 +612,12 @@ export class ProjectManager {
       }
       await this.detachProject(projectId);
     }
+    if (codexThreadIds.size > 0) {
+      const cleaner = await this.createCodex({ command: this.options.codexCommand, cwd: codexRec?.cwd ?? project.rootPath, env: this.options.env ?? process.env });
+      try {
+        for (const id of codexThreadIds) await cleaner.deleteThread?.(id);
+      } finally { await cleaner.close(); }
+    }
     for (const key of [...this.requestProgress.keys()]) {
       if (key.startsWith(`${projectId}:`)) this.requestProgress.delete(key);
     }
@@ -641,6 +654,7 @@ export class ProjectManager {
       codex: this.store.getCodexSession(project.projectId)!,
       workers: this.store.listWorkers(project.projectId),
       handoff: this.store.getHandoff(project.projectId)!,
+      compacting: this.compactingProjects.has(project.projectId),
       selected: project.projectId === selectedId,
     }));
   }
@@ -661,6 +675,7 @@ export class ProjectManager {
       codex: this.store.getCodexSession(projectId)!,
       workers: this.store.listWorkers(projectId),
       handoff: this.store.getHandoff(projectId)!,
+      compacting: this.compactingProjects.has(projectId),
       selected: this.store.getSelectedProjectId() === projectId,
     };
   }
@@ -706,6 +721,7 @@ export class ProjectManager {
 
   private buildEventDelta(projectId: string, kind: string, payload: Record<string, unknown>): ProjectEventDelta | undefined {
     const delta: {
+      compacting?: boolean;
       project?: ProjectRecord;
       codex?: CodexSessionRecord;
       worker?: WorkerRecord;
@@ -716,6 +732,7 @@ export class ProjectManager {
 
     const requestId = typeof payload.requestId === 'string' ? payload.requestId : undefined;
     const workerId = typeof payload.workerId === 'string' ? payload.workerId : undefined;
+    if (kind === 'codex.compaction') delta.compacting = this.compactingProjects.has(projectId);
 
     if (kind.startsWith('project.')) {
       const project = this.store.getProject(projectId);
@@ -2369,7 +2386,7 @@ export class ProjectManager {
       return cancelled;
     }
 
-    const message = error instanceof Error ? error.message : String(error);
+    const message = isConnectionError(error) ? codexErrorMessage(error) : error instanceof Error ? error.message : String(error);
     const status: RequestRecord['status'] = error instanceof WorkerTimeoutError
       ? 'timed_out'
       : /대기 상태/.test(message)
@@ -2825,6 +2842,7 @@ export class ProjectManager {
       throw error;
     } finally {
       if (runtime && active && runtime.activeRequest === active) runtime.activeRequest = undefined;
+      if (this.compactingProjects.delete(projectId)) this.emitEvent(projectId, 'codex.compaction', { active: false });
     }
   }
 
@@ -3289,6 +3307,7 @@ export class ProjectManager {
           }
         } else {
           threadId = await client.startThread();
+          if (codexRec.aiEngine === 'codex') this.store.linkCodexThread(projectId, threadId, true);
         }
         // hcom 참가자 등록이 일시 실패해도 오케스트레이터 단독 작업은 중단하지 않는다(위임 시 재시도).
         const participant = await runtime.hcom.startCodex(threadId).catch(() => undefined);
@@ -3470,8 +3489,19 @@ export class ProjectManager {
       return;
     }
 
+    if ((method === 'item/started' || method === 'item/completed') && (params.item as Record<string, unknown> | undefined)?.type === 'contextCompaction') {
+      if (method === 'item/started') this.compactingProjects.add(projectId);
+      else this.compactingProjects.delete(projectId);
+      this.emitEvent(projectId, 'codex.compaction', { active: method === 'item/started' });
+    }
+    if (method === 'turn/completed' && this.compactingProjects.delete(projectId)) this.emitEvent(projectId, 'codex.compaction', { active: false });
     const active = runtime.activeRequest;
     if (!active) return;
+
+    if (method === 'connection/retrying') {
+      this.pushRequestProgress(projectId, active.requestId, { ts: now, source: 'codex', kind: 'connection', summary: '연결 중… 네트워크 복구를 기다리고 있습니다.' });
+      return;
+    }
 
     if (method === 'turn/started') {
       return;

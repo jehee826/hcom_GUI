@@ -973,6 +973,11 @@ test('v1.2.0: 프로젝트·워커 이름 변경, 우클릭 작업 폴더 재할
     dataDir,
     codexCommand: 'mock-codex',
     createHcom: scope => makeMultiEngineHcom(scope).client,
+    createCodex: async () => ({
+      async startThread() { return 'th-old-reset-test'; }, async resumeThread(id) { return id; },
+      async compactThread() {}, async deleteThread() {}, async close() {},
+      async runTurn() { return { threadId: 'th-old-reset-test', turnId: 'test', status: 'completed', finalText: 'ok' }; },
+    }),
   });
 
   const handle = await startGuiServer({
@@ -1064,7 +1069,7 @@ test('v1.2.0: 프로젝트·워커 이름 변경, 우클릭 작업 폴더 재할
     assert.equal(unchangedCodex.threadId, 'th-old-reset-test');
     assert.equal(unchangedCodex.status, 'ready');
 
-    // 맥락 압축에 필요한 내부 스레드 전환은 대화 이력을 보존하며 계속 동작한다.
+    // 맥락 압축은 기존 스레드 ID와 대화 이력을 보존한다.
     const historyCount = manager.store.listRequests(pid).length;
     const compactRes = await fetch(`${handle.baseUrl}/api/projects/${pid}/compact`, { method: 'POST', headers });
     assert.equal(compactRes.status, 200);
@@ -1075,7 +1080,7 @@ test('v1.2.0: 프로젝트·워커 이름 변경, 우클릭 작업 폴더 재할
     };
     assert.ok(compacted.compactedCount > 0);
     assert.match(compacted.summary, /hello/);
-    assert.equal(compacted.snapshot.codex.threadId, null);
+    assert.equal(compacted.snapshot.codex.threadId, 'th-old-reset-test');
     assert.equal(manager.store.listRequests(pid).length, historyCount);
 
     // 7. Delete project removes from DB without touching local folder files
