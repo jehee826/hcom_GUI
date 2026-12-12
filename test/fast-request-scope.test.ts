@@ -51,6 +51,7 @@ test('isFastRequestPrompt와 모드 지시 빌더는 접두부/raw /fast만 인�
   const devInst = buildOrchestratorDeveloperInstructions('Demo', []);
   assert.match(devInst, /해당 요청 1회/);
   assert.match(devInst, /덮어쓰지 않도록/);
+  assert.match(devInst, /Start-Process는 -WindowStyle Hidden/);
 });
 
 test('/fast 요청은 ask_user 재개까지 위임을 차단하고 다음 일반 요청에서는 즉시 위임이 허용된다', async () => {
