@@ -587,7 +587,7 @@ test('멈춤 방지 7: HTTP/SSE 동시 경합(작업 중 삭제·폴더 변경 4
   }
 });
 
-test('멈춤 방지 8: 유실된 중지 워커·만료된 Codex 스레드 자동 폴백 및 회신 후 probe 일시 실패 시 회신 보존', async () => {
+test('멈춤 방지 8: 유실 워커 복구·재개 실패 시 기존 Codex ID 유지·probe 일시 실패 시 회신 보존', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hcom-hang-fallback-'));
   const dataDir = join(root, 'data');
   const dir = join(root, 'proj');
@@ -634,13 +634,13 @@ test('멈춤 방지 8: 유실된 중지 워커·만료된 Codex 스레드 자동
     const pid = snap.project.projectId;
     const wid = snap.workers[0]!.workerId;
 
-    // 1. 만료된 threadId가 저장되어 있어도 resumeThread not found 시 자동으로 새 스레드 생성 후 완료
+    // 1. 기존 스레드를 재개하지 못하면 ID를 보존하고 새 스레드를 만들지 않는다.
     manager.store.updateCodexSession(pid, { threadId: 'expired-thread-old', status: 'stopped' });
-    const req1 = await manager.submitRequest(pid, 'req-fb-1', '만료 스레드 복구');
+    await assert.rejects(manager.submitRequest(pid, 'req-fb-1', '만료 스레드 복구'), /새 세션은 생성하지 않았습니다/);
     assert.equal(resumeAttempted, true);
-    assert.equal(freshThreadCount, 1);
-    assert.equal(req1.status, 'completed');
-    assert.equal(req1.finalText, '폴백 복구 완료');
+    assert.equal(freshThreadCount, 0);
+    assert.equal(manager.getProjectSnapshot(pid).codex.threadId, 'expired-thread-old');
+    assert.equal(manager.store.getRequest(pid, 'req-fb-1')?.status, 'failed');
 
     // 2. 저장된 stopped 워커 기록이 hcom에서 사라져 있어도 startWorker가 새 세션으로 폴백 시작
     manager.store.updateWorker(pid, wid, { hcomName: 'ghost-worker', conversationId: 'ghost-conv-1', status: 'stopped' });

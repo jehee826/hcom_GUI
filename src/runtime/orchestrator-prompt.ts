@@ -47,11 +47,7 @@ export function buildRequestModeInstructions(prompt: string): string {
       '- 이 제한은 현재 요청에만 적용되며, 다음 새 요청에서는 기본 위임 판단 모드로 자동 복귀합니다.',
     ].join('\n');
   }
-  return [
-    '[현재 요청 모드 지시 — 기본 모드]',
-    '- 이번 요청에는 /fast 제약이 적용되지 않습니다. 이전 요청이나 대화 인계 맥락에 /fast 지시가 있었더라도 이번 요청에는 이어지지 않으며, 필요 시 delegate_work로 워커에 위임할 수 있습니다.',
-    '- 단, 현재 요청에 다른 모드(/plan 등)나 사용자의 명시적 제약이 있다면 그 제약을 우선 준수하고 불필요한 강제 위임은 하지 마세요.',
-  ].join('\n');
+  return '';
 }
 
 export function formatWorkspaceChangesForReview(changes: readonly RequestFileChange[]): string {

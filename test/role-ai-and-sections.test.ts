@@ -8,7 +8,6 @@ import test from 'node:test';
 import { extractAgyToolCall, extractAgyToolCalls } from '../src/agy/index.ts';
 import { HcomAdapter, type CommandResult, type HcomEvent, type Participant, type ProjectScope, type TerminalState, type WorkerBinding } from '../src/hcom/index.ts';
 import { ProjectManager, type CodexClient, type HcomClient } from '../src/runtime/index.ts';
-import { buildRequestModeInstructions } from '../src/runtime/orchestrator-prompt.ts';
 import { startGuiServer } from '../src/server/index.ts';
 import { parseAgyUsagePayload, parseCodexUsagePayload } from '../src/server/usage.ts';
 import { ProjectStore } from '../src/store/index.ts';
@@ -127,6 +126,51 @@ function makeMultiEngineHcom(scope: ProjectScope): {
   return { client, launchedEngines, resumedSessions };
 }
 
+test('연속 요청의 인계는 한 번만 전송하고 재연결에서도 기존 본 대화 세션을 재개한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-main-continuity-'));
+  const folder = join(root, 'project'); mkdirSync(folder);
+  const texts: string[] = [], resumed: string[] = [];
+  let starts = 0;
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const manager = new ProjectManager({
+    dataDir: join(root, 'data'), codexCommand: 'fake',
+    createHcom: scope => makeMultiEngineHcom(scope).client,
+    createCodex: async () => ({
+      async startThread() { starts++; return 'original-thread'; },
+      async resumeThread(id) { resumed.push(id); return id; },
+      async runTurn(input) {
+        const text = 'text' in input ? input.text : '';
+        texts.push(text);
+        if (text.endsWith('first queued')) { entered(); await gate; }
+        return { threadId: 'original-thread', turnId: 'turn', status: 'completed', finalText: 'answer' };
+      },
+      async close() {},
+    }),
+  });
+  try {
+    const id = manager.registerProject(folder).project.projectId;
+    await manager.submitRequest(id, 'seed', 'previous conversation');
+    manager.store.updateCodexSession(id, { needsContextHandoff: true, lastSeenRequestId: null });
+    const first = manager.submitRequest(id, 'first', 'first queued');
+    const second = manager.submitRequest(id, 'second', 'second queued');
+    await ready;
+    release();
+    await Promise.all([first, second]);
+    assert.equal((texts[1]!.match(/\[이전 AI 세션 맥락 인계\]/g) ?? []).length, 1);
+    assert.equal(texts[2], 'second queued');
+    await manager.detachProject(id);
+    await manager.submitRequest(id, 'after-reconnect', 'continue');
+    assert.equal(texts[3], 'continue');
+    assert.equal(starts, 1);
+    assert.deepEqual(resumed, ['original-thread']);
+    assert.equal(manager.getProjectSnapshot(id).codex.threadId, 'original-thread');
+  } finally {
+    release(); await manager.shutdownAll(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('역할별 AI 전환 시 프로젝트별 독립 설정·세션 ID 보존/재개·작업 중 409 거절이 동작한다', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hcom-v110-roles-'));
   const dataDir = join(root, 'data');
@@ -230,8 +274,8 @@ test('역할별 AI 전환 시 프로젝트별 독립 설정·세션 ID 보존/�
     // Run turn on A (codex) and B (agy)
     const reqA1 = await manager.submitRequest(pidA, 'req-a1', 'hello A');
     const reqB1 = await manager.submitRequest(pidB, 'req-b1', 'hello B');
-    assert.equal(reqA1.finalText, '[Codex] ' + buildRequestModeInstructions('hello A') + '\n\nhello A');
-    assert.equal(reqB1.finalText, '[Antigravity] ' + buildRequestModeInstructions('hello B') + '\n\nhello B');
+    assert.equal(reqA1.finalText, '[Codex] hello A');
+    assert.equal(reqB1.finalText, '[Antigravity] hello B');
 
     const aCodexThread = manager.getProjectSnapshot(pidA).codex.threadId;
     const bAgyConv = manager.getProjectSnapshot(pidB).codex.threadId;
@@ -250,7 +294,7 @@ test('역할별 AI 전환 시 프로젝트별 독립 설정·세션 ID 보존/�
 
     // Second consecutive turn on agy must NOT repeat context handoff
     const reqA2b = await manager.submitRequest(pidA, 'req-a2b', 'agy second turn');
-    assert.equal(reqA2b.finalText, '[Antigravity] ' + buildRequestModeInstructions('agy second turn') + '\n\nagy second turn');
+    assert.equal(reqA2b.finalText, '[Antigravity] agy second turn');
 
     await manager.switchOrchestratorEngine(pidA, 'codex');
     assert.equal(manager.getProjectSnapshot(pidA).codex.threadId, aCodexThread);
