@@ -57,6 +57,8 @@ export interface UserReplyEntry {
   readonly question: string;
   readonly answer: string;
   readonly createdAt: string;
+  readonly kind?: 'steer';
+  readonly attachments?: AttachmentRecord[];
 }
 
 export interface PendingApprovalRecord {
@@ -387,6 +389,8 @@ function parseUserReplies(raw: unknown): UserReplyEntry[] {
         question: asString(item.question),
         answer: asString(item.answer),
         createdAt: asString(item.createdAt),
+        ...(item.kind === 'steer' ? { kind: 'steer' as const } : {}),
+        ...(Array.isArray(item.attachments) ? { attachments: item.attachments as AttachmentRecord[] } : {}),
       }))
       .filter(item => item.replyKey.length > 0);
   } catch {
@@ -1027,6 +1031,19 @@ export class ProjectStore {
     return row?.value === 'en' ? 'en' : 'ko';
   }
 
+  getMessageDelivery(): 'queue' | 'steer' {
+    const row = this.db.prepare("SELECT value FROM app_state WHERE key = 'message_delivery'").get() as Row | undefined;
+    return row?.value === 'steer' ? 'steer' : 'queue';
+  }
+
+  setMessageDelivery(delivery: 'queue' | 'steer'): void {
+    if (delivery !== 'queue' && delivery !== 'steer') throw new Error('지원하지 않는 메시지 전송 방식입니다.');
+    this.db.prepare(`
+      INSERT INTO app_state (key, value) VALUES ('message_delivery', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(delivery);
+  }
+
   /** 앱 언어를 검증해 app_state 테이블에 저장한다. */
   setAppLanguage(language: 'ko' | 'en'): void {
     if (language !== 'ko' && language !== 'en') {
@@ -1401,7 +1418,14 @@ export class ProjectStore {
   }
 
   isAttachmentReferenced(projectId: string, attachmentId: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM requests, json_each(requests.attachments_json) AS attachment WHERE requests.project_id = ? AND json_extract(attachment.value, '$.id') = ? LIMIT 1").get(projectId, attachmentId));
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM requests, json_each(requests.attachments_json) AS attachment
+      WHERE requests.project_id = ? AND json_extract(attachment.value, '$.id') = ?
+      UNION ALL
+      SELECT 1 FROM requests, json_each(requests.user_replies_json) AS reply,
+        json_each(reply.value, '$.attachments') AS attachment
+      WHERE requests.project_id = ? AND json_extract(attachment.value, '$.id') = ? LIMIT 1
+    `).get(projectId, attachmentId, projectId, attachmentId));
   }
 
   listRequests(projectId: string): RequestRecord[] {

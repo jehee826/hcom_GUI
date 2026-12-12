@@ -99,6 +99,7 @@ function isAllowedOrigin(origin: string | undefined): boolean {
 function statusCodeForError(error: unknown): number {
   if (error instanceof AttachmentError) return error.statusCode;
   const message = error instanceof Error ? error.message : String(error);
+  if (/현재 조정할 수 있는 작업이 없습니다|현재 작업 조정을 지원하지 않습니다/.test(message)) return 409;
   if (/등록되지 않은|찾을 수 없습니다/.test(message)) return 404;
   if (/이미 같은 (?:Git 저장소|프로젝트 폴더)|진행 중인|(?:답변|승인) 대기 상태가 아닌/.test(message)) return 409;
   if (/다른 프로젝트|다른 Git 저장소|재사용할 수 없습니다|프로젝트 밖/.test(message)) return 403;
@@ -240,7 +241,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 
   app.get('/api/settings', (_req, res) => {
     try {
-      res.json({ language: manager.store.getAppLanguage() });
+      res.json({ language: manager.store.getAppLanguage(), messageDelivery: manager.store.getMessageDelivery() });
     } catch (error) {
       sendError(res, error);
     }
@@ -250,12 +251,15 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     try {
       const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
       const language = body.language;
-      if (language !== 'ko' && language !== 'en') {
-        res.status(400).json({ error: '유효하지 않은 앱 언어입니다.' });
+      const delivery = body.messageDelivery;
+      if ((language === undefined && delivery === undefined) || (language !== undefined && language !== 'ko' && language !== 'en')
+        || (delivery !== undefined && delivery !== 'queue' && delivery !== 'steer')) {
+        res.status(400).json({ error: '유효하지 않은 앱 설정입니다.' });
         return;
       }
-      manager.store.setAppLanguage(language);
-      res.json({ language: manager.store.getAppLanguage() });
+      if (language !== undefined) manager.store.setAppLanguage(language);
+      if (delivery !== undefined) manager.store.setMessageDelivery(delivery);
+      res.json({ language: manager.store.getAppLanguage(), messageDelivery: manager.store.getMessageDelivery() });
     } catch (error) {
       sendError(res, error);
     }
@@ -948,6 +952,19 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     } catch (error) {
       sendError(res, error);
     }
+  });
+
+  app.post('/api/projects/:projectId/requests/:requestId/steer', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const requestId = paramString(req.params.requestId);
+      const body = req.body ?? {};
+      const replyKey = typeof body.replyKey === 'string' ? body.replyKey.trim() : '';
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      const ids = attachmentIds(body.attachmentIds);
+      const attachments = ids.length ? await manager.attachments.resolve(projectId, ids) : [];
+      res.json(await manager.steerRequest(projectId, requestId, replyKey, prompt, attachments));
+    } catch (error) { sendError(res, error); }
   });
 
   app.get('/api/projects/:projectId/requests/:requestId', (req, res) => {
