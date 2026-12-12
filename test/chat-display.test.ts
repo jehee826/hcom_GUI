@@ -37,3 +37,11 @@ test('사용량 소진과 일시적인 요청 제한을 구분하고 정상 답�
   assert.equal(structuredUsageLimit('{"error":{"message":"quota exhausted"}}'), 'quota');
   assert.equal(structuredUsageLimit('{"event":"result","result":{"status":"ERROR","response":"quota exhausted"}}'), 'quota');
 });
+test('실시간 안내문 시각이 요청 갱신보다 늦어도 작업 로그는 마지막 안내문 다음에 배치된다', () => {
+  const entries = chatTimeline([{ requestId: 'running', status: 'codex_running', createdAt: 1, updatedAt: 2, commentary: [3, 5] }, { requestId: 'queued', status: 'accepted', createdAt: 4, updatedAt: 4 }]);
+  assert.deepEqual(entries, [
+    { requestId: 'running', part: 'user' }, { requestId: 'running', part: 'commentary', index: 0 },
+    { requestId: 'queued', part: 'user' }, { requestId: 'running', part: 'commentary', index: 1 },
+    { requestId: 'running', part: 'assistant' },
+  ]);
+});

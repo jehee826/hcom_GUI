@@ -15,7 +15,7 @@ export function chatTimeline(records: readonly ChatTimelineRecord[]): Array<{ re
   const running = ordered.find(record => record.status !== 'accepted' && !TERMINAL.has(record.status) && !WAITING.has(record.status));
   const pending = running ?? ordered.find(record => record.status === 'accepted');
   const latestUserTime = Math.max(0, ...records.map(record => timestamp(record.createdAt)));
-  const latestResponseTime = Math.max(latestUserTime, ...records.map(record => timestamp(record.updatedAt)));
+  const latestResponseTime = Math.max(latestUserTime, ...records.flatMap(record => [timestamp(record.updatedAt), ...(record.commentary ?? []).map(timestamp)]));
   const entries: Array<{ requestId: string; part: 'user' | 'assistant' | 'commentary'; time: number; index?: number }> = [];
   for (const record of ordered) {
     entries.push({ requestId: record.requestId, part: 'user', time: timestamp(record.createdAt) });
@@ -27,6 +27,7 @@ export function chatTimeline(records: readonly ChatTimelineRecord[]): Array<{ re
       });
     }
   }
-  entries.sort((a, b) => a.time - b.time || (a.part === b.part ? 0 : a.part === 'user' ? -1 : 1));
+  const order = { user: 0, commentary: 1, assistant: 2 };
+  entries.sort((a, b) => a.time - b.time || order[a.part] - order[b.part]);
   return entries.map(({ requestId, part, index }) => index === undefined ? { requestId, part } : { requestId, part, index });
 }
