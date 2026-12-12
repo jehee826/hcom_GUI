@@ -2916,9 +2916,10 @@ export class ProjectManager {
   }
 
   async detachProject(projectId: string): Promise<void> {
-    await this.closeSideQuestions(projectId);
+    let sideError: unknown;
+    try { await this.closeSideQuestions(projectId); } catch (error) { sideError = error; }
     const runtime = this.runtimes.get(projectId);
-    if (!runtime) return;
+    if (!runtime) { if (sideError) throw sideError; return; }
     this.runtimes.delete(projectId);
     if (runtime.followReconnectTimer) {
       clearTimeout(runtime.followReconnectTimer);
@@ -2932,22 +2933,24 @@ export class ProjectManager {
       ...[...runtime.nativeAgyWorkers.values()].map(entry => entry.client.close()),
     ]);
     runtime.nativeAgyWorkers.clear();
+    if (sideError) throw sideError;
   }
 
   async detachAll(): Promise<void> {
-    await this.closeSideQuestions();
-    await Promise.all([...this.runtimes.keys()].map(projectId => this.detachProject(projectId)));
+    const results = await Promise.allSettled([this.closeSideQuestions(), ...[...this.runtimes.keys()].map(projectId => this.detachProject(projectId))]);
     if (this.ownsStore && !this.storeClosed) {
       this.storeClosed = true;
       this.store.close();
     }
+    const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    if (errors.length) throw new AggregateError(errors, '전체 세션 연결 종료 정리 확인 필요');
   }
 
   async shutdownProject(projectId: string): Promise<void> {
-    await this.closeSideQuestions(projectId);
-    const runtime = this.runtimes.get(projectId) ?? (this.store.getProject(projectId) ? await this.ensureRuntime(projectId, true) : undefined);
-    if (!runtime) return;
     const errors: unknown[] = [];
+    try { await this.closeSideQuestions(projectId); } catch (error) { errors.push(error); }
+    const runtime = this.runtimes.get(projectId) ?? (this.store.getProject(projectId) ? await this.ensureRuntime(projectId, true) : undefined);
+    if (!runtime) { if (errors.length) throw new AggregateError(errors, '사이드채팅 종료 정리 확인 필요'); return; }
     if (runtime.followReconnectTimer) {
       clearTimeout(runtime.followReconnectTimer);
       runtime.followReconnectTimer = undefined;
@@ -2990,8 +2993,8 @@ export class ProjectManager {
 
   async shutdownAll(): Promise<void> {
     if (this.storeClosed) return;
-    await this.closeSideQuestions();
     const errors: unknown[] = [];
+    try { await this.closeSideQuestions(); } catch (error) { errors.push(error); }
     const ids = new Set<string>([...this.runtimes.keys(), ...this.store.listProjects().map(project => project.projectId)]);
     for (const projectId of ids) {
       const hasRuntime = this.runtimes.has(projectId);

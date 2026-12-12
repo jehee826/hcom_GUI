@@ -1361,6 +1361,9 @@ export class ProjectStore {
         projectId,
         workerId,
       );
+      for (const state of [current.engineSessions.codex, next.engineSessions.codex]) {
+        if (state?.conversationId) this.linkCodexThread(projectId, state.conversationId, true);
+      }
       return next;
     });
   }
@@ -1803,7 +1806,7 @@ export class ProjectStore {
   }
 
   linkCodexThread(projectId: string, threadId: string, owned: boolean): void {
-    this.db.prepare('INSERT INTO codex_thread_links(project_id, thread_id, owned) VALUES (?, ?, ?) ON CONFLICT(project_id, thread_id) DO UPDATE SET owned = excluded.owned').run(projectId, threadId, owned ? 1 : 0);
+    this.db.prepare('INSERT INTO codex_thread_links(project_id, thread_id, owned) VALUES (?, ?, ?) ON CONFLICT(project_id, thread_id) DO UPDATE SET owned = MIN(codex_thread_links.owned, excluded.owned)').run(projectId, threadId, owned ? 1 : 0);
   }
 
   importCodexMessages(projectId: string, threadId: string, messages: readonly { turnId: string; prompt: string; answer: string; status: RequestStatus; createdAt: string; updatedAt: string }[]): number {
