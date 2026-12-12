@@ -4,16 +4,15 @@ import { execFile, type ChildProcess } from 'node:child_process';
 export function killProcessTree(child: ChildProcess | undefined | null): void {
   if (!child) return;
   const pid = child.pid;
-  try {
-    child.kill();
-  } catch {}
   if (process.platform === 'win32' && typeof pid === 'number' && pid > 0 && child.exitCode === null && child.signalCode === null) {
     try {
       const killer = execFile('taskkill', ['/PID', String(pid), '/T', '/F'], {
         windowsHide: true,
         timeout: 4_000,
-      }, () => {});
+      }, error => { if (error) { try { child.kill(); } catch {} } });
       killer.unref();
+      return;
     } catch {}
   }
+  try { child.kill(); } catch {}
 }
