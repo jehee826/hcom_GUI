@@ -70,6 +70,7 @@ export interface CodexClient {
   startThread(): Promise<string>;
   resumeThread(threadId: string): Promise<string>;
   runTurn(input: TurnInput, signal?: AbortSignal): Promise<TurnResult>;
+  steerTurn?(input: TurnInput): Promise<void>;
   isAlive?(): boolean;
   compactThread?(): Promise<void>;
   deleteThread?(threadId: string): Promise<void>;
@@ -2058,6 +2059,32 @@ export class ProjectManager {
     await Promise.all(sessions.map(([key, session]) => this.closeSideQuestion(session.projectId, key.slice(session.projectId.length + 1))));
   }
 
+  async steerRequest(projectId: string, requestId: string, replyKey: string, prompt: string, attachments: readonly AttachmentRecord[] = []): Promise<{ request: RequestRecord; deduplicated: boolean }> {
+    this.requireProject(projectId);
+    if (!replyKey.trim() || (!prompt.trim() && !attachments.length)) throw new Error('replyKey와 메시지가 필요합니다.');
+    // 요청 실행 잠금과 분리하여 현재 턴이 끝나기 전에 전달한다.
+    return this.locks.run(`steer:${projectId}:${requestId}`, async () => {
+      const existing = this.store.getRequest(projectId, requestId);
+      if (!existing) throw new Error('요청을 찾을 수 없습니다.');
+      if (existing.userReplies.some(entry => entry.replyKey === replyKey)) return { request: existing, deduplicated: true };
+      const runtime = this.runtimes.get(projectId);
+      if (runtime?.activeRequest?.requestId !== requestId || runtime.activeRequest.abortController.signal.aborted
+        || !['codex_running', 'codex_reviewing'].includes(existing.status)) {
+        throw new Error('현재 조정할 수 있는 작업이 없습니다. 다음 메시지로 예약해 주세요.');
+      }
+      if (!runtime.codex?.steerTurn) throw new Error('이 AI는 현재 작업 조정을 지원하지 않습니다. 다음 메시지로 예약해 주세요.');
+      const input = await this.attachments.turnInput(projectId, prompt.trim() || '첨부한 파일을 확인해 주세요.', attachments);
+      await runtime.codex.steerTurn(input);
+      const latest = this.store.getRequest(projectId, requestId)!;
+      const request = this.store.updateRequest(projectId, requestId, { userReplies: [
+        ...latest.userReplies,
+        { replyKey, question: '', answer: prompt.trim(), createdAt: new Date().toISOString(), kind: 'steer', attachments: [...attachments] },
+      ] });
+      this.emitEvent(projectId, 'request.steered', { requestId, replyKey });
+      return { request, deduplicated: false };
+    });
+  }
+
   async replyToRequest(projectId: string, requestId: string, replyKey: string, answer: string): Promise<{ request: RequestRecord; deduplicated: boolean }> {
     this.requireProject(projectId);
     const trimmedKey = replyKey.trim();
@@ -2120,7 +2147,8 @@ export class ProjectManager {
       pendingQuestionOptions: [],
       error: '사용자 요청에 의해 취소되었습니다.',
     });
-    if (this.store.getCodexSession(projectId)?.status === 'running') {
+    if ((!runtime?.activeRequest || runtime.activeRequest.requestId === requestId)
+      && this.store.getCodexSession(projectId)?.status === 'running') {
       this.store.updateCodexSession(projectId, { status: 'ready', lastError: null });
     }
     this.emitEvent(projectId, 'request.cancelled', { requestId, status: 'cancelled' });

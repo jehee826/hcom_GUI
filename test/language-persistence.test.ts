@@ -82,7 +82,7 @@ test('GET/PATCH /api/settings는 프로젝트 없이 동작하고 인증·유효
     // 기본값 조회
     const initialRes = await fetch(`${srv1.baseUrl}/api/settings`, { headers: headers1 });
     assert.equal(initialRes.status, 200);
-    assert.deepEqual(await initialRes.json(), { language: 'ko' });
+    assert.deepEqual(await initialRes.json(), { language: 'ko', messageDelivery: 'queue' });
 
     // 유효한 언어 변경 (ko -> en)
     const patchEn = await fetch(`${srv1.baseUrl}/api/settings`, {
@@ -91,7 +91,7 @@ test('GET/PATCH /api/settings는 프로젝트 없이 동작하고 인증·유효
       body: JSON.stringify({ language: 'en' }),
     });
     assert.equal(patchEn.status, 200);
-    assert.deepEqual(await patchEn.json(), { language: 'en' });
+    assert.deepEqual(await patchEn.json(), { language: 'en', messageDelivery: 'queue' });
 
     // 잘못된 값은 400으로 거부하고 이전 값('en') 보존
     for (const invalidBody of [{ language: 'jp' }, { language: '' }, { language: null }, {}]) {
@@ -102,7 +102,7 @@ test('GET/PATCH /api/settings는 프로젝트 없이 동작하고 인증·유효
       });
       assert.equal(badRes.status, 400);
       const checkRes: Response = await fetch(`${srv1.baseUrl}/api/settings`, { headers: headers1 });
-      assert.deepEqual(await checkRes.json(), { language: 'en' });
+      assert.deepEqual(await checkRes.json(), { language: 'en', messageDelivery: 'queue' });
     }
 
     // 서버 종료 + store 재오픈 + 다른 포트(port 0)로 재시작
@@ -118,7 +118,7 @@ test('GET/PATCH /api/settings는 프로젝트 없이 동작하고 인증·유효
 
     const afterRestart = await fetch(`${srv2.baseUrl}/api/settings`, { headers: headers2 });
     assert.equal(afterRestart.status, 200);
-    assert.deepEqual(await afterRestart.json(), { language: 'en' });
+    assert.deepEqual(await afterRestart.json(), { language: 'en', messageDelivery: 'queue' });
 
     // en -> ko 복원 확인
     const patchKo = await fetch(`${srv2.baseUrl}/api/settings`, {
@@ -127,7 +127,7 @@ test('GET/PATCH /api/settings는 프로젝트 없이 동작하고 인증·유효
       body: JSON.stringify({ language: 'ko' }),
     });
     assert.equal(patchKo.status, 200);
-    assert.deepEqual(await patchKo.json(), { language: 'ko' });
+    assert.deepEqual(await patchKo.json(), { language: 'ko', messageDelivery: 'queue' });
   } finally {
     await srv1?.close();
     await manager1?.shutdownAll();
