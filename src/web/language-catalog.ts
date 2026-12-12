@@ -3,6 +3,7 @@
  * AI 프롬프트, 프로젝트명, 대화 내용, CLI 원문은 번역 대상에서 제외한다.
  */
 export const EN_DICTIONARY: Readonly<Record<string, string>> = {
+  '사이드 채팅을 정리하지 못했습니다. 다시 닫아 주세요.': 'Could not clean up the side chat. Please close it again.',
   '스킬 {name} 제거': 'Remove skill {name}',
   '해당 모델의 사용량을 전부 소진했습니다.': 'This model has no usage quota remaining.',
   '5시간초기화: {time}': '5-hour reset: {time}',
