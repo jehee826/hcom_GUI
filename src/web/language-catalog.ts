@@ -3,6 +3,20 @@
  * AI 프롬프트, 프로젝트명, 대화 내용, CLI 원문은 번역 대상에서 제외한다.
  */
 export const EN_DICTIONARY: Readonly<Record<string, string>> = {
+  "'{name}' 프로젝트와 대화 기록을 삭제할까요?\nhcom이 만든 Codex 저장 세션도 삭제됩니다. 가져온 외부 세션과 실제 작업 폴더는 보존됩니다.": "Delete project '{name}' and its chat history?\nSaved Codex sessions created by hcom will also be deleted. Imported external sessions and your working folder will be preserved.",
+  '세션 가져오기': 'Import session',
+  '더 보기': 'Load more',
+  'Codex 세션 가져오기': 'Import Codex session',
+  '외부 세션은 원래 도구 구성을 사용하므로 hcom 전용 워커 위임 도구가 없을 수 있습니다.': 'External sessions retain their original tools, so hcom-specific worker delegation tools may be unavailable.',
+  '현재 프로젝트 폴더의 로컬 Codex 세션입니다. 가져온 뒤에는 선택한 세션에서 이어집니다. 기존 hcom 대화 기록과 원본 세션은 보존됩니다.': 'Local Codex sessions for this project folder. Future requests continue in the selected session. Existing hcom history and the original session are preserved.',
+  'Codex Desktop에서 사용 중인 세션은 해당 세션을 닫은 뒤 가져와 주세요.': 'Close the session in Codex Desktop before importing it.',
+  '세션 목록을 불러오는 중…': 'Loading sessions…',
+  '세션을 가져오는 중…': 'Importing session…',
+  '현재 연결된 세션': 'Currently connected',
+  '가져와 이어쓰기': 'Import and continue',
+  '제목 없는 세션': 'Untitled session',
+  '이 폴더의 Codex 세션이 없습니다. Desktop과 같은 Codex 저장소를 사용하는지 확인해 주세요.': 'No Codex sessions found for this folder. Check that Desktop uses the same Codex storage.',
+  '세션을 가져왔습니다. 기존 대화에서 계속할 수 있습니다.': 'Session imported. You can continue the original conversation.',
   '연결 중… 인터넷 연결을 기다리고 있습니다.': 'Reconnecting… Waiting for an internet connection.',
   '연결 중… 앱 서버에 다시 연결하고 있습니다.': 'Reconnecting… Connecting to the app server.',
   '연결 중… 네트워크 복구를 기다리고 있습니다.': 'Reconnecting… Waiting for the network to recover.',
