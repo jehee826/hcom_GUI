@@ -1054,7 +1054,10 @@ export class ProjectStore {
   }
 
   findCodexByThreadId(threadId: string): CodexSessionRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM codex_sessions WHERE thread_id = ?').get(threadId) as Row | undefined;
+    const row = this.db.prepare(`SELECT * FROM codex_sessions s WHERE thread_id = ?
+      OR EXISTS (SELECT 1 FROM json_each(s.engine_sessions_json) e WHERE json_extract(e.value, '$.sessionId') = ?)
+      OR EXISTS (SELECT 1 FROM codex_thread_links l WHERE l.project_id = s.project_id AND l.thread_id = ?)`)
+      .get(threadId, threadId, threadId) as Row | undefined;
     return row ? mapCodex(row) : undefined;
   }
 
@@ -1801,6 +1804,19 @@ export class ProjectStore {
 
   linkCodexThread(projectId: string, threadId: string, owned: boolean): void {
     this.db.prepare('INSERT INTO codex_thread_links(project_id, thread_id, owned) VALUES (?, ?, ?) ON CONFLICT(project_id, thread_id) DO UPDATE SET owned = excluded.owned').run(projectId, threadId, owned ? 1 : 0);
+  }
+
+  importCodexMessages(projectId: string, threadId: string, messages: readonly { turnId: string; prompt: string; answer: string; status: RequestStatus; createdAt: string; updatedAt: string }[]): number {
+    return this.transaction(() => {
+      let count = 0;
+      const insert = this.db.prepare(`INSERT OR IGNORE INTO requests
+        (project_id, request_id, mode, prompt, status, codex_turn_id, final_text, created_at, updated_at)
+        VALUES (?, ?, 'codex', ?, ?, ?, ?, ?, ?)`);
+      for (const message of messages) {
+        count += Number(insert.run(projectId, `codex-import:${threadId}:${message.turnId}`, message.prompt, message.status, message.turnId, message.answer || null, message.createdAt, message.updatedAt).changes);
+      }
+      return count;
+    });
   }
 
   listCodexThreadLinks(projectId: string): Array<{ threadId: string; owned: boolean }> {

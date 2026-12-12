@@ -5,7 +5,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { AgyOrchestratorSession, isPendingAgyThreadId, type AgyOrchestratorOptions } from '../agy/index.ts';
 import { AttachmentStore, type AttachmentRecord } from '../attachments/index.ts';
-import { CodexSession, type CodexSandboxMode, type DynamicTool, type Progress, type SessionOptions, type ToolOutput, type ToolResult, type TurnInput, type TurnResult } from '../codex/index.ts';
+import { CodexSession, type CodexStoredThread, type CodexSandboxMode, type DynamicTool, type Progress, type SessionOptions, type ToolOutput, type ToolResult, type TurnInput, type TurnResult } from '../codex/index.ts';
 import { codexErrorMessage, isConnectionError } from '../codex/errors.ts';
 import { defaultAgyCandidates, resolveExecutable } from '../server/diagnostics.ts';
 import type { SessionTokenUsage } from '../server/usage.ts';
@@ -73,6 +73,8 @@ export interface CodexClient {
   isAlive?(): boolean;
   compactThread?(): Promise<void>;
   deleteThread?(threadId: string): Promise<void>;
+  listThreads?(options: { cwd: string; cursor?: string }): Promise<{ threads: CodexStoredThread[]; nextCursor: string | null }>;
+  readThread?(threadId: string): Promise<CodexStoredThread>;
   setRuntimeConfig?(patch: { model?: string | null; effort?: string | null; serviceTier?: string | null; sandbox?: CodexSandboxMode }): void;
   close(): Promise<void>;
 }
@@ -506,6 +508,73 @@ export class ProjectManager {
   /**
    * 기존 스레드 안에서 압축하며 세션 ID와 대화 이력을 유지한다.
    */
+  async listCodexSessions(projectId: string, cursor?: string): Promise<{ threads: CodexStoredThread[]; nextCursor: string | null }> {
+    const project = this.requireProject(projectId);
+    const cwd = this.store.getCodexSession(projectId)?.cwd ?? project.rootPath;
+    const client = await this.createCodex({ command: this.options.codexCommand, cwd, env: this.options.env ?? process.env });
+    try {
+      if (!client.listThreads) throw new Error('현재 CLI는 세션 목록을 지원하지 않습니다.');
+      const result = await client.listThreads({ cwd, cursor });
+      return { ...result, threads: result.threads.filter(thread => normalizePathKey(thread.cwd) === normalizePathKey(cwd))
+        .map(({ id, cwd, name, preview, createdAt, updatedAt }) => ({ id, cwd, name, preview, createdAt, updatedAt })) };
+    } finally { await client.close(); }
+  }
+
+  async importCodexSession(projectId: string, threadId: string): Promise<{ snapshot: ProjectSnapshot; importedCount: number }> {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(threadId)) throw new Error('유효하지 않은 Codex 세션 ID입니다.');
+    return this.locks.run(`request:${projectId}`, () => this.locks.run(`codex:${projectId}`, async () => {
+      const project = this.requireProject(projectId);
+      if (this.store.hasActiveRequest(projectId) || this.store.hasActiveDelegation(projectId) || this.compactingProjects.has(projectId)) throw new Error('진행 중인 작업이 끝난 뒤 세션을 가져올 수 있습니다.');
+      const current = this.store.getCodexSession(projectId)!;
+      if (current.aiEngine !== 'codex') throw new Error('오케스트레이터 AI를 Codex로 선택한 뒤 가져와 주세요.');
+      const owner = this.store.findCodexByThreadId(threadId);
+      if (owner && owner.projectId !== projectId) throw new Error('다른 프로젝트에 연결된 세션입니다.');
+      const runtime = await this.ensureRuntime(projectId);
+      if (current.threadId === threadId && runtime.codex) return { snapshot: this.getProjectSnapshot(projectId), importedCount: 0 };
+      const client = await this.connectCodexForCwd(project, runtime, current.cwd);
+      try {
+        if (!client.readThread) throw new Error('현재 CLI는 세션 가져오기를 지원하지 않습니다.');
+        const thread = await client.readThread(threadId);
+        if (normalizePathKey(thread.cwd) !== normalizePathKey(current.cwd)) throw new Error('현재 프로젝트 폴더의 세션만 가져올 수 있습니다.');
+        // 기존 연결은 새 세션의 점유 여부를 확인한 뒤 교체한다.
+        await client.resumeThread(threadId);
+        const date = (seconds: number | null | undefined, fallback: number) => new Date((seconds ?? fallback) * 1000).toISOString();
+        const messages = (thread.turns ?? []).flatMap(turn => {
+          const prompts = turn.items.filter(item => item.type === 'userMessage').map(item =>
+            (Array.isArray(item.content) ? item.content : []).map(content => {
+              const value = content as Record<string, unknown>;
+              return typeof value.text === 'string' ? value.text : value.type === 'image' || value.type === 'localImage' ? '[이미지 첨부]' : '';
+            }).filter(Boolean).join('\n'));
+          if (!prompts.some(text => text.trim())) return [];
+          const answers = turn.items.filter(item => item.type === 'agentMessage' && item.phase !== 'commentary').map(item => typeof item.text === 'string' ? item.text : '');
+          const fallback = thread.createdAt ?? Math.floor(Date.now() / 1000);
+          return [{ turnId: turn.id, prompt: prompts.join('\n\n'), answer: answers.filter(Boolean).join('\n\n'),
+            status: (turn.status === 'completed' ? 'completed' : turn.status === 'failed' ? 'failed' : 'interrupted') as RequestRecord['status'],
+            createdAt: date(turn.startedAt, fallback), updatedAt: date(turn.completedAt ?? turn.startedAt, fallback) }];
+        });
+        const importedCount = this.store.importCodexMessages(projectId, threadId, messages);
+        if (current.threadId && !this.store.listCodexThreadLinks(projectId).some(link => link.threadId === current.threadId)) this.store.linkCodexThread(projectId, current.threadId, true);
+        this.store.updateCodexSession(projectId, { threadId, hcomName: null, needsContextHandoff: false,
+          lastSeenRequestId: messages.length ? `codex-import:${threadId}:${messages.at(-1)!.turnId}` : current.engineSessions.codex?.lastSeenRequestId ?? null,
+          status: 'ready', lastError: null });
+        if (!this.store.listCodexThreadLinks(projectId).some(link => link.threadId === threadId)) this.store.linkCodexThread(projectId, threadId, false);
+        await runtime.codex?.close().catch(() => {});
+        if (runtime.codexParticipant) await runtime.hcom.stopCodex(runtime.codexParticipant).catch(() => {});
+        runtime.codex = client;
+        runtime.codexEngine = 'codex';
+        runtime.codexCwd = current.cwd;
+        runtime.codexParticipant = undefined;
+        runtime.codexParticipantVerifiedAt = undefined;
+        this.emitEvent(projectId, 'codex.session_imported', { threadId, importedCount });
+        return { snapshot: this.getProjectSnapshot(projectId), importedCount };
+      } catch (error) {
+        await client.close().catch(() => {});
+        if (/already has an active writer/i.test(String(error))) throw new Error('이 세션을 다른 앱에서 사용 중입니다. Codex Desktop의 해당 세션을 닫은 뒤 다시 가져와 주세요.');
+        throw error;
+      }
+    }));
+  }
+
   async compactProjectSession(projectId: string): Promise<{ snapshot: ProjectSnapshot; compactedCount: number; summary: string }> {
     this.requireProject(projectId);
     if (this.store.hasActiveRequest(projectId) || this.store.hasActiveDelegation(projectId)) {
