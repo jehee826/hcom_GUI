@@ -21,6 +21,7 @@ export type SessionOptions = {
   command: string; args?: string[]; cwd: string; env: NodeJS.ProcessEnv; hcomDir?: string;
   model?: string; effort?: string; serviceTier?: string | null; sandbox?: CodexSandboxMode; timeoutMs?: number;
   developerInstructions?: string; dynamicTools?: DynamicTool[];
+  ephemeral?: boolean;
   onToolCall?: (params: JsonObject) => Promise<ToolResult>;
   onProgress?: (event: Progress) => void;
 };
@@ -105,6 +106,7 @@ export class CodexSession {
   async startThread(): Promise<string> {
     return this.bindThread('thread/start', {
       cwd: this.options.cwd, approvalPolicy: 'never', sandbox: this.sandboxMode(),
+      ...(this.options.ephemeral ? { ephemeral: true } : {}),
       ...(this.currentModel ? { model: this.currentModel } : {}),
       ...this.serviceTierParam(),
       ...(this.options.developerInstructions ? { developerInstructions: this.options.developerInstructions } : {}),

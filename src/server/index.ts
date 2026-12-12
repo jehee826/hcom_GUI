@@ -574,6 +574,11 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     try {
       const projectId = paramString(req.params.projectId);
       const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      if (body.chatId !== undefined && (typeof body.chatId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(body.chatId))) {
+        res.status(400).json({ error: '유효하지 않은 사이드 채팅 ID입니다.' });
+        return;
+      }
+      const chatId = body.chatId as string | undefined;
       const question = typeof body.question === 'string' ? body.question.trim() : '';
       if (!question) {
         res.status(400).json({ error: '사이드 질문 내용(question)이 필요합니다.' });
@@ -623,11 +628,30 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
           answer: typeof item.answer === 'string' ? item.answer : '',
         }))
         .filter(item => item.question.trim() && item.answer.trim());
-      const result = await manager.askSideQuestion(projectId, question, history, settings);
+      res.once('close', () => {
+        if (!res.writableEnded && chatId) {
+          void manager.closeSideQuestion(projectId, chatId).catch(error => console.warn('사이드 채팅 연결 종료 정리 실패:', error));
+        }
+      });
+      const result = await manager.askSideQuestion(projectId, question, history, settings, chatId);
       res.json(result);
     } catch (error) {
       sendError(res, error);
     }
+  });
+
+  app.delete('/api/projects/:projectId/btw/:chatId', async (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      const chatId = paramString(req.params.chatId);
+      if (!/^[a-zA-Z0-9_-]{1,100}$/.test(chatId)) {
+        res.status(400).json({ error: '유효하지 않은 사이드 채팅 ID입니다.' });
+        return;
+      }
+      manager.getProjectSnapshot(projectId);
+      await manager.closeSideQuestion(projectId, chatId);
+      res.json({ closed: true });
+    } catch (error) { sendError(res, error); }
   });
 
   app.get('/api/projects/:projectId/requests', (req, res) => {
