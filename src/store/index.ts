@@ -692,6 +692,13 @@ export class ProjectStore {
 
       CREATE INDEX IF NOT EXISTS idx_project_events_project_seq
         ON project_events(project_id, seq);
+
+      CREATE TABLE IF NOT EXISTS codex_thread_links (
+        project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+        thread_id TEXT NOT NULL,
+        owned INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (project_id, thread_id)
+      );
     `);
 
     // 기존 DB 업그레이드 호환을 위한 컬럼 마이그레이션
@@ -1790,6 +1797,15 @@ export class ProjectStore {
   listEvents(projectId: string, afterSeq = 0): ProjectEventRecord[] {
     const rows = this.db.prepare('SELECT * FROM project_events WHERE project_id = ? AND seq > ? ORDER BY seq ASC').all(projectId, afterSeq) as Row[];
     return rows.map(mapEvent);
+  }
+
+  linkCodexThread(projectId: string, threadId: string, owned: boolean): void {
+    this.db.prepare('INSERT INTO codex_thread_links(project_id, thread_id, owned) VALUES (?, ?, ?) ON CONFLICT(project_id, thread_id) DO UPDATE SET owned = excluded.owned').run(projectId, threadId, owned ? 1 : 0);
+  }
+
+  listCodexThreadLinks(projectId: string): Array<{ threadId: string; owned: boolean }> {
+    return (this.db.prepare('SELECT thread_id, owned FROM codex_thread_links WHERE project_id = ?').all(projectId) as Row[])
+      .map(row => ({ threadId: asString(row.thread_id), owned: row.owned === 1 }));
   }
 
   close(): void {

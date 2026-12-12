@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline';
 import { isAbsolute } from 'node:path';
 import { sessionEnvironment } from '../session-env.ts';
 import { killProcessTree } from '../process-tree.ts';
+import { codexErrorMessage, isConnectionError } from './errors.ts';
 
 type JsonObject = Record<string, unknown>;
 type RpcId = string | number;
@@ -33,7 +34,7 @@ function sandboxPolicyFor(mode: CodexSandboxMode): JsonObject {
 }
 
 type Pending = { timer: NodeJS.Timeout; resolve: (value: unknown) => void; reject: (error: Error) => void };
-type ActiveTurn = { threadId: string; turnId?: string; buffered: Progress[]; toolRequests: Array<{ id: RpcId; params: JsonObject }>; finalText?: string; missingPhase: boolean; finished: boolean; touch?: () => void; resolve: (value: TurnResult) => void; reject: (error: Error) => void };
+type ActiveTurn = { threadId: string; turnId?: string; compacting?: boolean; buffered: Progress[]; toolRequests: Array<{ id: RpcId; params: JsonObject }>; finalText?: string; missingPhase: boolean; finished: boolean; touch?: () => void; resolve: (value: TurnResult) => void; reject: (error: Error) => void };
 const obj = (value: unknown): JsonObject => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {};
 const nonempty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 
@@ -90,6 +91,15 @@ export class CodexSession {
   async listModels(): Promise<JsonObject> {
     return obj(await this.request('model/list', {}));
   }
+  async deleteThread(threadId: string): Promise<void> {
+    if (!nonempty(threadId) || this.threadId === threadId) throw new Error('정리할 세션을 먼저 닫아 주세요.');
+    try { await this.request('thread/delete', { threadId }); }
+    catch (error) { if (!/not found|does not exist|no such thread|unknown thread/i.test(String(error))) throw error; }
+  }
+  async compactThread(): Promise<void> {
+    const result = await this.runOperation(undefined);
+    if (result.status !== 'completed') throw new Error(codexErrorMessage(result.reason ?? '대화 압축에 실패했습니다.'));
+  }
   setRuntimeConfig(patch: { model?: string | null; effort?: string | null; serviceTier?: string | null; sandbox?: CodexSandboxMode }): void {
     if (patch.model !== undefined) this.currentModel = patch.model?.trim() || undefined;
     if (patch.effort !== undefined) this.currentEffort = patch.effort?.trim() || undefined;
@@ -137,18 +147,21 @@ export class CodexSession {
     }
   }
   async runTurn(input: TurnInput, signal?: AbortSignal): Promise<TurnResult> {
+    return this.runOperation(input, signal);
+  }
+  private async runOperation(input?: TurnInput, signal?: AbortSignal): Promise<TurnResult> {
     const threadId = this.threadId;
     if (!threadId) throw new Error('스레드를 먼저 연결해야 합니다.');
     if (!this.isAlive()) throw new Error('App Server 연결이 닫혔습니다.');
     if (this.active) throw new Error('이미 진행 중인 턴이 있습니다.');
     if (signal?.aborted) throw new Error('사용자 요청에 의해 취소되었습니다.');
-    if ('text' in input ? !nonempty(input.text) : !nonempty(input.toolOutput.name)) throw new Error('턴 입력이 비어 있습니다.');
+    if (input && ('text' in input ? !nonempty(input.text) : !nonempty(input.toolOutput.name))) throw new Error('턴 입력이 비어 있습니다.');
     const timeoutMs = this.options.timeoutMs ?? 300_000;
     let resolve!: (value: TurnResult) => void;
     let reject!: (error: Error) => void;
     const completed = new Promise<TurnResult>((yes, no) => { resolve = yes; reject = no; });
     completed.catch(() => {});
-    const active: ActiveTurn = { threadId, buffered: [], toolRequests: [], missingPhase: false, finished: false, resolve, reject };
+    const active: ActiveTurn = { threadId, compacting: !input, buffered: [], toolRequests: [], missingPhase: false, finished: false, resolve, reject };
     this.active = active;
     let timer: NodeJS.Timeout | undefined;
     const resetTimer = () => {
@@ -177,6 +190,9 @@ export class CodexSession {
       signal?.removeEventListener('abort', onAbort);
     }).catch(() => {});
     try {
+      if (!input) {
+        await this.request('thread/compact/start', { threadId });
+      } else {
       const result = obj(await this.request('turn/start', {
         threadId, cwd: this.options.cwd, approvalPolicy: 'never', sandboxPolicy: sandboxPolicyFor(this.sandboxMode()),
         ...(this.currentModel ? { model: this.currentModel } : {}),
@@ -187,6 +203,7 @@ export class CodexSession {
       const turnId = obj(result.turn).id;
       if (!nonempty(turnId)) throw new Error('턴 ID가 없습니다.');
       active.turnId = turnId;
+      }
       resetTimer();
       for (const request of active.toolRequests) void this.serverRequest(request.id, 'item/tool/call', request.params);
       active.toolRequests = [];
@@ -287,6 +304,10 @@ export class CodexSession {
       const event = { method: message.method, params: obj(message.params) };
       const active = this.active;
       if (active) {
+        if (active.compacting && event.method === 'turn/started' && event.params.threadId === active.threadId) {
+          const id = obj(event.params.turn).id;
+          if (nonempty(id)) active.turnId = id;
+        }
         if (active.turnId) this.turnEvent(active, event);
         else active.buffered.push(event);
       }
@@ -325,6 +346,9 @@ export class CodexSession {
     if (active.finished || params.threadId !== active.threadId || eventTurnId !== active.turnId) return;
     active.touch?.();
     this.options.onProgress?.(event);
+    if (event.method === 'error' && params.willRetry === true && isConnectionError(params.error)) {
+      this.options.onProgress?.({ method: 'connection/retrying', params: { threadId: active.threadId, turnId: active.turnId } });
+    }
     if (event.method === 'item/completed') {
       const item = obj(params.item);
       if (item.type === 'agentMessage') {
@@ -336,7 +360,9 @@ export class CodexSession {
       active.finished = true;
       const status = turn.status;
       if (status === 'failed' || status === 'interrupted') {
-        active.resolve({ threadId: active.threadId, turnId: active.turnId!, status, reason: JSON.stringify(turn.error ?? null) });
+        active.resolve({ threadId: active.threadId, turnId: active.turnId!, status, reason: codexErrorMessage(turn.error) });
+      } else if (status === 'completed' && active.compacting) {
+        active.resolve({ threadId: active.threadId, turnId: active.turnId!, status: 'completed' });
       } else if (status === 'completed' && active.finalText) {
         active.resolve({ threadId: active.threadId, turnId: active.turnId!, status: 'completed', finalText: active.finalText });
       } else {
