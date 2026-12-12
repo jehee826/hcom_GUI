@@ -163,6 +163,19 @@ export class CodexSession {
   async runTurn(input: TurnInput, signal?: AbortSignal): Promise<TurnResult> {
     return this.runOperation(input, signal);
   }
+  async steerTurn(input: TurnInput): Promise<void> {
+    const active = this.active;
+    if (!active?.turnId || active.finished || active.compacting || !this.isAlive()) {
+      throw new Error('현재 조정할 수 있는 작업이 없습니다. 다음 메시지로 예약해 주세요.');
+    }
+    if (!('text' in input) || !nonempty(input.text)) throw new Error('조정할 메시지가 필요합니다.');
+    await this.request('turn/steer', {
+      threadId: active.threadId,
+      expectedTurnId: active.turnId,
+      input: [{ type: 'text', text: input.text }, ...(input.images ?? []).map(path => ({ type: 'localImage', path }))],
+    });
+    active.touch?.();
+  }
   private async runOperation(input?: TurnInput, signal?: AbortSignal): Promise<TurnResult> {
     const threadId = this.threadId;
     if (!threadId) throw new Error('스레드를 먼저 연결해야 합니다.');
