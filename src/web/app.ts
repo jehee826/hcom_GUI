@@ -1,6 +1,6 @@
 import { applyStaticTranslations, getLanguage, setLanguage, t } from './i18n.js';
 import { AttachmentComposer, renderMessageAttachments, type ChatAttachment } from './attachments.js';
-import { chatTimeline, type ChatTimelineRecord } from './chat-display.js';
+import { chatTimeline, hasCompletedAnswer, type ChatTimelineRecord } from './chat-display.js';
 import { usageLimit, structuredUsageLimit } from './usage-limit.js';
 import './composer-input.js';
 import type { ComposerInput } from './composer-input.js';
@@ -2802,6 +2802,13 @@ function buildCodexTimelinePanel(
     }
 
     const entry = item.entry;
+    if (entry.kind === 'commentary') {
+      const commentary = document.createElement('div');
+      commentary.className = 'activity-commentary';
+      commentary.appendChild(renderMarkdownSafe((entry.detail ?? entry.summary).trim()));
+      panel.appendChild(commentary);
+      continue;
+    }
     const row = document.createElement('div');
     const isWarn = entry.kind === 'liveness' || entry.kind === 'approval';
     const isMuted = entry.kind === 'reasoning' || entry.kind === 'reasoning_done' || entry.kind === 'terminal_activity';
@@ -2841,7 +2848,7 @@ function buildCodexTimelinePanel(
       tm.textContent = shortTime(entry.ts);
       btn.append(main, tm);
       row.appendChild(btn);
-    } else if (detailText && (detailText.length > 60 || entry.kind === 'commentary')) {
+    } else if (detailText && detailText.length > 60) {
       const open = state.expandedCodexSubitems.has(subKey);
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -2938,22 +2945,24 @@ function tickLiveElapsedTimers(): void {
 function buildThinkingBox(req: RequestRecord): HTMLElement {
   const allEntries = getRequestProgressEntries(req);
   // 최종 답변이 나오면 진행 안내를 본문 대신 작업 로그에 남긴다.
-  const hasFinalAnswer = Boolean(req.finalText?.trim()) && req.status !== 'waiting_user';
+  const hasFinalAnswer = hasCompletedAnswer(req);
   const entries = hasFinalAnswer ? allEntries : allEntries.filter(entry => entry.kind !== 'commentary');
   const isUsageFailure = Boolean(usageNotice(req.error) || structuredUsageLimit(req.finalText));
   const isActive = !isUsageFailure && ACTIVE_REQUEST_STATUSES.has(req.status);
-  const isExpanded = state.expandedRequestLogs.has(req.requestId);
+  const expansionKey = hasFinalAnswer ? `completed:${req.requestId}` : req.requestId;
+  const isExpanded = state.expandedRequestLogs.has(expansionKey);
 
   const box = document.createElement('div');
-  box.className = `thinking-box${isExpanded ? ' is-expanded' : ''}`;
+  box.className = `thinking-box${hasFinalAnswer ? ' completed-activity' : ''}${isExpanded ? ' is-expanded' : ''}`;
   box.dataset.requestThinking = req.requestId;
 
   const toggle = document.createElement('button');
   toggle.type = 'button';
   toggle.className = 'thinking-toggle';
+  toggle.setAttribute('aria-expanded', String(isExpanded));
   toggle.addEventListener('click', () => {
-    if (state.expandedRequestLogs.has(req.requestId)) state.expandedRequestLogs.delete(req.requestId);
-    else state.expandedRequestLogs.add(req.requestId);
+    if (state.expandedRequestLogs.has(expansionKey)) state.expandedRequestLogs.delete(expansionKey);
+    else state.expandedRequestLogs.add(expansionKey);
     patchRequestThinkingSlot(req.requestId);
   });
 
@@ -2990,13 +2999,18 @@ function buildThinkingBox(req: RequestRecord): HTMLElement {
   box.appendChild(toggle);
 
   if (isExpanded) {
-    box.appendChild(buildCodexTimelinePanel(entries, `req:${req.requestId}`, {
+    box.appendChild(buildCodexTimelinePanel(entries, `req:${expansionKey}`, {
       projectId: req.projectId,
       isActive,
       emptyActiveText: t('작업 단계가 기록되면 여기에 순서대로 표시됩니다.'),
       emptyDoneText: t('기록된 작업 단계가 없습니다.'),
       onRerender: () => { patchRequestThinkingSlot(req.requestId); },
     }));
+    if (hasFinalAnswer) {
+      const workers = new Map((state.activeDetail?.snapshot.workers ?? []).map(worker => [worker.workerId, worker]));
+      const delegations = buildInlineDelegationsElement(req, workers);
+      if (delegations) box.appendChild(delegations);
+    }
   }
   return box;
 }
@@ -3229,14 +3243,11 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
   turn.dataset.chatResponse = req.requestId;
 
   // 최종 답변 전과 사용자 질문 대기 중에는 진행 안내를 본문에 표시한다.
-  const hasFinalAnswer = Boolean(req.finalText?.trim()) && req.status !== 'waiting_user';
+  const hasFinalAnswer = hasCompletedAnswer(req);
   const commentaryEntries = getRequestProgressEntries(req).filter(e => e.kind === 'commentary');
-  if (commentaryEntries.length > 0) {
+  if (!hasFinalAnswer && commentaryEntries.length > 0) {
     const seenTexts = new Set<string>();
     for (const c of commentaryEntries) {
-      const overlapsLaterUser = state.activeDetail?.requests.some(other => other.mode !== 'direct_worker'
-        && other.createdAt > req.createdAt && Date.parse(other.createdAt) > Date.parse(c.ts));
-      if (hasFinalAnswer && !overlapsLaterUser) continue;
       const text = (c.detail ?? c.summary).trim();
       if (!text || seenTexts.has(text)) continue;
       seenTexts.add(text);
@@ -3249,7 +3260,9 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     }
   }
 
-  const inlineDelegations = buildInlineDelegationsElement(req, workerById);
+  if (hasFinalAnswer) turn.appendChild(buildThinkingBox(req));
+
+  const inlineDelegations = hasFinalAnswer ? null : buildInlineDelegationsElement(req, workerById);
   if (inlineDelegations) {
     turn.appendChild(inlineDelegations);
   }
@@ -3470,7 +3483,7 @@ function buildChangedFilesCard(projectId: string, fileChanges: RequestFileChange
   timeSpan.textContent = koreanClockTime(req.updatedAt || req.createdAt);
   footer.appendChild(timeSpan);
 
-  turn.appendChild(buildThinkingBox(req));
+  if (!hasFinalAnswer) turn.appendChild(buildThinkingBox(req));
   turn.appendChild(footer);
   group.appendChild(turn);
   return group;
