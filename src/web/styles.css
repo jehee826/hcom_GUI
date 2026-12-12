@@ -4218,3 +4218,14 @@ html[data-theme="dark"] .modal-backdrop {
 .codex-session-option button { align-self: flex-end; }
 @keyframes session-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .session-activity::before { animation: none; } }
+.completed-activity { margin-bottom: 14px; }
+.completed-activity > .thinking-log-panel {
+  max-height: none;
+  overflow: visible;
+  border-left: none;
+  margin-left: 0;
+  padding-left: 0;
+  font-size: 14px;
+}
+.activity-commentary { margin: 12px 0 8px; color: var(--text-primary); line-height: 1.7; }
+.activity-commentary:first-child { margin-top: 4px; }
