@@ -1948,7 +1948,7 @@ async function handleSaveAssignFolder(): Promise<void> {
 }
 
 async function handleDeleteProject(projectId: string, projectName: string): Promise<void> {
-  if (!window.confirm(t("'{name}' 프로젝트를 목록에서 삭제할까요?\n(실제 로컬 폴더와 파일은 삭제되지 않습니다.)", { name: projectName }))) {
+  if (!window.confirm(t("'{name}' 프로젝트와 대화 기록을 삭제할까요?\nhcom이 만든 Codex 저장 세션도 삭제됩니다. 가져온 외부 세션과 실제 작업 폴더는 보존됩니다.", { name: projectName }))) {
     return;
   }
   try {
@@ -2384,6 +2384,9 @@ function renderHeaderAndComposer(): void {
   attachmentComposer.render();
   syncOrchestratorUsageNotice();
   const detail = state.activeDetail;
+  const importBtn = document.getElementById('importCodexSessionBtn') as HTMLButtonElement | null;
+  importBtn?.classList.toggle('hidden', !detail);
+  if (importBtn) importBtn.disabled = !detail || detail.snapshot.codex.aiEngine !== 'codex' || detail.requests.some(record => CANCELLABLE_REQUEST_STATUSES.has(record.status)) || Boolean(detail.snapshot.compacting);
   const headerName = el<HTMLSpanElement>('headerProjectName');
   const renameProjectBtn = document.getElementById('renameProjectBtn') as HTMLButtonElement | null;
   const branchBadge = document.getElementById('headerBranchBadge');
@@ -5129,6 +5132,7 @@ function applyEventDelta(projectId: string, delta: EventDelta): boolean {
   }
 
   if (delta.request) {
+    state.dirtyHeader = true;
     const req = delta.request;
     const idx = detail.requests.findIndex(r => r.requestId === req.requestId);
     if (idx >= 0) detail.requests[idx] = req;
@@ -5262,6 +5266,7 @@ function connectSse(projectId: string, afterSeq: number): void {
   };
 
   const structuralKinds = [
+    'codex.session_imported',
     'codex.compaction',
     'project.registered',
     'project.renamed',
@@ -5303,7 +5308,7 @@ function connectSse(projectId: string, afterSeq: number): void {
         if (state.activeDetail && typeof parsed.seq === 'number' && parsed.seq > state.activeDetail.latestSeq) {
           state.activeDetail.latestSeq = parsed.seq;
         }
-        if (parsed.delta && kind !== 'project.stopped' && kind !== 'project.folder_assigned' && kind !== 'hcom.db_reset') {
+        if (parsed.delta && kind !== 'project.stopped' && kind !== 'project.folder_assigned' && kind !== 'hcom.db_reset' && kind !== 'codex.session_imported') {
           if (kind === 'request.finished' || kind === 'request.failed') scheduleUsageRefresh();
           if (applyEventDelta(projectId, parsed.delta)) return;
         }
@@ -6941,6 +6946,65 @@ function openModal(id: string): void {
   el<HTMLElement>(id).classList.remove('hidden');
 }
 
+let importSessionProjectId: string | null = null;
+let importSessionCursor: string | null = null;
+let importSessionBusy = false;
+let importSessionGeneration = 0;
+
+async function loadCodexSessionList(append = false): Promise<void> {
+  if (!importSessionProjectId || importSessionBusy) return;
+  const projectId = importSessionProjectId;
+  const generation = importSessionGeneration;
+  const status = el<HTMLElement>('importCodexSessionStatus');
+  const list = el<HTMLElement>('importCodexSessionList');
+  importSessionBusy = true;
+  status.textContent = t('세션 목록을 불러오는 중…');
+  if (!append) list.replaceChildren();
+  try {
+    const suffix = append && importSessionCursor ? `?cursor=${encodeURIComponent(importSessionCursor)}` : '';
+    const data = await api<{ threads: Array<{ id: string; name?: string | null; preview?: string; updatedAt?: number }>; nextCursor: string | null }>(`/api/projects/${encodeURIComponent(projectId)}/codex/sessions${suffix}`);
+    if (generation !== importSessionGeneration) return;
+    importSessionCursor = data.nextCursor;
+    for (const thread of data.threads) {
+      const card = document.createElement('div'); card.className = 'codex-session-option';
+      const title = document.createElement('strong'); title.textContent = thread.name || thread.preview?.split('\n')[0]?.slice(0, 100) || t('제목 없는 세션');
+      const meta = document.createElement('small');
+      meta.textContent = `${thread.updatedAt ? new Date(thread.updatedAt * 1000).toLocaleString() + ' · ' : ''}${thread.id}`;
+      const preview = document.createElement('p'); preview.textContent = thread.preview?.slice(0, 240) || '';
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'btn btn-outline btn-sm';
+      button.dataset.importThread = thread.id;
+      const current = state.activeDetail?.snapshot.codex.threadId === thread.id;
+      button.disabled = current; button.dataset.current = String(current);
+      button.textContent = t(current ? '현재 연결된 세션' : '가져와 이어쓰기');
+      button.addEventListener('click', () => { void importSelectedCodexSession(projectId, thread.id); });
+      card.append(title, meta, preview, button); list.appendChild(card);
+    }
+    status.textContent = list.childElementCount ? '' : t('이 폴더의 Codex 세션이 없습니다. Desktop과 같은 Codex 저장소를 사용하는지 확인해 주세요.');
+    el<HTMLElement>('moreCodexSessionsBtn').classList.toggle('hidden', !importSessionCursor);
+  } catch (error) { status.textContent = readableChatError(error instanceof Error ? error.message : String(error)); }
+  finally { if (generation === importSessionGeneration) importSessionBusy = false; }
+}
+
+async function importSelectedCodexSession(projectId: string, threadId: string): Promise<void> {
+  if (importSessionBusy || state.selectedProjectId !== projectId) return;
+  importSessionBusy = true;
+  const status = el<HTMLElement>('importCodexSessionStatus');
+  status.textContent = t('세션을 가져오는 중…');
+  el<HTMLElement>('importCodexSessionList').querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = true; });
+  try {
+    await api(`/api/projects/${encodeURIComponent(projectId)}/codex/sessions/import`, { method: 'POST', body: JSON.stringify({ threadId }) });
+    closeModal('importCodexSessionModal');
+    if (state.selectedProjectId === projectId) {
+      await refreshActiveProject(projectId, true);
+      showNotice(t('세션을 가져왔습니다. 기존 대화에서 계속할 수 있습니다.'), false, 3500);
+    }
+  } catch (error) { status.textContent = readableChatError(error instanceof Error ? error.message : String(error)); }
+  finally {
+    importSessionBusy = false;
+    el<HTMLElement>('importCodexSessionList').querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = button.dataset.current === 'true'; });
+  }
+}
+
 function closeModal(id: string): void {
   closePopover();
   hideLedTooltip();
@@ -7654,6 +7718,16 @@ function bindEvents(): void {
     }
   };
   el<HTMLButtonElement>('openFolderBtn').addEventListener('click', () => { void openExternal('folder'); });
+  el<HTMLButtonElement>('importCodexSessionBtn').addEventListener('click', () => {
+    if (!state.selectedProjectId || importSessionBusy) return;
+    importSessionProjectId = state.selectedProjectId;
+    importSessionCursor = null;
+    importSessionGeneration++;
+    openModal('importCodexSessionModal');
+    void loadCodexSessionList();
+  });
+  el<HTMLButtonElement>('refreshCodexSessionsBtn').addEventListener('click', () => { void loadCodexSessionList(); });
+  el<HTMLButtonElement>('moreCodexSessionsBtn').addEventListener('click', () => { if (importSessionCursor) void loadCodexSessionList(true); });
   el<HTMLButtonElement>('renameProjectBtn').addEventListener('click', () => {
     const project = state.activeDetail?.snapshot.project;
     if (!project) return;
