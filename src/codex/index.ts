@@ -12,6 +12,10 @@ export type ToolResult = { contentItems: Array<{ type: 'inputText'; text: string
 export type ToolOutput = { name: string; namespace?: string | null; output: string };
 export type TurnInput = { text: string; images?: readonly string[] } | { toolOutput: ToolOutput };
 export type Progress = { method: string; params: JsonObject };
+export interface CodexStoredThread {
+  id: string; cwd: string; name?: string | null; preview?: string; createdAt?: number; updatedAt?: number;
+  turns?: Array<{ id: string; status: string; startedAt?: number | null; completedAt?: number | null; items: JsonObject[] }>;
+}
 export type TurnResult = {
   threadId: string; turnId: string;
   status: 'completed' | 'failed' | 'interrupted' | 'needs_final_answer';
@@ -90,6 +94,16 @@ export class CodexSession {
   }
   async listModels(): Promise<JsonObject> {
     return obj(await this.request('model/list', {}));
+  }
+  async listThreads(options: { cwd: string; cursor?: string }): Promise<{ threads: CodexStoredThread[]; nextCursor: string | null }> {
+    const result = obj(await this.request('thread/list', { cwd: options.cwd, cursor: options.cursor, limit: 50, sortKey: 'updated_at', sortDirection: 'desc', sourceKinds: ['cli', 'vscode', 'appServer', 'unknown'], modelProviders: [] }));
+    return { threads: Array.isArray(result.data) ? result.data as unknown as CodexStoredThread[] : [], nextCursor: typeof result.nextCursor === 'string' ? result.nextCursor : null };
+  }
+  async readThread(threadId: string): Promise<CodexStoredThread> {
+    const result = obj(await this.request('thread/read', { threadId, includeTurns: true }));
+    const thread = obj(result.thread);
+    if (thread.id !== threadId || typeof thread.cwd !== 'string') throw new Error('Codex 세션 정보를 확인할 수 없습니다.');
+    return thread as unknown as CodexStoredThread;
   }
   async deleteThread(threadId: string): Promise<void> {
     if (!nonempty(threadId) || this.threadId === threadId) throw new Error('정리할 세션을 먼저 닫아 주세요.');
