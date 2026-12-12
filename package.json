@@ -15,7 +15,7 @@
     "preview:installer": "node scripts/preview-installer.ts",
     "dist": "npm run dist:installer",
     "dist:installer": "npm run build && node scripts/package-installer.ts",
-    "test": "node --test test/*.test.ts"
+    "test": "node scripts/test.ts"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",

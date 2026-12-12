@@ -165,6 +165,16 @@ export interface SideQuestionSettings {
   readonly serviceTier?: 'priority' | null;
 }
 
+interface SideQuestionSession {
+  projectId: string;
+  signature: string;
+  client: Promise<CodexClient>;
+  controller: AbortController;
+  initialized: boolean;
+  busy: boolean;
+  closing?: Promise<void>;
+}
+
 export interface ProjectEventDelta {
   readonly project?: ProjectRecord;
   readonly codex?: CodexSessionRecord;
@@ -351,6 +361,8 @@ export class ProjectManager {
   private readonly createHcom: (scope: ProjectScope) => HcomClient;
   private readonly locks = new KeyedLock();
   private readonly runtimes = new Map<string, ProjectRuntime>();
+  private readonly sideQuestions = new Map<string, SideQuestionSession>();
+  private readonly closedSideQuestions = new Set<string>();
   private readonly eventSubscribers = new Set<(event: EnrichedProjectEvent) => void>();
   private readonly liveSubscribers = new Set<(event: LiveProgressEvent) => void>();
   private readonly requestProgress = new Map<string, ProgressLogEntry[]>();
@@ -540,6 +552,7 @@ export class ProjectManager {
 
   async deleteProject(projectId: string): Promise<{ deletedProjectId: string; nextSelectedProjectId: string | null }> {
     const project = this.requireProject(projectId);
+    await this.closeSideQuestions(projectId);
     const workers = this.store.listWorkers(projectId);
     if (
       this.store.hasActiveRequest(projectId)
@@ -1767,17 +1780,16 @@ export class ProjectManager {
     if (!accepted.created) return accepted.request;
     this.emitEvent(projectId, 'request.accepted', { requestId, prompt, mode: 'codex' });
 
-    const handoffContext = this.buildCrossEngineHandoffPrompt(projectId, requestId);
-    const modeInstructions = buildRequestModeInstructions(prompt);
-    const parts: string[] = [];
-    if (handoffContext) parts.push(handoffContext);
-    parts.push(modeInstructions);
-    const userText = prompt.trim() || '첨부한 파일을 확인해 주세요.';
-    parts.push(handoffContext ? '[현재 사용자 요청]\n' + userText : userText);
-    const turnText = parts.join('\n\n');
-
     return this.locks.run(`request:${projectId}`, async () => {
       try {
+        // 앞선 요청의 인계 완료와 기존 세션 연결을 확인한 뒤 입력을 구성한다.
+        if (this.store.getRequest(projectId, requestId)?.status === 'cancelled') return this.store.getRequest(projectId, requestId)!;
+        await this.ensureCodexSession(projectId);
+        const handoffContext = this.buildCrossEngineHandoffPrompt(projectId, requestId);
+        const modeInstructions = buildRequestModeInstructions(prompt);
+        const userText = prompt.trim() || '첨부한 파일을 확인해 주세요.';
+        const turnText = [handoffContext, modeInstructions, handoffContext ? '[현재 사용자 요청]\n' + userText : userText]
+          .filter(Boolean).join('\n\n');
         const input = await this.attachments.turnInput(projectId, turnText, attachments);
         return this.runCodexRequestLoop(projectId, requestId, input);
       } catch (error) {
@@ -1796,10 +1808,14 @@ export class ProjectManager {
     question: string,
     history: ReadonlyArray<{ question: string; answer: string }> = [],
     settings: SideQuestionSettings = {},
+    chatId?: string,
   ): Promise<{ answer: string; engine: AiEngine; model: string | null; reasoningEffort: string | null; serviceTier: 'priority' | null }> {
     const project = this.requireProject(projectId);
     const trimmed = question.trim();
     if (!trimmed) throw new Error('사이드 질문 내용이 비어 있습니다.');
+    const sideId = chatId ?? randomUUID();
+    const key = `${projectId}:${sideId}`;
+    if (this.closedSideQuestions.has(key)) throw new Error('이미 닫힌 사이드 채팅입니다.');
 
     const codexRec = this.store.getCodexSession(projectId);
     const engine: AiEngine = settings.aiEngine ?? codexRec?.aiEngine ?? 'codex';
@@ -1851,41 +1867,70 @@ export class ProjectManager {
       '파일 수정·명령 실행·워커 위임 없이 현재 프로젝트 맥락과 코드 지식을 바탕으로 핵심만 간결하고 정확하게 한국어로 답변하세요.',
     ].join('\n');
 
-    let client: CodexClient | undefined;
+    const signature = JSON.stringify({ engine, cwd, model, reasoningEffort, serviceTier });
+    let session = this.sideQuestions.get(key);
+    if (session?.busy) throw new Error('사이드 채팅의 이전 응답을 기다려 주세요.');
+    if (session && (session.signature !== signature || session.controller.signal.aborted)) {
+      session.busy = true;
+      await this.closeSideQuestion(projectId, sideId, false);
+      session = undefined;
+    }
+    if (!session) {
+      const controller = new AbortController();
+      const creating = (async () => {
+        let client: CodexClient | undefined;
+        try {
+          if (engine === 'agy') {
+            const btwSettingsPath = join(project.hcomDir, 'agy-btw-settings.json');
+            await mkdir(project.hcomDir, { recursive: true });
+            await this.writeWorkerSettingsFile(projectId, btwSettingsPath, [cwd], 'read-only');
+            client = await this.createAgyOrchestrator({
+              command: this.agyCommand,
+              cwd,
+              settingsPath: btwSettingsPath,
+              model: model ?? undefined,
+              effort: reasoningEffort ?? undefined,
+              sandbox: 'read-only',
+              env: this.options.env ?? process.env,
+              hcomDir: project.hcomDir,
+              developerInstructions: devInst,
+              ephemeral: true,
+            });
+          } else {
+            client = await this.createCodex({
+              command: this.options.codexCommand,
+              cwd,
+              model: model ?? undefined,
+              effort: reasoningEffort ?? undefined,
+              serviceTier: serviceTier ?? undefined,
+              sandbox: 'read-only',
+              env: this.options.env ?? process.env,
+              hcomDir: project.hcomDir,
+              developerInstructions: devInst,
+              ephemeral: true,
+            });
+          }
+          await client.startThread();
+          if (controller.signal.aborted) throw new Error('사이드 채팅이 닫혔습니다.');
+          return client;
+        } catch (error) {
+          await client?.close();
+          throw error;
+        }
+      })();
+      session = { projectId, signature, client: creating, controller, initialized: false, busy: false };
+      this.sideQuestions.set(key, session);
+    }
+    session.busy = true;
     try {
-      if (engine === 'agy') {
-        const btwSettingsPath = join(project.hcomDir, 'agy-btw-settings.json');
-        await mkdir(project.hcomDir, { recursive: true });
-        await this.writeWorkerSettingsFile(projectId, btwSettingsPath, [cwd], 'read-only');
-        client = await this.createAgyOrchestrator({
-          command: this.agyCommand,
-          cwd,
-          settingsPath: btwSettingsPath,
-          model: model ?? undefined,
-          effort: reasoningEffort ?? undefined,
-          sandbox: 'read-only',
-          env: this.options.env ?? process.env,
-          hcomDir: project.hcomDir,
-          developerInstructions: devInst,
-        });
-      } else {
-        client = await this.createCodex({
-          command: this.options.codexCommand,
-          cwd,
-          model: model ?? undefined,
-          effort: reasoningEffort ?? undefined,
-          serviceTier: serviceTier ?? undefined,
-          sandbox: 'read-only',
-          env: this.options.env ?? process.env,
-          hcomDir: project.hcomDir,
-          developerInstructions: devInst,
-        });
-      }
-      await client.startThread();
-      const turn = await client.runTurn({ text: contextSections.join('\n\n') });
+      const client = await session.client;
+      if (session.controller.signal.aborted) throw new Error('사이드 채팅이 닫혔습니다.');
+      const turn = await client.runTurn({ text: session.initialized ? trimmed : contextSections.join('\n\n') }, session.controller.signal);
+      if (session.controller.signal.aborted) throw new Error('사이드 채팅이 닫혔습니다.');
       if (turn.status !== 'completed' && !turn.finalText?.trim()) {
         throw new Error(turn.reason || '사이드 질문 응답을 생성하지 못했습니다.');
       }
+      session.initialized = true;
       return {
         answer: (turn.finalText ?? '').trim() || '(응답 없음)',
         engine,
@@ -1893,11 +1938,38 @@ export class ProjectManager {
         reasoningEffort,
         serviceTier,
       };
+    } catch (error) {
+      await this.closeSideQuestion(projectId, sideId, false);
+      throw error;
     } finally {
-      if (client) {
-        await client.close().catch(() => {});
-      }
+      session.busy = false;
+      if (!chatId) await this.closeSideQuestion(projectId, sideId, false);
     }
+  }
+
+  async closeSideQuestion(projectId: string, chatId: string, rememberClosed = true): Promise<void> {
+    const key = `${projectId}:${chatId}`;
+    if (rememberClosed) {
+      if (this.closedSideQuestions.size >= 1000) this.closedSideQuestions.delete(this.closedSideQuestions.values().next().value!);
+      this.closedSideQuestions.add(key);
+    }
+    const session = this.sideQuestions.get(key);
+    if (!session) return;
+    if (!session.closing) {
+      session.controller.abort();
+      session.closing = (async () => {
+        const client = await session.client.catch(() => undefined);
+        await client?.close();
+        if (this.sideQuestions.get(key) === session) this.sideQuestions.delete(key);
+      })();
+    }
+    try { await session.closing; }
+    finally { session.closing = undefined; }
+  }
+
+  private async closeSideQuestions(projectId?: string): Promise<void> {
+    const sessions = Array.from(this.sideQuestions.entries()).filter(([, session]) => !projectId || session.projectId === projectId);
+    await Promise.all(sessions.map(([key, session]) => this.closeSideQuestion(session.projectId, key.slice(session.projectId.length + 1))));
   }
 
   async replyToRequest(projectId: string, requestId: string, replyKey: string, answer: string): Promise<{ request: RequestRecord; deduplicated: boolean }> {
@@ -1930,7 +2002,7 @@ export class ProjectManager {
     this.emitEvent(projectId, 'request.user_replied', { requestId, replyKey: trimmedKey, question, answer: trimmedAnswer });
 
     const modeInstructions = buildRequestModeInstructions(existing.prompt);
-    const followup = `${modeInstructions}\n\n[사용자 답변]\n질문: ${question || '(질문 기록 없음)'}\n답변: ${trimmedAnswer}`;
+    const followup = [modeInstructions, `[사용자 답변]\n질문: ${question || '(질문 기록 없음)'}\n답변: ${trimmedAnswer}`].filter(Boolean).join('\n\n');
     const result = await this.locks.run(`request:${projectId}`, async () => {
       return this.runCodexRequestLoop(projectId, requestId, { text: followup });
     });
@@ -2757,6 +2829,7 @@ export class ProjectManager {
   }
 
   async detachProject(projectId: string): Promise<void> {
+    await this.closeSideQuestions(projectId);
     const runtime = this.runtimes.get(projectId);
     if (!runtime) return;
     this.runtimes.delete(projectId);
@@ -2775,6 +2848,7 @@ export class ProjectManager {
   }
 
   async detachAll(): Promise<void> {
+    await this.closeSideQuestions();
     await Promise.all([...this.runtimes.keys()].map(projectId => this.detachProject(projectId)));
     if (this.ownsStore && !this.storeClosed) {
       this.storeClosed = true;
@@ -2783,6 +2857,7 @@ export class ProjectManager {
   }
 
   async shutdownProject(projectId: string): Promise<void> {
+    await this.closeSideQuestions(projectId);
     const runtime = this.runtimes.get(projectId) ?? (this.store.getProject(projectId) ? await this.ensureRuntime(projectId, true) : undefined);
     if (!runtime) return;
     const errors: unknown[] = [];
@@ -2828,6 +2903,7 @@ export class ProjectManager {
 
   async shutdownAll(): Promise<void> {
     if (this.storeClosed) return;
+    await this.closeSideQuestions();
     const errors: unknown[] = [];
     const ids = new Set<string>([...this.runtimes.keys(), ...this.store.listProjects().map(project => project.projectId)]);
     for (const projectId of ids) {
@@ -3206,8 +3282,7 @@ export class ProjectManager {
           } catch (resumeErr) {
             const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
             if (/not found|does not exist|no such thread|unknown thread/i.test(msg)) {
-              // 이전 스레드가 삭제/만료된 경우 새 스레드로 자동 복구한다.
-              threadId = await client.startThread();
+              throw new Error(`기존 세션(${codexRec.threadId})을 찾을 수 없어 대화를 재개하지 못했습니다. 새 세션은 생성하지 않았습니다. (${msg})`);
             } else {
               throw resumeErr;
             }
