@@ -3,6 +3,13 @@
  * AI 프롬프트, 프로젝트명, 대화 내용, CLI 원문은 번역 대상에서 제외한다.
  */
 export const EN_DICTIONARY: Readonly<Record<string, string>> = {
+  '연결 중… 인터넷 연결을 기다리고 있습니다.': 'Reconnecting… Waiting for an internet connection.',
+  '연결 중… 앱 서버에 다시 연결하고 있습니다.': 'Reconnecting… Connecting to the app server.',
+  '연결 중… 네트워크 복구를 기다리고 있습니다.': 'Reconnecting… Waiting for the network to recover.',
+  '컨텍스트 압축 중…': 'Compacting context…',
+  '컨텍스트 압축 완료': 'Context compacted',
+  '기존 세션의 컨텍스트를 압축했습니다. 같은 대화에서 계속할 수 있습니다.': 'Context compacted in the existing session. You can continue the same conversation.',
+  '네트워크 연결이 끊겼습니다. 연결이 돌아오면 같은 대화에서 이어서 요청해 주세요. 실행 중이던 작업은 자동으로 다시 실행하지 않았습니다.': 'The network connection was lost. Continue in the same conversation once it is restored. Running work was not automatically repeated.',
   '사이드 채팅을 정리하지 못했습니다. 다시 닫아 주세요.': 'Could not clean up the side chat. Please close it again.',
   '스킬 {name} 제거': 'Remove skill {name}',
   '해당 모델의 사용량을 전부 소진했습니다.': 'This model has no usage quota remaining.',
