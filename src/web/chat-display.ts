@@ -9,6 +9,11 @@ const TERMINAL = new Set(['completed', 'failed', 'timed_out', 'cancelled', 'need
 const WAITING = new Set(['waiting_user', 'waiting_approval']);
 const timestamp = (value: string | number): number => typeof value === 'number' ? value : Date.parse(value) || 0;
 
+/** 최종 완료가 확인된 응답만 진행 안내를 접는다. */
+export function hasCompletedAnswer(record: { status: string; finalText?: string | null }): boolean {
+  return record.status === 'completed' && Boolean(record.finalText?.trim());
+}
+
 /** 요청 ID는 유지하고, 진행 중인 응답은 추가 사용자 메시지 다음에 배치한다. */
 export function chatTimeline(records: readonly ChatTimelineRecord[]): Array<{ requestId: string; part: 'user' | 'assistant' | 'commentary'; index?: number }> {
   const ordered = [...records].sort((a, b) => timestamp(a.createdAt) - timestamp(b.createdAt));

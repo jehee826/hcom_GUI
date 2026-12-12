@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chatTimeline } from '../src/web/chat-display.ts';
+import { chatTimeline, hasCompletedAnswer } from '../src/web/chat-display.ts';
 import { usageLimit, structuredUsageLimit } from '../src/web/usage-limit.ts';
 
 const record = (requestId: string, status: string, createdAt: number, updatedAt = createdAt) => ({ requestId, status, createdAt, updatedAt });
 const order = (records: Parameters<typeof chatTimeline>[0]) => chatTimeline(records).map(event => event.requestId + ':' + event.part);
+test('최종 답변이 완료된 경우에만 진행 안내를 작업 로그로 접는다', () => {
+  assert.equal(hasCompletedAnswer({ status: 'completed', finalText: '최종 답변' }), true);
+  for (const status of ['codex_running', 'waiting_user', 'failed', 'needs_verification']) {
+    assert.equal(hasCompletedAnswer({ status, finalText: '진행 중 안내' }), false);
+  }
+  assert.equal(hasCompletedAnswer({ status: 'completed', finalText: '  ' }), false);
+});
 test('진행 안내는 받은 자리에 남고 새 요청과 이후 결과는 수신 순서로 표시한다', () => {
   const first = record('a', 'codex_running', 1);
   const second = record('b', 'accepted', 2);
