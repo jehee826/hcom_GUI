@@ -108,6 +108,7 @@
           </div>
 
           <div class="stage-header-right">
+            <button id="importCodexSessionBtn" class="header-action-btn hidden" type="button" data-i18n="세션 가져오기">세션 가져오기</button>
             <button id="openFolderBtn" class="header-action-btn hidden" type="button" title="탐색기에서 폴더 열기" data-i18n-title="탐색기에서 폴더 열기" aria-label="폴더 열기" data-i18n-aria-label="폴더 열기">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M2 4.8C2 3.9 2.7 3.2 3.6 3.2H6.4L7.7 4.6H12.4C13.3 4.6 14 5.3 14 6.2V11.4C14 12.3 13.3 13 12.4 13H3.6C2.7 13 2 12.3 2 11.4V4.8Z" stroke="currentColor" stroke-width="1.35"/>
@@ -497,6 +498,26 @@
     </div>
   </div>
 
+  <div id="importCodexSessionModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="importCodexSessionTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="importCodexSessionTitle" data-i18n="Codex 세션 가져오기">Codex 세션 가져오기</h2>
+        <button class="icon-btn-sm modal-close" data-close="importCodexSessionModal" type="button" aria-label="닫기" data-i18n-aria-label="닫기">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted-text" data-i18n="현재 프로젝트 폴더의 로컬 Codex 세션입니다. 가져온 뒤에는 선택한 세션에서 이어집니다. 기존 hcom 대화 기록과 원본 세션은 보존됩니다.">현재 프로젝트 폴더의 로컬 Codex 세션입니다. 가져온 뒤에는 선택한 세션에서 이어집니다. 기존 hcom 대화 기록과 원본 세션은 보존됩니다.</p>
+        <p class="muted-text" data-i18n="Codex Desktop에서 사용 중인 세션은 해당 세션을 닫은 뒤 가져와 주세요.">Codex Desktop에서 사용 중인 세션은 해당 세션을 닫은 뒤 가져와 주세요.</p>
+        <p class="muted-text" data-i18n="외부 세션은 원래 도구 구성을 사용하므로 hcom 전용 워커 위임 도구가 없을 수 있습니다.">외부 세션은 원래 도구 구성을 사용하므로 hcom 전용 워커 위임 도구가 없을 수 있습니다.</p>
+        <div id="importCodexSessionStatus" role="status" aria-live="polite"></div>
+        <div id="importCodexSessionList" class="codex-session-list"></div>
+        <button id="moreCodexSessionsBtn" class="btn btn-outline btn-sm hidden" type="button" data-i18n="더 보기">더 보기</button>
+      </div>
+      <div class="modal-footer">
+        <button id="refreshCodexSessionsBtn" class="btn btn-outline btn-sm" type="button" data-i18n="새로고침">새로고침</button>
+        <button class="btn btn-primary btn-sm modal-close" data-close="importCodexSessionModal" type="button" data-i18n="닫기">닫기</button>
+      </div>
+    </div>
+  </div>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
