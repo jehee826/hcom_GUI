@@ -35,6 +35,18 @@ test('SEC07 신규 커밋의 개인 이메일과 내부 문서를 공개 전 차
     const keyResult = check(cleanBase);
     assert.equal(keyResult.status, 1);
     assert.match(keyResult.stderr, /개인키 헤더/);
+    // test/ 하위도 예외 없이 검사하며, 명시적 합성 픽스처 표식이 없는 스테이징 비밀값은 차단한다
+    git('config', 'user.email', '123+security-fixture@users.noreply.github.com');
+    mkdirSync(join(root, 'test'), { recursive: true });
+    writeFileSync(join(root, 'test', 'accidental.test.ts'), 'const leaked = "-----BEGIN ' + 'PRIVATE KEY-----";\n');
+    git('add', 'test/accidental.test.ts');
+    const stagedFail = spawnSync(process.execPath, [script, '--staged'], { cwd: root, env, windowsHide: true, encoding: 'utf8' });
+    assert.equal(stagedFail.status, 1);
+    assert.match(stagedFail.stderr, /개인키 헤더/);
+    writeFileSync(join(root, 'test', 'accidental.test.ts'), 'const leaked = "-----BEGIN ' + 'PRIVATE KEY-----"; // synthetic-secret-fixture\n');
+    git('add', 'test/accidental.test.ts');
+    const stagedPass = spawnSync(process.execPath, [script, '--staged'], { cwd: root, env, windowsHide: true, encoding: 'utf8' });
+    assert.equal(stagedPass.status, 0);
   } finally {
     assert.equal(resolve(dirname(root)), resolve(tmpdir()));
     rmSync(root, { recursive: true, force: true });

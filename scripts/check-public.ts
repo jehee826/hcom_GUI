@@ -52,34 +52,13 @@ const isNoReplyEmail = (email: string | undefined): boolean =>
   /^\d+\+[^@]+@users\.noreply\.github\.com$/i.test(email ?? '')
   || /^[^@]+@users\.noreply\.github\.com$/i.test(email ?? '');
 
-const range = resolveRange(process.argv[2]);
-const commits = git('log', '--format=%H%x09%ae%x09%ce', range).split('\n').filter(Boolean);
-let failed = false;
+// 테스트 전체를 예외 처리하지 않고, 검사 규칙 정의 파일과 명시적 합성 픽스처 표식만 예외로 좁힌다.
+const isSyntheticExemptLine = (file: string, line: string): boolean =>
+  file === 'scripts/check-public.ts'
+  || (file.startsWith('test/') && /\bsynthetic-secret-fixture\b/.test(line));
 
-for (const entry of commits) {
-  const [sha, author, committer] = entry.split('\t');
-  if (!isNoReplyEmail(author) || !isNoReplyEmail(committer)) {
-    console.error(`[공개 검사] ${sha?.slice(0, 12)}: 작성자와 커미터에 GitHub noreply 이메일이 필요합니다.`);
-    failed = true;
-  }
-}
-
-// 현재 추적 파일뿐 아니라 이번 커밋 범위에서 추가·수정·이름 변경된 모든 경로를 함께 검사한다(삭제 커밋은 제외).
-const trackedFiles = git('ls-files').split('\n').filter(Boolean);
-const touchedFiles = commits.length > 0
-  ? git('log', '--diff-filter=AMCR', '--name-only', '--pretty=format:', range).split('\n').filter(Boolean)
-  : [];
-const inspectedPaths = new Set([...trackedFiles, ...touchedFiles]);
-for (const file of inspectedPaths) {
-  if (isBlockedPath(file)) {
-    console.error(`[공개 검사] 내부 문서 또는 민감 파일 포함: ${file}`);
-    failed = true;
-  }
-}
-
-// 신규 커밋에 추가된 줄에서 실수로 포함된 비밀키·웹훅 패턴을 검사한다(테스트 픽스처 경로 제외).
-if (commits.length > 0) {
-  const patch = git('log', '-p', '--no-color', '--unified=0', range);
+function scanPatchForSecrets(patch: string): boolean {
+  let found = false;
   let currentFile = '';
   for (const line of patch.split('\n')) {
     if (line.startsWith('+++ b/')) {
@@ -87,16 +66,73 @@ if (commits.length > 0) {
       continue;
     }
     if (!line.startsWith('+') || line.startsWith('+++')) continue;
-    if (/^(?:test\/|scripts\/check-public\.ts$)/.test(currentFile)) continue;
     const added = line.slice(1);
+    if (isSyntheticExemptLine(currentFile, added)) continue;
     for (const rule of SECRET_LINE_PATTERNS) {
       if (rule.regex.test(added)) {
         console.error(`[공개 검사] ${currentFile}: 민감 패턴(${rule.label})이 추가되었습니다.`);
-        failed = true;
+        found = true;
       }
     }
   }
+  return found;
 }
 
-if (failed) process.exitCode = 1;
-else console.log(`[공개 검사] 신규 커밋 ${commits.length}개 이메일·경로·민감 패턴 검사 통과`);
+const args = process.argv.slice(2);
+const stagedOnly = args.includes('--staged');
+const baseArg = args.find(arg => !arg.startsWith('--'));
+let failed = false;
+
+if (stagedOnly) {
+  const configuredEmail = gitOk('config', 'user.email') ? git('config', 'user.email') : '';
+  if (!isNoReplyEmail(configuredEmail)) {
+    console.error(`[공개 검사] 로컬 git user.email(${configuredEmail || '미설정'})에 GitHub noreply 이메일이 필요합니다.`);
+    failed = true;
+  }
+  const stagedFiles = git('diff', '--cached', '--diff-filter=AMCR', '--name-only').split('\n').filter(Boolean);
+  for (const file of stagedFiles) {
+    if (isBlockedPath(file)) {
+      console.error(`[공개 검사] 스테이징된 내부 문서 또는 민감 파일 포함: ${file}`);
+      failed = true;
+    }
+  }
+  const stagedPatch = git('diff', '--cached', '--no-color', '--unified=0');
+  if (scanPatchForSecrets(stagedPatch)) failed = true;
+  if (failed) process.exitCode = 1;
+  else console.log(`[공개 검사] 스테이징 파일 ${stagedFiles.length}개 로컬 사전 검사 통과`);
+} else {
+  const range = resolveRange(baseArg);
+  const commits = git('log', '--format=%H%x09%ae%x09%ce', range).split('\n').filter(Boolean);
+
+  for (const entry of commits) {
+    const [sha, author, committer] = entry.split('\t');
+    if (!isNoReplyEmail(author) || !isNoReplyEmail(committer)) {
+      console.error(`[공개 검사] ${sha?.slice(0, 12)}: 작성자와 커미터에 GitHub noreply 이메일이 필요합니다.`);
+      failed = true;
+    }
+  }
+
+  // 현재 추적 파일과 커밋 범위 내 추가·수정·이름 변경 파일, 스테이징 파일까지 함께 검사한다.
+  const trackedFiles = git('ls-files').split('\n').filter(Boolean);
+  const touchedFiles = commits.length > 0
+    ? git('log', '--diff-filter=AMCR', '--name-only', '--pretty=format:', range).split('\n').filter(Boolean)
+    : [];
+  const stagedFiles = git('diff', '--cached', '--diff-filter=AMCR', '--name-only').split('\n').filter(Boolean);
+  const inspectedPaths = new Set([...trackedFiles, ...touchedFiles, ...stagedFiles]);
+  for (const file of inspectedPaths) {
+    if (isBlockedPath(file)) {
+      console.error(`[공개 검사] 내부 문서 또는 민감 파일 포함: ${file}`);
+      failed = true;
+    }
+  }
+
+  if (commits.length > 0) {
+    const patch = git('log', '-p', '--no-color', '--unified=0', range);
+    if (scanPatchForSecrets(patch)) failed = true;
+  }
+  const stagedPatch = git('diff', '--cached', '--no-color', '--unified=0');
+  if (stagedPatch && scanPatchForSecrets(stagedPatch)) failed = true;
+
+  if (failed) process.exitCode = 1;
+  else console.log(`[공개 검사] 신규 커밋 ${commits.length}개 이메일·경로·민감 패턴 검사 통과`);
+}
