@@ -1,0 +1,31 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join, resolve, dirname } from 'node:path';
+
+test('SEC07 신규 커밋의 개인 이메일과 내부 문서를 공개 전 차단한다', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-public-check-'));
+  const script = resolve('scripts/check-public.ts');
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'Security fixture', GIT_COMMITTER_NAME: 'Security fixture',
+    GIT_AUTHOR_EMAIL: '123+security-fixture@users.noreply.github.com', GIT_COMMITTER_EMAIL: '123+security-fixture@users.noreply.github.com' };
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, env, windowsHide: true, encoding: 'utf8' }).trim();
+  const check = (base: string) => spawnSync(process.execPath, [script, base], { cwd: root, env, windowsHide: true, encoding: 'utf8' });
+  try {
+    git('init', '-b', 'develop'); writeFileSync(join(root, 'fixture.txt'), 'fixture');
+    git('add', 'fixture.txt'); git('commit', '-m', 'test: baseline');
+    const base = git('rev-parse', 'HEAD');
+    assert.equal(check(base).status, 0);
+    writeFileSync(join(root, 'fixture.txt'), 'changed'); git('add', 'fixture.txt');
+    execFileSync('git', ['commit', '-m', 'test: email fixture'], { cwd: root, env: { ...env, GIT_AUTHOR_EMAIL: 'person@example.invalid' }, windowsHide: true });
+    assert.equal(check(base).status, 1);
+    const newBase = git('rev-parse', 'HEAD');
+    mkdirSync(join(root, 'docs')); writeFileSync(join(root, 'docs', 'devlog.md'), 'internal fixture');
+    git('add', 'docs/devlog.md'); git('commit', '-m', 'test: internal fixture');
+    const result = check(newBase); assert.equal(result.status, 1); assert.match(result.stderr, /docs\/devlog.md/);
+  } finally {
+    assert.equal(resolve(dirname(root)), resolve(tmpdir()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

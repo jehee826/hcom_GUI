@@ -8,3 +8,5 @@ release/
 # 내부 개발 기록은 로컬에만 보관한다.
 /docs/handoff.md
 /docs/devlog.md
+/docs/manual-test-checklist.md
+/docs/plan/
