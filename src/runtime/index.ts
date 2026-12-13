@@ -220,6 +220,7 @@ interface PendingDelegation {
   readonly receipt: Receipt;
   readonly toolName: string;
   readonly nativeAgy?: boolean;
+  readonly nativeAgyPromise?: Promise<{ replyText: string; conversationId: string | null }>;
 }
 
 interface PendingUserQuestion {
@@ -2522,6 +2523,16 @@ export class ProjectManager {
       if (existing?.mode !== 'direct_worker') {
         this.store.updateCodexSession(projectId, { status: runtime?.codex ? 'ready' : 'stopped', lastError: null });
       }
+      for (const del of this.store.listDelegations(projectId, requestId)) {
+        if (del.status === 'sent') {
+          this.store.updateDelegation(projectId, del.delegationId, { status: 'failed' });
+        }
+        const curW = this.store.getWorker(projectId, del.workerId);
+        if (curW && curW.status === 'working') {
+          this.store.updateWorker(projectId, del.workerId, { status: 'ready', lastError: null });
+          this.emitEvent(projectId, 'worker.status', { workerId: del.workerId, status: 'ready' });
+        }
+      }
       if (fallbackWorkerId) {
         const curW = this.store.getWorker(projectId, fallbackWorkerId);
         if (curW && curW.status !== 'stopped' && curW.status !== 'disconnected' && curW.status !== 'error') {
@@ -2759,11 +2770,22 @@ export class ProjectManager {
 
           // 1-C. 위임 도구를 호출했으나 Codex 턴 자체가 비정상 종료된 경우 (중간 위임 턴의 final_answer 생략은 정상)
           if (!turnSucceededForTool) {
+            abortController.abort();
+            const failReason = turn.reason ?? '위임 턴이 완료되지 않았습니다.';
+            for (const pending of delegatedList) {
+              this.store.updateDelegation(projectId, pending.delegation.delegationId, { status: 'failed' });
+              const curW = this.store.getWorker(projectId, pending.worker.workerId);
+              if (curW && curW.status === 'working') {
+                this.store.updateWorker(projectId, pending.worker.workerId, { status: 'ready', lastError: null });
+                this.emitEvent(projectId, 'worker.status', { workerId: pending.worker.workerId, status: 'ready' });
+              }
+            }
+            active.delegations = [];
             const failStatus: RequestRecord['status'] = turn.status === 'needs_final_answer' ? 'needs_verification' : turn.status;
             const record = this.store.updateRequest(projectId, requestId, {
               status: failStatus,
               codexTurnId: turn.turnId,
-              error: turn.reason ?? '위임 턴이 완료되지 않았습니다.',
+              error: failReason,
             });
             this.store.updateCodexSession(projectId, { status: 'ready' });
             this.emitEvent(projectId, 'request.finished', { requestId, status: record.status, error: record.error });
@@ -2817,12 +2839,14 @@ export class ProjectManager {
         const settled = await Promise.allSettled(pendings.map(async (pending): Promise<BatchItemResult> => {
           try {
             if (pending.nativeAgy) {
-              const { replyText, conversationId } = await this.runNativeAgyWorkerTurn(
-                projectId,
-                runtime!,
-                pending.worker,
-                pending.delegation.prompt,
-                abortController.signal,
+              const { replyText, conversationId } = await (
+                pending.nativeAgyPromise ?? this.runNativeAgyWorkerTurn(
+                  projectId,
+                  runtime!,
+                  pending.worker,
+                  pending.delegation.prompt,
+                  abortController.signal,
+                )
               );
               const summaryText = summarizeWorkerReplyForCodex(replyText);
               const replyEventId = this.nextNativeEventId();
@@ -4110,7 +4134,24 @@ export class ProjectManager {
             prompt: task,
           });
           const receipt: Receipt = { eventId: reqEventId, deliveredTo: [workerLabel] };
-          active.delegations.push({ delegation, worker: readyWorker, target, receipt, toolName: tool, nativeAgy: true });
+          // delegate_work 즉시 네이티브 Antigravity 워커를 병렬 시작해 오케스트레이터 턴 종료를 기다리지 않게 한다.
+          const nativeAgyPromise = this.runNativeAgyWorkerTurn(
+            projectId,
+            runtime,
+            readyWorker,
+            task,
+            active.abortController.signal,
+          );
+          nativeAgyPromise.catch(() => {});
+          active.delegations.push({
+            delegation,
+            worker: readyWorker,
+            target,
+            receipt,
+            toolName: tool,
+            nativeAgy: true,
+            nativeAgyPromise,
+          });
           this.emitEvent(projectId, 'request.worker_working', {
             requestId: active.requestId,
             round: nextRound,
