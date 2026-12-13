@@ -51,9 +51,12 @@ const SECRET_LINE_PATTERNS: ReadonlyArray<{ readonly label: string; readonly reg
 ];
 
 const isBlockedPath = (file: string): boolean => BLOCKED_PATH_PATTERNS.some(pattern => pattern.test(file));
-const isNoReplyEmail = (email: string | undefined): boolean =>
+const isUserNoReplyEmail = (email: string | undefined): boolean =>
   /^\d+\+[^@]+@users\.noreply\.github\.com$/i.test(email ?? '')
   || /^[^@]+@users\.noreply\.github\.com$/i.test(email ?? '');
+// GitHub 웹 PR 머지·스쿼시 커밋은 커미터 이메일이 공식 noreply@github.com으로 기록된다.
+const isAllowedCommitterEmail = (email: string | undefined): boolean =>
+  isUserNoReplyEmail(email) || /^noreply@github\.com$/i.test(email ?? '');
 
 // 테스트 전체를 예외 처리하지 않고, 검사 규칙 정의 파일과 명시적 합성 픽스처 표식만 예외로 좁힌다.
 const isSyntheticExemptLine = (file: string, line: string): boolean =>
@@ -114,7 +117,7 @@ let failed = false;
 
 if (stagedOnly) {
   const configuredEmail = gitOk('config', 'user.email') ? git('config', 'user.email') : '';
-  if (!isNoReplyEmail(configuredEmail)) {
+  if (!isUserNoReplyEmail(configuredEmail)) {
     console.error(`[공개 검사] 로컬 git user.email(${configuredEmail || '미설정'})에 GitHub noreply 이메일이 필요합니다.`);
     failed = true;
   }
@@ -135,7 +138,7 @@ if (stagedOnly) {
 
   for (const entry of commits) {
     const [sha, author, committer] = entry.split('\t');
-    if (!isNoReplyEmail(author) || !isNoReplyEmail(committer)) {
+    if (!isUserNoReplyEmail(author) || !isAllowedCommitterEmail(committer)) {
       console.error(`[공개 검사] ${sha?.slice(0, 12)}: 작성자와 커미터에 GitHub noreply 이메일이 필요합니다.`);
       failed = true;
     }

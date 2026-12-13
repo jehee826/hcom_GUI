@@ -17,6 +17,10 @@ test('SEC07 신규 커밋의 개인 이메일과 내부 문서를 공개 전 차
     git('add', 'fixture.txt'); git('commit', '-m', 'test: baseline');
     const base = git('rev-parse', 'HEAD');
     assert.equal(check(base).status, 0);
+    // GitHub 웹 PR 스쿼시/머지 커밋의 공식 커미터(noreply@github.com)는 허용된다
+    writeFileSync(join(root, 'merge-fixture.txt'), 'merged'); git('add', 'merge-fixture.txt');
+    execFileSync('git', ['commit', '-m', 'test: github web merge fixture'], { cwd: root, env: { ...env, GIT_COMMITTER_EMAIL: 'noreply@github.com' }, windowsHide: true });
+    assert.equal(check(base).status, 0);
     writeFileSync(join(root, 'fixture.txt'), 'changed'); git('add', 'fixture.txt');
     execFileSync('git', ['commit', '-m', 'test: email fixture'], { cwd: root, env: { ...env, GIT_AUTHOR_EMAIL: 'person@example.invalid' }, windowsHide: true });
     assert.equal(check(base).status, 1);
