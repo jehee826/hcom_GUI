@@ -28,6 +28,7 @@ export interface GuiServerOptions {
   readonly getModels?: (refresh?: boolean) => Promise<ModelCatalog>;
   readonly getUsage?: (refresh?: boolean) => CodexRateLimitsSnapshot | LoadedUsageData | Promise<CodexRateLimitsSnapshot | LoadedUsageData>;
   readonly cliUpdates?: CliUpdateManager;
+  readonly uploadRateLimit?: { readonly maxRequests: number; readonly windowMs: number };
 }
 
 export interface GuiServerHandle {
@@ -87,12 +88,13 @@ function isAllowedHost(host: string | undefined): boolean {
   }
 }
 
-function isAllowedOrigin(origin: string | undefined): boolean {
-  if (!origin || origin === 'null') return true;
+function isAllowedOrigin(origin: string | undefined, host: string | undefined): boolean {
+  if (!origin) return true;
+  if (origin === 'null' || !host) return false;
   try {
     const parsed = new URL(origin);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
-      && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+    if (parsed.protocol !== 'http:') return false;
+    return parsed.host.toLowerCase() === host.toLowerCase();
   } catch {
     return false;
   }
@@ -139,8 +141,19 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   const token = options.token ?? randomBytes(24).toString('hex');
   const manager = options.manager;
   const usageAccess = createUsageSettings(manager.dataDir);
-  const cookieToken = randomBytes(32).toString('hex');
-  const cookieName = 'hcom_session_' + randomBytes(8).toString('hex');
+  const uploadWindowMs = options.uploadRateLimit?.windowMs ?? 60_000;
+  const uploadMaxRequests = options.uploadRateLimit?.maxRequests ?? 60;
+  const uploadTimestamps: number[] = [];
+  const checkUploadRateLimit = (): void => {
+    const now = Date.now();
+    while (uploadTimestamps.length > 0 && now - uploadTimestamps[0]! >= uploadWindowMs) {
+      uploadTimestamps.shift();
+    }
+    if (uploadTimestamps.length >= uploadMaxRequests) {
+      throw new AttachmentError('첨부 업로드 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.', 429);
+    }
+    uploadTimestamps.push(now);
+  };
   const diagnostics = options.getDiagnostics ?? createDiagnosticsLoader(options.codexCommand);
   const getModels = options.getModels ?? createModelCatalogLoader(
     options.codexCommand,
@@ -173,30 +186,25 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     next();
   });
 
-  // 모든 API는 루프백 Origin 검증과 세션 토큰 인증을 요구한다.
+  // 모든 API는 동일 포트 루프백 Origin 검증과 헤더 토큰 인증만 허용한다(포트 간 공유되는 쿠키·URL 토큰 미사용).
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!isAllowedOrigin(req.header('origin'))) {
+    if (!isAllowedOrigin(req.header('origin'), req.header('host'))) {
       res.status(403).json({ error: '허용되지 않은 Origin 요청입니다.' });
+      return;
+    }
+    const secFetchSite = req.header('sec-fetch-site');
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ error: '허용되지 않은 교차 출처 요청입니다.' });
       return;
     }
     const headerToken = req.header('x-hcom-token')
       ?? (req.header('authorization')?.startsWith('Bearer ') ? req.header('authorization')!.slice(7) : undefined);
-    const cookie = req.header('cookie')?.split(';').map(part => part.trim()).find(part => part.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
-    const cookieValid = safeTokenEqual(cookie, cookieToken);
-    const sameOrigin = !req.header('origin') || req.header('origin') === `http://${req.header('host')}`;
-    const sameSiteRequest = !req.header('sec-fetch-site') || req.header('sec-fetch-site') === 'same-origin';
-    if (!safeTokenEqual(headerToken, token) && !(cookieValid && sameOrigin && sameSiteRequest)) {
+    if (!safeTokenEqual(headerToken, token)) {
       res.status(401).json({ error: '인증 토큰이 유효하지 않습니다.' });
       return;
     }
     next();
-  });
-
-  app.post('/api/auth/session', (req, res) => {
-    if (!safeTokenEqual(req.header('x-hcom-token'), token)) { res.sendStatus(401); return; }
-    res.cookie(cookieName, cookieToken, { httpOnly: true, sameSite: 'strict', path: '/api' });
-    res.json({ ok: true });
   });
 
   app.get('/api/usage/access', (_req, res) => { res.json(usageAccess.get()); });
@@ -217,6 +225,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 
   app.post('/api/projects/:projectId/attachments', async (req, res) => {
     try {
+      checkUploadRateLimit();
       const projectId = paramString(req.params.projectId);
       manager.getProjectSnapshot(projectId);
       const mime = (req.header('content-type') ?? '').split(';')[0]!.toLowerCase();
@@ -229,6 +238,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 
   app.post('/api/projects/:projectId/attachments/:attachmentId/frames', async (req, res) => {
     try {
+      checkUploadRateLimit();
       const projectId = paramString(req.params.projectId);
       const id = paramString(req.params.attachmentId);
       manager.getProjectSnapshot(projectId);
