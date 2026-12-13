@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -153,7 +153,7 @@ test('GET /api/cli-updates와 POST /api/cli-updates/:cli/update가 업데이트 
 });
 
 test('Windows npm 폴백은 검증된 node.exe + npm-cli.js 쌍만 인자 배열로 실행하고 미확인 시 차단하며 업데이트 후 버전을 재확인한다', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'hcom-npm-runner-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'hcom-npm-runner-')));
   try {
     // 1. 신뢰 가능한 node.exe + sibling npm-cli.js 검증 및 비정상 실행 파일(hcom_gui.exe) 거부
     const goodDir = join(root, 'nodejs');
