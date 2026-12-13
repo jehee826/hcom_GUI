@@ -1,7 +1,5 @@
 import { sessionEnvironment } from '../session-env.ts';
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import type { CliDiagnostics } from './diagnostics.ts';
 
@@ -121,122 +119,6 @@ export function classifyCodexInstall(
   return 'native-exe';
 }
 
-export interface TrustedNpmRunner {
-  readonly executable: string;
-  readonly baseArgs: readonly string[];
-  readonly nodeVersion?: string;
-  readonly npmVersion?: string;
-}
-
-function isInsideDirectory(rootDir: string, targetPath: string, platform: NodeJS.Platform): boolean {
-  const rel = platform === 'win32'
-    ? win32.relative(rootDir.toLowerCase(), targetPath.toLowerCase())
-    : relative(rootDir, targetPath);
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
-}
-
-/**
- * Windows 자동 업데이트용 npm 실행기 검증:
- * - PATH·현재 작업 폴더·사용자 쓰기 디렉터리·Electron process.execPath를 신뢰 근거로 쓰지 않는다.
- * - OS 신뢰 설치 위치(%ProgramFiles%\nodejs, %ProgramFiles(x86)%\nodejs)의 정규화된 node.exe와
- *   동일 설치 트리 내부의 npm-cli.js(package.json name === 'npm')를 확인한 뒤,
- *   셸 없이 실제 실행 검증(node 버전·npm 버전)까지 통과한 경우에만 반환한다.
- */
-export async function resolveTrustedNpmRunner(options: {
-  platform?: NodeJS.Platform;
-  env?: NodeJS.ProcessEnv;
-  trustedRoots?: readonly string[];
-  execFile?: (
-    file: string,
-    args: readonly string[],
-    opts: { encoding: 'utf8'; timeout: number; windowsHide: boolean; env: NodeJS.ProcessEnv },
-  ) => Promise<{ stdout: string; stderr: string }>;
-} = {}): Promise<TrustedNpmRunner | null> {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  if (platform !== 'win32') {
-    return { executable: 'npm', baseArgs: [] };
-  }
-
-  const execRun = options.execFile ?? ((file, args, opts) => execFileAsync(file, [...args], opts));
-  const systemRoots: string[] = [];
-  if (options.trustedRoots) {
-    systemRoots.push(...options.trustedRoots);
-  } else {
-    if (env.ProgramFiles) systemRoots.push(join(env.ProgramFiles, 'nodejs'));
-    if (env['ProgramFiles(x86)']) systemRoots.push(join(env['ProgramFiles(x86)'], 'nodejs'));
-  }
-
-  const seen = new Set<string>();
-  for (const rawRoot of systemRoots) {
-    if (!rawRoot || !existsSync(rawRoot)) continue;
-    let realRoot: string;
-    try {
-      realRoot = realpathSync.native(rawRoot);
-    } catch {
-      continue;
-    }
-    const lowerRoot = realRoot.toLowerCase();
-    if (seen.has(lowerRoot)) continue;
-    seen.add(lowerRoot);
-
-    const nodeExe = join(realRoot, 'node.exe');
-    const npmRoot = join(realRoot, 'node_modules', 'npm');
-    const npmPkg = join(npmRoot, 'package.json');
-    const npmCli = join(npmRoot, 'bin', 'npm-cli.js');
-    if (!existsSync(nodeExe) || !existsSync(npmPkg) || !existsSync(npmCli)) continue;
-
-    let realNode: string;
-    let realNpmRoot: string;
-    let realNpmCli: string;
-    try {
-      realNode = realpathSync.native(nodeExe);
-      realNpmRoot = realpathSync.native(npmRoot);
-      realNpmCli = realpathSync.native(npmCli);
-    } catch {
-      continue;
-    }
-
-    if (basename(realNode).toLowerCase() !== 'node.exe') continue;
-    if (dirname(realNode).toLowerCase() !== lowerRoot) continue;
-    if (!isInsideDirectory(realRoot, realNpmRoot, platform)) continue;
-    if (basename(realNpmCli).toLowerCase() !== 'npm-cli.js') continue;
-    if (!isInsideDirectory(realNpmRoot, realNpmCli, platform)) continue;
-
-    try {
-      const pkg = JSON.parse(readFileSync(npmPkg, 'utf8')) as { name?: unknown };
-      if (pkg.name !== 'npm') continue;
-    } catch {
-      continue;
-    }
-
-    try {
-      const nodeRes = await execRun(realNode, ['-p', 'process.versions.node'], {
-        encoding: 'utf8',
-        timeout: 4000,
-        windowsHide: true,
-        env: sessionEnvironment(env),
-      });
-      const nodeVersion = nodeRes.stdout.trim();
-      if (!isExactSemver(nodeVersion)) continue;
-
-      const npmRes = await execRun(realNode, [realNpmCli, '--version'], {
-        encoding: 'utf8',
-        timeout: 4000,
-        windowsHide: true,
-        env: sessionEnvironment(env),
-      });
-      const npmVersion = npmRes.stdout.trim();
-      if (!isExactSemver(npmVersion)) continue;
-
-      return { executable: realNode, baseArgs: [realNpmCli], nodeVersion, npmVersion };
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
-
 export interface CliUpdateRunnerDeps {
   readonly platform?: NodeJS.Platform;
   readonly execFile?: (
@@ -244,7 +126,6 @@ export interface CliUpdateRunnerDeps {
     args: readonly string[],
     options: { encoding: 'utf8'; timeout: number; windowsHide: boolean; env: NodeJS.ProcessEnv },
   ) => Promise<{ stdout: string; stderr: string }>;
-  readonly resolveNpmRunner?: () => Promise<TrustedNpmRunner | null>;
 }
 
 export async function runDefaultCliUpdate(
@@ -255,7 +136,6 @@ export async function runDefaultCliUpdate(
 ): Promise<{ ok: boolean; output: string; message: string }> {
   const platform = deps.platform ?? process.platform;
   const execRun = deps.execFile ?? ((file, args, options) => execFileAsync(file, [...args], options));
-  const resolveNpm = deps.resolveNpmRunner ?? (() => resolveTrustedNpmRunner({ platform }));
 
   if (key === 'hcom') {
     const bin = diag.hcom.path || 'hcom';
@@ -285,43 +165,15 @@ export async function runDefaultCliUpdate(
     }
 
     const installKind = classifyCodexInstall(diag.codex.path, platform);
-    if (installKind === 'unsupported') {
+    if (installKind === 'npm-wrapper' || installKind === 'unsupported') {
       return {
         ok: false,
         output: '',
-        message: `지원되지 않는 Codex 설치 경로입니다. 터미널에서 직접 업데이트해 주세요: npm install -g @openai/codex@${pinnedVersion}`,
+        message: `npm 설치 Codex는 보안을 위해 자동 실행을 지원하지 않습니다. 터미널에서 직접 업데이트해 주세요: npm install -g @openai/codex@${pinnedVersion}`,
       };
     }
 
-    if (installKind === 'npm-wrapper') {
-      const npmRunner = await resolveNpm();
-      if (!npmRunner) {
-        return {
-          ok: false,
-          output: '',
-          message: `OS 신뢰 설치 위치의 Node/npm을 검증하지 못해 자동 업데이트를 중단했습니다. 터미널에서 직접 실행해 주세요: npm install -g @openai/codex@${pinnedVersion}`,
-        };
-      }
-      try {
-        const { stdout, stderr } = await execRun(
-          npmRunner.executable,
-          [...npmRunner.baseArgs, 'install', '-g', `@openai/codex@${pinnedVersion}`],
-          {
-            encoding: 'utf8',
-            timeout: 120_000,
-            windowsHide: true, env: sessionEnvironment(process.env),
-          },
-        );
-        const out = `${stdout}\n${stderr}`.trim();
-        return { ok: true, output: out.slice(-2000), message: `Codex CLI v${pinnedVersion} 설치 명령을 완료했습니다.` };
-      } catch (npmErr) {
-        const npmObj = npmErr as { stdout?: string; stderr?: string; message?: string };
-        const out = `${npmObj.stdout ?? ''}\n${npmObj.stderr ?? ''}\n${npmObj.message ?? ''}`.trim();
-        return { ok: false, output: out.slice(-2000), message: `Codex 업데이트 실패: ${npmObj.message ?? String(npmErr)}` };
-      }
-    }
-
-    // desktop-exe 또는 native-exe: 셸 없이 실행 파일의 자체 `update` 하위 명령을 직접 실행한다.
+    // desktop-exe 또는 native-exe: 셸 없이 실행 파일의 자체 `update` 하위 명령만 직접 실행한다.
     const bin = diag.codex.path!;
     try {
       const { stdout, stderr } = await execRun(bin, ['update'], {
@@ -373,14 +225,12 @@ export function createCliUpdateManager(options: {
   getDiagnostics: (refresh?: boolean) => CliDiagnostics | Promise<CliDiagnostics>;
   fetchLatest?: LatestVersionFetcher;
   runUpdate?: (key: CliUpdateKey, diag: CliDiagnostics, targetVersion?: string | null) => Promise<{ ok: boolean; output: string; message: string }>;
-  resolveNpmRunner?: () => Promise<TrustedNpmRunner | null>;
   platform?: NodeJS.Platform;
   ttlMs?: number;
 }): CliUpdateManager {
   const platform = options.platform ?? process.platform;
   const fetchLatest = options.fetchLatest ?? fetchLatestCliVersion;
-  const resolveNpm = options.resolveNpmRunner ?? (() => resolveTrustedNpmRunner({ platform }));
-  const runUpdate = options.runUpdate ?? ((key, diag, target) => runDefaultCliUpdate(key, diag, target, { platform, resolveNpmRunner: resolveNpm }));
+  const runUpdate = options.runUpdate ?? ((key, diag, target) => runDefaultCliUpdate(key, diag, target, { platform }));
   const ttlMs = options.ttlMs ?? 1_800_000;
   let cache: { data: CliUpdatesSnapshot; expiresAt: number } | undefined;
   let inflight: Promise<CliUpdatesSnapshot> | undefined;
@@ -441,24 +291,7 @@ export function createCliUpdateManager(options: {
     }
 
     const installKind = classifyCodexInstall(check.path, platform);
-    if (installKind === 'npm-wrapper') {
-      const trustedNpm = await resolveNpm().catch(() => null);
-      const pinnedCmd = latestVersion ? `npm install -g @openai/codex@${latestVersion}` : null;
-      return {
-        key,
-        label,
-        installed: true,
-        currentVersion,
-        latestVersion,
-        updateAvailable,
-        canSelfUpdate: Boolean(trustedNpm && latestVersion),
-        updateCommand: pinnedCmd,
-        note: !trustedNpm && updateAvailable ? '신뢰 가능한 시스템 Node/npm 미확인 · 터미널 수동 업데이트 필요' : null,
-        error: latestVersion ? null : '최신 버전 확인 불가',
-      };
-    }
-
-    if (installKind === 'unsupported') {
+    if (installKind === 'npm-wrapper' || installKind === 'unsupported') {
       return {
         key,
         label,
@@ -468,7 +301,7 @@ export function createCliUpdateManager(options: {
         updateAvailable,
         canSelfUpdate: false,
         updateCommand: latestVersion ? `npm install -g @openai/codex@${latestVersion}` : null,
-        note: updateAvailable ? '자동 업데이트 미지원 설치 경로 · 수동 업데이트 필요' : null,
+        note: updateAvailable ? '터미널에서 수동 업데이트 필요' : null,
         error: latestVersion ? null : '최신 버전 확인 불가',
       };
     }
