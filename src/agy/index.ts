@@ -99,7 +99,7 @@ export class AgyOrchestratorSession {
     this.options = options;
     this.currentModel = options.model;
     this.currentEffort = options.effort;
-    this.currentSandbox = options.sandbox ?? 'danger-full-access';
+    this.currentSandbox = options.sandbox ?? 'workspace-write';
   }
 
   static async connect(options: AgyOrchestratorOptions): Promise<AgyOrchestratorSession> {
@@ -268,8 +268,8 @@ export class AgyOrchestratorSession {
     };
   }
 
-  private buildCliArgs(prompt: string, images: readonly string[] = []): string[] {
-    const args: string[] = ['--output-format', 'stream-json'];
+  private buildCliArgs(images: readonly string[] = []): string[] {
+    const args: string[] = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
     if (this.options.settingsPath) {
       args.push('--settings', this.options.settingsPath);
     }
@@ -290,7 +290,6 @@ export class AgyOrchestratorSession {
       args.push('--conversation', this.threadId);
     }
     for (const dir of new Set(images.map(path => dirname(path)))) args.push('--add-dir', dir);
-    args.push('--print', prompt);
     return args;
   }
 
@@ -305,8 +304,8 @@ export class AgyOrchestratorSession {
         reject(new Error('사용자 요청에 의해 취소되었습니다.'));
         return;
       }
-      const args = this.buildCliArgs(prompt, images);
-      const env = sessionEnvironment(this.options.env, this.options.hcomDir);
+      const args = this.buildCliArgs(images);
+      const env = sessionEnvironment(this.options.env, this.options.hcomDir, 'agy');
       const child = spawn(this.options.command, args, {
         cwd: this.options.cwd,
         env,
@@ -315,7 +314,10 @@ export class AgyOrchestratorSession {
         windowsHide: true,
       });
       this.activeChild = child;
-      child.stdin.end();
+      child.stdin.on('error', error => {
+        if ((error as NodeJS.ErrnoException).code !== 'EPIPE') child.emit('error', error);
+      });
+      child.stdin.end(JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n');
 
       let conversationId: string | undefined;
       let finalStatus = 'SUCCESS';
@@ -529,7 +531,7 @@ export class AgyOrchestratorSession {
     if (this.options.ephemeral && this.threadId && !isPendingAgyThreadId(this.threadId)) {
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(this.threadId)) throw new Error('임시 Antigravity 세션 ID가 잘못되었습니다.');
       await promisify(execFile)(this.options.command, ['conversations', 'clean', '--yes', this.threadId], {
-        cwd: this.options.cwd, env: sessionEnvironment(this.options.env, this.options.hcomDir), windowsHide: true, timeout: 10_000,
+        cwd: this.options.cwd, env: sessionEnvironment(this.options.env, this.options.hcomDir, 'agy'), windowsHide: true, timeout: 10_000,
       });
       this.threadId = undefined;
     }

@@ -72,7 +72,7 @@ test('프로젝트 삭제는 소유한 Codex 세션만 삭제하며 정리 실�
     assert.equal(manager.getProjectSnapshot(id).project.projectId, id);
     failing = false;
     await manager.deleteProject(id);
-    assert.deepEqual(new Set(deleted), new Set(['owned-old', 'worker-old', 'worker-new']));
+    assert.deepEqual(new Set(deleted), new Set(['owned-old']));
     assert.equal(manager.listProjects().length, 0);
   } finally { await manager.shutdownAll(); rmSync(root, { recursive: true, force: true }); }
 });

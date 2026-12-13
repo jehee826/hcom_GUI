@@ -74,7 +74,7 @@ export class CodexSession {
     if (!isAbsolute(options.cwd)) throw new Error('cwd는 절대 경로여야 합니다.');
     if (options.hcomDir !== undefined && !isAbsolute(options.hcomDir)) throw new Error('HCOM_DIR은 절대 경로여야 합니다.');
     const child = spawn(options.command, options.args ?? ['app-server'], {
-      cwd: options.cwd, env: sessionEnvironment(options.env, options.hcomDir), stdio: 'pipe', windowsHide: true,
+      cwd: options.cwd, env: sessionEnvironment(options.env, options.hcomDir, 'codex'), stdio: 'pipe', windowsHide: true,
     });
     const session = new CodexSession(child, options);
     try {

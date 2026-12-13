@@ -1,3 +1,4 @@
+import { sessionEnvironment } from '../session-env.ts';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
@@ -182,7 +183,7 @@ async function listWorkspaceFilesRaw(cwd: string): Promise<string[]> {
       const { stdout } = await execFileAsync(
         'git',
         ['-c', 'core.quotePath=false', 'ls-files', '--cached', '--others', '--exclude-standard'],
-        { cwd, encoding: 'utf8', timeout: 4_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+        { cwd, encoding: 'utf8', timeout: 4_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: sessionEnvironment(process.env) },
       );
       files = stdout
         .split(/\r?\n/)

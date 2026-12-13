@@ -176,16 +176,16 @@ test('권한 설정·모델 설정·승인 대기 복구(waiting_approval)·실�
     async stopCodex() {},
     async launchWorker() { return Object.freeze({ name: 'varo', batchId: 'b1', readiness: 'ready' as const }); },
     async resumeWorker(w) { return Object.freeze({ name: w.name, batchId: 'b2', readiness: 'ready' as const }); },
-    async probeWorker(name) { return { projectId: scope.projectId, name, sessionId: 'conv-varo', status: 'listening', tool: 'antigravity', directory: scope.cwd, hooksBound: true, processBound: true, evidence: 'hcom-managed-binding' }; },
+    async probeWorker(name) { return { projectId: scope.projectId, name, sessionId: 'conv-varo', status: 'listening', tool: 'codex', directory: scope.cwd, hooksBound: true, processBound: true, evidence: 'hcom-managed-binding' }; },
     async verifyResumedWorker(w) { return w; },
     async stopWorker() {},
     async stopWorkerByName() {},
     async stopLaunch() {},
     async listParticipants(): Promise<ActiveParticipant[]> {
-      return [{ projectId: scope.projectId, name: 'varo', baseName: 'varo', tool: 'antigravity', status: 'listening', sessionId: 'conv-varo', directory: scope.cwd, hooksBound: true, processBound: true }];
+      return [{ projectId: scope.projectId, name: 'varo', baseName: 'varo', tool: 'codex', status: 'listening', sessionId: 'conv-varo', directory: scope.cwd, hooksBound: true, processBound: true }];
     },
     async getStoppedWorker(): Promise<StoppedParticipant | undefined> {
-      return { projectId: scope.projectId, name: 'varo', tool: 'antigravity', sessionId: 'conv-varo', directory: scope.cwd };
+      return { projectId: scope.projectId, name: 'varo', tool: 'codex', sessionId: 'conv-varo', directory: scope.cwd };
     },
     async settleWorker() { return true; },
     async readTerminal(): Promise<TerminalState> { return { ready: true, promptEmpty: true, inputText: '', lines: ['>'] }; },
@@ -272,7 +272,7 @@ test('권한 설정·모델 설정·승인 대기 복구(waiting_approval)·실�
     const workerPatch = await fetch(`${srv.baseUrl}/api/projects/${pid}/workers/${wid}/settings`, {
       method: 'PATCH',
       headers,
-      body: JSON.stringify({ model: 'gemini-4-neon-high', reasoningEffort: 'medium', permissionMode: 'ask' }),
+      body: JSON.stringify({ aiEngine: 'codex', model: 'gpt-6.1-terra', reasoningEffort: 'medium', permissionMode: 'ask' }),
     });
     assert.equal(workerPatch.status, 200);
     const settingsOnDisk = JSON.parse(readFileSync(join(snap.project.hcomDir, 'agy-settings.json'), 'utf8')) as Record<string, unknown>;
@@ -301,7 +301,7 @@ test('권한 설정·모델 설정·승인 대기 복구(waiting_approval)·실�
 
     // 4. list_workers에 tool: 'agy' 포함(경량 JSON) & 추론/워커 로그 수집 확인
     const parsedWorkers = JSON.parse(listWorkersJson) as Array<{ tool: string; permissionMode?: string }>;
-    assert.equal(parsedWorkers[0]!.tool, 'agy');
+    assert.equal(parsedWorkers[0]!.tool, 'codex');
     assert.equal(parsedWorkers[0]!.permissionMode, 'ask');
 
     const progress = manager.getRequestProgress(pid, 'req-approval-1');

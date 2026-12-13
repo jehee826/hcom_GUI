@@ -1,3 +1,4 @@
+import { sessionEnvironment } from '../session-env.ts';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -72,7 +73,7 @@ function findWhere(command: string): string | null {
   const cached = readWhereCache(command);
   if (cached.hit) return cached.value;
   try {
-    const out = execFileSync('where', [command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, windowsHide: true });
+    const out = execFileSync('where', [command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, windowsHide: true, env: sessionEnvironment(process.env) });
     const first = out.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? null;
     writeWhereCache(command, first);
     return first;
@@ -86,7 +87,7 @@ async function findWhereAsync(command: string): Promise<string | null> {
   const cached = readWhereCache(command);
   if (cached.hit) return cached.value;
   try {
-    const { stdout } = await execFileAsync('where', [command], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+    const { stdout } = await execFileAsync('where', [command], { encoding: 'utf8', timeout: 3000, windowsHide: true, env: sessionEnvironment(process.env) });
     const first = stdout.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? null;
     writeWhereCache(command, first);
     return first;
@@ -136,7 +137,7 @@ async function probeBinaryAsync(path: string | null): Promise<CliCheck> {
     const { stdout } = await execFileAsync(path, ['--version'], {
       encoding: 'utf8',
       timeout: 12_000,
-      windowsHide: true,
+      windowsHide: true, env: sessionEnvironment(process.env),
     });
     return { ok: true, path, version: stdout.trim().split(/\r?\n/)[0]?.trim() || 'ok' };
   } catch (error) {

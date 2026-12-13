@@ -51,7 +51,11 @@ test('첨부 HTTP 인증·프로젝트 격리·동영상 프레임·AI 전달·�
     const image = (await imageResponse.json()).attachment;
     const content = base + '/attachments/' + image.id + '/content';
     assert.equal((await fetch(content)).status, 401);
-    assert.deepEqual(Buffer.from(await (await fetch(content + '?token=attachment-token')).arrayBuffer()), png);
+    assert.equal((await fetch(content + '?token=attachment-token')).status, 401);
+    const contentRes = await fetch(content, { headers });
+    assert.equal(contentRes.status, 200);
+    assert.equal(contentRes.headers.get('set-cookie'), null);
+    assert.deepEqual(Buffer.from(await contentRes.arrayBuffer()), png);
     assert.equal((await fetch(server.baseUrl + '/api/projects/' + other + '/attachments/' + image.id + '/content', { headers })).status, 404);
 
     const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from('ftypisom00000000')]);
@@ -104,4 +108,81 @@ test('첨부 스트림 용량 초과 시 임시 파일을 정리한다', async (
     await assert.rejects(store.upload('project', 'oversized.png', 'image/png', Readable.from([payload])), /허용 용량/);
     assert.deepEqual(await readdir(join(root, 'projects', 'project', 'attachments')), []);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('프로젝트 누적 첨부 저장 용량 한도와 업로드 빈도 제한(429)이 동작한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-attachment-quota-'));
+  try {
+    // 1. 프로젝트 누적 용량 한도 초과 시 413 거부 + 동시 업로드 경합에서도 상한 초과 및 예약 누수 없음
+    const singleBudget = png.length + 180;
+    const smallQuotaStore = new AttachmentStore(root, singleBudget);
+    const makeSlowPng = () => Readable.from((async function* () {
+      yield png.subarray(0, 20);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      yield png.subarray(20);
+    })());
+    const concurrent = await Promise.allSettled([
+      smallQuotaStore.upload('proj-quota', 'a.png', 'image/png', makeSlowPng()),
+      smallQuotaStore.upload('proj-quota', 'b.png', 'image/png', makeSlowPng()),
+      smallQuotaStore.upload('proj-quota', 'c.png', 'image/png', makeSlowPng()),
+    ]);
+    const okCount = concurrent.filter(r => r.status === 'fulfilled').length;
+    const err413Count = concurrent.filter(
+      r => r.status === 'rejected' && r.reason instanceof Error && 'statusCode' in r.reason && (r.reason as { statusCode: number }).statusCode === 413,
+    ).length;
+    assert.equal(okCount, 1);
+    assert.equal(err413Count, 2);
+    assert.ok(await smallQuotaStore.projectUsageBytes('proj-quota') <= singleBudget);
+    // 실패한 업로드는 예약을 반환해 다른 프로젝트/후속 정상 업로드를 막지 않는다
+    const rollbackStore = new AttachmentStore(root, singleBudget);
+    await assert.rejects(() => rollbackStore.upload('proj-rollback', 'bad.png', 'image/png', Readable.from([Buffer.from('not-a-png')])), /일치하지 않습니다/);
+    assert.equal(await rollbackStore.projectUsageBytes('proj-rollback'), 0);
+    const afterFailure = await rollbackStore.upload('proj-rollback', 'ok.png', 'image/png', Readable.from([png]));
+    assert.equal(afterFailure.size, png.length);
+
+    // 진행 중 업로드와 기존 첨부 삭제가 겹쳐도 프로젝트 용량 계산이 정확하게 유지된다
+    const twoFileBudget = (png.length + 180) * 2;
+    const overlapStore = new AttachmentStore(root, twoFileBudget);
+    const first = await overlapStore.upload('proj-overlap', 'one.png', 'image/png', Readable.from([png]));
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+    const slowUpload = overlapStore.upload('proj-overlap', 'two.png', 'image/png', Readable.from((async function* () {
+      yield png.subarray(0, 20);
+      await slowGate;
+      yield png.subarray(20);
+    })()));
+    await new Promise(resolve => setTimeout(resolve, 15));
+    await overlapStore.remove('proj-overlap', first.id);
+    const thirdWhileSlow = await overlapStore.upload('proj-overlap', 'three.png', 'image/png', Readable.from([png]));
+    releaseSlow();
+    const second = await slowUpload;
+    assert.ok(second.id && thirdWhileSlow.id);
+    assert.ok(await overlapStore.projectUsageBytes('proj-overlap') <= twoFileBudget);
+
+    // 2. 업로드 빈도 제한 초과 시 429 거부
+    const dataDir = join(root, 'srv-data');
+    mkdirSync(join(root, 'proj'));
+    const manager = new ProjectManager({ dataDir, codexCommand: 'fake', agyWorkerMode: 'native', createHcom: unusedHcom });
+    const id = manager.registerProject(join(root, 'proj')).project.projectId;
+    const server = await startGuiServer({
+      manager,
+      appVersion: 'test',
+      port: 0,
+      token: 'rate-token',
+      uploadRateLimit: { maxRequests: 2, windowMs: 60_000 },
+      getModels: async () => ({ codex: [], agy: [], cachedAt: '' }),
+    });
+    try {
+      const url = `${server.baseUrl}/api/projects/${id}/attachments?name=test.png`;
+      const headers = { 'x-hcom-token': server.token, 'content-type': 'image/png' };
+      assert.equal((await fetch(url, { method: 'POST', headers, body: new Uint8Array(png) })).status, 201);
+      assert.equal((await fetch(url, { method: 'POST', headers, body: new Uint8Array(png) })).status, 201);
+      assert.equal((await fetch(url, { method: 'POST', headers, body: new Uint8Array(png) })).status, 429);
+    } finally {
+      await server.close();
+      await manager.shutdownAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

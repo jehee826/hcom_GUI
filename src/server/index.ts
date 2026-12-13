@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { sessionEnvironment } from '../session-env.ts';
+import { createUsageSettings } from './usage-settings.ts';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { statSync } from 'node:fs';
 import type { Server } from 'node:http';
@@ -26,6 +28,7 @@ export interface GuiServerOptions {
   readonly getModels?: (refresh?: boolean) => Promise<ModelCatalog>;
   readonly getUsage?: (refresh?: boolean) => CodexRateLimitsSnapshot | LoadedUsageData | Promise<CodexRateLimitsSnapshot | LoadedUsageData>;
   readonly cliUpdates?: CliUpdateManager;
+  readonly uploadRateLimit?: { readonly maxRequests: number; readonly windowMs: number };
 }
 
 export interface GuiServerHandle {
@@ -54,7 +57,7 @@ async function launchExternalProjectApp(folderPath: string, target: 'folder'): P
         ? 'open'
         : 'xdg-open';
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(cmd, [resolvedDir], { detached: true, stdio: 'ignore', windowsHide: false });
+      const child = spawn(cmd, [resolvedDir], { detached: true, stdio: 'ignore', windowsHide: false, env: sessionEnvironment(process.env) });
       child.once('error', err => reject(err));
       child.once('spawn', () => {
         child.unref();
@@ -85,12 +88,13 @@ function isAllowedHost(host: string | undefined): boolean {
   }
 }
 
-function isAllowedOrigin(origin: string | undefined): boolean {
-  if (!origin || origin === 'null') return true;
+function isAllowedOrigin(origin: string | undefined, host: string | undefined): boolean {
+  if (!origin) return true;
+  if (origin === 'null' || !host) return false;
   try {
     const parsed = new URL(origin);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
-      && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+    if (parsed.protocol !== 'http:') return false;
+    return parsed.host.toLowerCase() === host.toLowerCase();
   } catch {
     return false;
   }
@@ -136,13 +140,27 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   const app = express();
   const token = options.token ?? randomBytes(24).toString('hex');
   const manager = options.manager;
+  const usageAccess = createUsageSettings(manager.dataDir);
+  const uploadWindowMs = options.uploadRateLimit?.windowMs ?? 60_000;
+  const uploadMaxRequests = options.uploadRateLimit?.maxRequests ?? 60;
+  const uploadTimestamps: number[] = [];
+  const checkUploadRateLimit = (): void => {
+    const now = Date.now();
+    while (uploadTimestamps.length > 0 && now - uploadTimestamps[0]! >= uploadWindowMs) {
+      uploadTimestamps.shift();
+    }
+    if (uploadTimestamps.length >= uploadMaxRequests) {
+      throw new AttachmentError('첨부 업로드 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.', 429);
+    }
+    uploadTimestamps.push(now);
+  };
   const diagnostics = options.getDiagnostics ?? createDiagnosticsLoader(options.codexCommand);
   const getModels = options.getModels ?? createModelCatalogLoader(
     options.codexCommand,
     5 * 60_000,
     join(manager.dataDir, 'models-cache.json'),
   );
-  const getUsage = options.getUsage ?? createUsageLoader(options.codexCommand, 30_000);
+  const getUsage = options.getUsage ?? createUsageLoader(options.codexCommand, 30_000, usageAccess.get);
   const cliUpdates = options.cliUpdates ?? createCliUpdateManager({ getDiagnostics: diagnostics });
   // 실제 서버 기동 시 백그라운드로 CLI 모델 카탈로그를 미리 워밍업해 첫 클릭부터 즉시 표시한다.
   if (!options.getModels) {
@@ -156,7 +174,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   app.use((req, res, next) => {
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'",
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'",
     );
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -168,23 +186,37 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     next();
   });
 
-  // 모든 API는 루프백 Origin 검증과 세션 토큰 인증을 요구한다.
+  // 모든 API는 동일 포트 루프백 Origin 검증과 헤더 토큰 인증만 허용한다(포트 간 공유되는 쿠키·URL 토큰 미사용).
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!isAllowedOrigin(req.header('origin'))) {
+    if (!isAllowedOrigin(req.header('origin'), req.header('host'))) {
       res.status(403).json({ error: '허용되지 않은 Origin 요청입니다.' });
+      return;
+    }
+    const secFetchSite = req.header('sec-fetch-site');
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ error: '허용되지 않은 교차 출처 요청입니다.' });
       return;
     }
     const headerToken = req.header('x-hcom-token')
       ?? (req.header('authorization')?.startsWith('Bearer ') ? req.header('authorization')!.slice(7) : undefined);
-    const isSse = req.method === 'GET' && (req.path === '/events' || /^\/projects\/[^/]+\/events$/.test(req.path));
-    const isMedia = req.method === 'GET' && /^\/projects\/[^/]+\/attachments\/[^/]+\/(?:content|frames\/\d+)$/.test(req.path);
-    const supplied = headerToken ?? (isSse || isMedia ? queryString(req.query.token) : undefined);
-    if (!safeTokenEqual(supplied, token)) {
+    if (!safeTokenEqual(headerToken, token)) {
       res.status(401).json({ error: '인증 토큰이 유효하지 않습니다.' });
       return;
     }
     next();
+  });
+
+  app.get('/api/usage/access', (_req, res) => { res.json(usageAccess.get()); });
+  app.patch('/api/usage/access', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body.claude !== 'boolean' || typeof body.gemini !== 'boolean') {
+      res.status(400).json({ error: '공급자별 사용량 조회 동의가 필요합니다.' }); return;
+    }
+    try {
+      usageAccess.set({ claude: body.claude, gemini: body.gemini });
+      res.json(usageAccess.get());
+    } catch (error) { sendError(res, error); }
   });
 
   app.get('/api/health', (_req, res) => {
@@ -193,23 +225,29 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 
   app.post('/api/projects/:projectId/attachments', async (req, res) => {
     try {
+      checkUploadRateLimit();
       const projectId = paramString(req.params.projectId);
       manager.getProjectSnapshot(projectId);
       const mime = (req.header('content-type') ?? '').split(';')[0]!.toLowerCase();
       const limit = mime.startsWith('video/') ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
-      if (Number(req.header('content-length')) > limit) throw new AttachmentError('첨부 파일의 허용 용량을 초과했습니다.', 413);
-      const record = await manager.attachments.upload(projectId, queryString(req.query.name) ?? 'attachment', mime, req);
+      const contentLength = Number(req.header('content-length'));
+      if (contentLength > limit) throw new AttachmentError('첨부 파일의 허용 용량을 초과했습니다.', 413);
+      const expectedBytes = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : undefined;
+      const record = await manager.attachments.upload(projectId, queryString(req.query.name) ?? 'attachment', mime, req, expectedBytes);
       res.status(201).json({ attachment: record });
     } catch (error) { sendError(res, error); }
   });
 
   app.post('/api/projects/:projectId/attachments/:attachmentId/frames', async (req, res) => {
     try {
+      checkUploadRateLimit();
       const projectId = paramString(req.params.projectId);
       const id = paramString(req.params.attachmentId);
       manager.getProjectSnapshot(projectId);
       if (manager.store.isAttachmentReferenced(projectId, id)) throw new AttachmentError('전송된 첨부 파일은 변경할 수 없습니다.', 409);
-      const record = await manager.attachments.addFrame(projectId, id, Number(req.query.time), req);
+      const contentLength = Number(req.header('content-length'));
+      const expectedBytes = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : undefined;
+      const record = await manager.attachments.addFrame(projectId, id, Number(req.query.time), req, expectedBytes);
       res.status(201).json({ attachment: record });
     } catch (error) { sendError(res, error); }
   });
@@ -295,8 +333,10 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         res.status(400).json({ error: `지원하지 않는 CLI 대상입니다: ${cli}` });
         return;
       }
-      const result = await cliUpdates.update(cli as CliUpdateKey);
-      res.status(result.ok ? 200 : 500).json(result);
+      const targetVersion = typeof req.body?.targetVersion === 'string' ? req.body.targetVersion.trim() : undefined;
+      const result = await cliUpdates.update(cli as CliUpdateKey, targetVersion);
+      const badRequest = !result.ok && /일치하지 않습니다|승인이 필요합니다/.test(result.message);
+      res.status(result.ok ? 200 : (badRequest ? 400 : 500)).json(result);
     } catch (error) {
       sendError(res, error);
     }

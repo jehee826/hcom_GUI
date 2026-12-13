@@ -36,6 +36,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.event_name == 'push' && github.event.after || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: 버전과 릴리즈 노트 확인
         id: version
@@ -71,6 +72,27 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: npm ci
+      - name: 릴리스 전 공개 보안 검사
+        shell: pwsh
+        run: |
+          $allReleaseTags = @(git tag --list 'v*' | Where-Object { $_ -and $_ -ne "v$env:RELEASE_VERSION" })
+          if ($allReleaseTags.Count -gt 0) {
+            $prevTag = (git describe --tags --abbrev=0 --match 'v*' HEAD~1 2>$null)
+            if ($LASTEXITCODE -ne 0 -or -not $prevTag) {
+              throw '이전 릴리스 태그 기준점을 확인할 수 없어 릴리스 게시를 중단합니다.'
+            }
+            $base = $prevTag.Trim()
+          } else {
+            $rootCommit = (git rev-list --max-parents=0 HEAD | Select-Object -First 1)
+            if ($LASTEXITCODE -ne 0 -or -not $rootCommit) {
+              throw '첫 릴리스 기준 커밋을 확인할 수 없어 릴리스 게시를 중단합니다.'
+            }
+            $base = $rootCommit.Trim()
+          }
+          Write-Host "릴리스 공개 검사 기준: $base..HEAD (--full-tree 포함)"
+          node scripts/check-public.ts $base --full-tree
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
       - run: npm run typecheck
       - name: 단위·통합 테스트
         run: node --test --test-skip-pattern='Git 공용 디렉터리로 worktree 중복 등록' 'test/*.test.ts'

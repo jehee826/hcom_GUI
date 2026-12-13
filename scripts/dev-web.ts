@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { sessionEnvironment } from '../src/session-env.ts';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -19,7 +20,7 @@ function resolveDataDir(): string {
 function resolveSandboxMode(): CodexSandboxMode {
   const raw = process.env.HCOM_GUI_CODEX_SANDBOX?.trim();
   if (raw === 'read-only' || raw === 'workspace-write' || raw === 'danger-full-access') return raw;
-  return 'danger-full-access';
+  return 'workspace-write';
 }
 
 function readVersion(): string {
@@ -36,6 +37,7 @@ async function main(): Promise<void> {
     const res = spawnSync(process.execPath, [join(root, 'scripts', 'build.ts')], {
       cwd: root,
       stdio: 'inherit',
+      env: sessionEnvironment(process.env), windowsHide: true,
     });
     if (res.status !== 0) process.exit(res.status ?? 1);
   }
@@ -47,6 +49,7 @@ async function main(): Promise<void> {
 
   const dataDir = resolveDataDir();
   mkdirSync(dataDir, { recursive: true });
+  if (!process.env.HCOM_GUI_TOKEN?.trim()) throw new Error('HCOM_GUI_TOKEN 환경변수를 설정하세요. 인증 토큰은 로그에 출력하지 않습니다.');
   const codexCommand = resolveExecutable(process.env.HCOM_GUI_CODEX_PATH, 'codex', defaultCodexCandidates()) ?? 'codex';
   const portEnv = Number.parseInt(process.env.HCOM_GUI_PORT ?? '43120', 10);
   const preferredPort = Number.isSafeInteger(portEnv) && portEnv >= 0 ? portEnv : 43120;
@@ -80,7 +83,7 @@ async function main(): Promise<void> {
     });
   }
 
-  const url = `${handle.baseUrl}/?token=${encodeURIComponent(handle.token)}`;
+  const url = handle.baseUrl;
   const srcWebDir = join(root, 'src', 'web');
   const syncStatic = (filename: string) => {
     if (filename !== 'index.html' && filename !== 'styles.css') return;
@@ -98,6 +101,7 @@ async function main(): Promise<void> {
   console.log('============================================================');
   console.log('  hcom_gui 웹 개발 서버 실행 중 (설치 없이 브라우저 검증)');
   console.log(`  접속 주소: ${url}`);
+  console.log('  인증 토큰은 화면의 인증 입력에 사용하세요. URL·로그에 기록하지 마세요.');
   console.log(`  데이터 경로: ${dataDir}`);
   console.log('  src/web/index.html·styles.css 저장 시 자동 반영 (브라우저 F5)');
   console.log('  종료: Ctrl+C');

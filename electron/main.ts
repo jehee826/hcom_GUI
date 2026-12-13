@@ -1,13 +1,13 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { lstat } from 'node:fs/promises';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { lstat, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
 import type { CodexSandboxMode } from '../src/codex/index.ts';
 import { ProjectManager } from '../src/runtime/index.ts';
 import { startGuiServer, type GuiServerHandle } from '../src/server/index.ts';
 import { defaultCodexCandidates, resolveExecutable } from '../src/server/diagnostics.ts';
-import { resolveLocalFileTarget } from './local-file.ts';
+import { assertAuthorizedIpcEvent, isPathWithinAllowedRoots, resolveLocalFileTarget } from './local-file.ts';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = resolve(CURRENT_DIR, '..');
@@ -57,12 +57,23 @@ function resolveCodexEffort(): string | undefined {
   return raw || undefined;
 }
 
+function resolveDisplayVersion(): string {
+  try {
+    const pkgPath = resolve(DIST_DIR, '..', 'package.json');
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { hcomDisplayVersion?: unknown };
+    if (typeof pkg.hcomDisplayVersion === 'string' && pkg.hcomDisplayVersion.trim()) {
+      return pkg.hcomDisplayVersion.trim();
+    }
+  } catch {}
+  return app.getVersion();
+}
+
 function resolveCodexSandbox(): CodexSandboxMode {
   const raw = process.env.HCOM_GUI_CODEX_SANDBOX?.trim();
   if (raw === 'read-only' || raw === 'workspace-write' || raw === 'danger-full-access') {
     return raw;
   }
-  return 'danger-full-access';
+  return 'workspace-write';
 }
 
 function showMainWindow(): void {
@@ -116,12 +127,17 @@ function createWindow(baseUrl: string): BrowserWindow {
     return { action: 'deny' };
   });
   const allowedOrigin = new URL(baseUrl).origin;
-  win.webContents.on('will-navigate', (event, targetUrl) => {
+  const preventDisallowedNavigation = (event: Electron.Event, targetUrl: string): void => {
     try {
       if (new URL(targetUrl).origin !== allowedOrigin) event.preventDefault();
     } catch {
       event.preventDefault();
     }
+  };
+  win.webContents.on('will-navigate', preventDisallowedNavigation);
+  win.webContents.on('will-redirect', preventDisallowedNavigation);
+  win.webContents.on('will-attach-webview', event => {
+    event.preventDefault();
   });
 
   win.on('close', event => {
@@ -156,32 +172,75 @@ async function startApp(): Promise<void> {
     workerSettings,
   });
 
+  const displayVersion = resolveDisplayVersion();
+
   serverHandle = await startGuiServer({
     manager,
-    appVersion: app.getVersion(),
+    appVersion: displayVersion,
     staticDir: WEB_DIR,
     codexCommand,
   });
 
-  ipcMain.handle('hcomGui:getConfig', () => ({
-    baseUrl: serverHandle!.baseUrl,
-    token: serverHandle!.token,
-    version: app.getVersion(),
-    dataDir,
-  }));
+  const authorizeIpc = (event: IpcMainInvokeEvent): void => {
+    const activeWindow = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+    assertAuthorizedIpcEvent(event, activeWindow?.webContents, serverHandle!.baseUrl);
+  };
 
-  ipcMain.handle('hcomGui:revealLocalFile', async (_event, reference: unknown) => {
+  ipcMain.handle('hcomGui:getConfig', event => {
+    authorizeIpc(event);
+    return {
+      baseUrl: serverHandle!.baseUrl,
+      token: serverHandle!.token,
+      version: displayVersion,
+      dataDir,
+    };
+  });
+
+  ipcMain.handle('hcomGui:revealLocalFile', async (event, reference: unknown) => {
+    authorizeIpc(event);
     try {
-      const path = resolveLocalFileTarget(reference);
-      await lstat(path);
-      shell.showItemInFolder(path);
+      const target = resolveLocalFileTarget(reference);
+      await lstat(target);
+      const realTarget = await realpath(target).catch(() => target);
+      const allowedRoots: string[] = [join(dataDir, 'projects')];
+      if (manager) {
+        for (const item of manager.listProjects()) {
+          allowedRoots.push(item.project.rootPath);
+          for (const worker of item.workers) allowedRoots.push(worker.cwd);
+        }
+      }
+      if (!isPathWithinAllowedRoots(realTarget, allowedRoots)) {
+        const browser = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+        const choice = browser
+          ? await dialog.showMessageBox(browser, {
+            type: 'question',
+            buttons: ['취소', '파일 위치 열기'],
+            defaultId: 0,
+            cancelId: 0,
+            title: '외부 파일 위치 열기 확인',
+            message: '등록된 프로젝트·첨부 경로 밖의 파일 위치를 열려고 합니다.',
+            detail: realTarget,
+          })
+          : await dialog.showMessageBox({
+            type: 'question',
+            buttons: ['취소', '파일 위치 열기'],
+            defaultId: 0,
+            cancelId: 0,
+            title: '외부 파일 위치 열기 확인',
+            message: '등록된 프로젝트·첨부 경로 밖의 파일 위치를 열려고 합니다.',
+            detail: realTarget,
+          });
+        if (choice.response !== 1) return { error: '사용자가 외부 파일 위치 열기를 취소했습니다.' };
+      }
+      shell.showItemInFolder(realTarget);
       return {};
     } catch {
       return { error: '파일 위치를 열 수 없습니다. 경로와 파일 존재 여부를 확인해 주세요.' };
     }
   });
 
-  ipcMain.handle('hcomGui:pickFolder', async () => {
+  ipcMain.handle('hcomGui:pickFolder', async event => {
+    authorizeIpc(event);
     const browser = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
     const res = browser
       ? await dialog.showOpenDialog(browser, {
@@ -197,18 +256,6 @@ async function startApp(): Promise<void> {
   });
 
   mainWindow = createWindow(serverHandle.baseUrl);
-
-  const testInfoFile = process.env.HCOM_GUI_TEST_INFO_FILE?.trim();
-  if (testInfoFile) {
-    mkdirSync(dirname(resolve(testInfoFile)), { recursive: true });
-    writeFileSync(resolve(testInfoFile), JSON.stringify({
-      baseUrl: serverHandle.baseUrl,
-      token: serverHandle.token,
-      version: app.getVersion(),
-      dataDir,
-      pid: process.pid,
-    }, null, 2), 'utf8');
-  }
 }
 
 const gotSingleInstanceLock = process.env.HCOM_GUI_ALLOW_MULTI_INSTANCE === '1'

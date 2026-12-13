@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -9,6 +9,7 @@ export const MAX_ATTACHMENTS = 6;
 export const MAX_VIDEO_FRAMES = 6;
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+export const MAX_PROJECT_ATTACHMENT_BYTES = 500 * 1024 * 1024;
 const FORMATS: Record<string, { kind: 'image' | 'video'; ext: string }> = {
   'image/png': { kind: 'image', ext: 'png' },
   'image/jpeg': { kind: 'image', ext: 'jpg' },
@@ -38,25 +39,167 @@ function validSignature(mime: string, data: Buffer): boolean {
   return data.toString('ascii', 4, 8) === 'ftyp';
 }
 
+interface ProjectQuotaState {
+  committedBytes: number;
+  inflightBytes: number;
+  activeUploads: number;
+}
+
 export class AttachmentStore {
   private readonly dataDir: string;
-  constructor(dataDir: string) { this.dataDir = dataDir; }
+  private readonly maxProjectBytes: number;
+  private readonly quotaStates = new Map<string, ProjectQuotaState>();
+  private readonly quotaLocks = new Map<string, Promise<void>>();
+  constructor(dataDir: string, maxProjectBytes = MAX_PROJECT_ATTACHMENT_BYTES) {
+    this.dataDir = dataDir;
+    this.maxProjectBytes = maxProjectBytes;
+  }
+
+  private async withProjectLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.quotaLocks.get(projectId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const chain = prev.then(() => gate);
+    this.quotaLocks.set(projectId, chain);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.quotaLocks.get(projectId) === chain) this.quotaLocks.delete(projectId);
+    }
+  }
+
+  private async acquireUploadSlot(projectId: string, expectedBytes?: number, metadataReserve = 0): Promise<{
+    state: ProjectQuotaState;
+    reserve: (bytes: number) => void;
+    commit: (actualTotalBytes: number) => void;
+    release: () => void;
+  }> {
+    let upfrontReserved = 0;
+    let extraStreamReserved = 0;
+    let streamedBytes = 0;
+    const expectedContentBytes = expectedBytes && expectedBytes > 0 ? expectedBytes : 0;
+    const metaBudget = Math.max(0, metadataReserve);
+    let committed = false;
+    let released = false;
+    const state = await this.withProjectLock(projectId, async () => {
+      let entry = this.quotaStates.get(projectId);
+      if (!entry) {
+        const committedBytes = await this.projectUsageBytes(projectId);
+        entry = { committedBytes, inflightBytes: 0, activeUploads: 0 };
+        this.quotaStates.set(projectId, entry);
+      }
+      const initialReserve = expectedContentBytes + metaBudget;
+      const projected = entry.committedBytes + entry.inflightBytes + initialReserve;
+      if (projected > this.maxProjectBytes || (initialReserve === 0 && (entry.committedBytes + entry.inflightBytes) >= this.maxProjectBytes)) {
+        if (entry.activeUploads === 0) this.quotaStates.delete(projectId);
+        throw new AttachmentError('프로젝트 첨부 저장 용량 한도를 초과했습니다.', 413);
+      }
+      entry.inflightBytes += initialReserve;
+      upfrontReserved = initialReserve;
+      entry.activeUploads += 1;
+      return entry;
+    });
+
+    const totalReserved = () => upfrontReserved + extraStreamReserved;
+
+    return {
+      state,
+      reserve: (bytes: number) => {
+        if (bytes <= 0) return;
+        streamedBytes += bytes;
+        const neededExtra = Math.max(0, streamedBytes - expectedContentBytes) - extraStreamReserved;
+        if (neededExtra <= 0) return;
+        if (state.committedBytes + state.inflightBytes + neededExtra > this.maxProjectBytes) {
+          throw new AttachmentError('프로젝트 첨부 저장 용량 한도를 초과했습니다.', 413);
+        }
+        state.inflightBytes += neededExtra;
+        extraStreamReserved += neededExtra;
+      },
+      commit: (actualTotalBytes: number) => {
+        if (committed) return;
+        const held = totalReserved();
+        const extraOverHeld = Math.max(0, actualTotalBytes - held);
+        if (extraOverHeld > 0 && state.committedBytes + state.inflightBytes + extraOverHeld > this.maxProjectBytes) {
+          throw new AttachmentError('프로젝트 첨부 저장 용량 한도를 초과했습니다.', 413);
+        }
+        committed = true;
+        state.inflightBytes = Math.max(0, state.inflightBytes - held);
+        state.committedBytes += Math.max(0, actualTotalBytes);
+        upfrontReserved = 0;
+        extraStreamReserved = 0;
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        const held = totalReserved();
+        if (!committed && held > 0) {
+          state.inflightBytes = Math.max(0, state.inflightBytes - held);
+          upfrontReserved = 0;
+          extraStreamReserved = 0;
+        }
+        state.activeUploads = Math.max(0, state.activeUploads - 1);
+        if (state.activeUploads === 0 && this.quotaStates.get(projectId) === state) {
+          this.quotaStates.delete(projectId);
+        }
+      },
+    };
+  }
+
+  private projectRoot(projectId: string): string {
+    if (!/^[\w-]+$/.test(projectId)) throw new AttachmentError('유효하지 않은 프로젝트 ID입니다.');
+    return resolve(this.dataDir, 'projects', projectId, 'attachments');
+  }
+
+  private async directoryBytes(dir: string): Promise<number> {
+    let entries;
+    try { entries = await readdir(dir, { withFileTypes: true }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      throw error;
+    }
+    let total = 0;
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) total += await this.directoryBytes(full);
+      else if (entry.isFile()) {
+        const info = await stat(full).catch(() => null);
+        if (info) total += info.size;
+      }
+    }
+    return total;
+  }
+
+  async projectUsageBytes(projectId: string): Promise<number> {
+    return this.directoryBytes(this.projectRoot(projectId));
+  }
 
   private directory(projectId: string, id: string): string {
     if (!/^[\w-]+$/.test(projectId) || !/^[0-9a-f-]{36}$/.test(id)) throw new AttachmentError('유효하지 않은 첨부 ID입니다.');
-    const root = resolve(this.dataDir, 'projects', projectId, 'attachments');
+    const root = this.projectRoot(projectId);
     const target = resolve(root, id);
     if (target !== join(root, id)) throw new AttachmentError('유효하지 않은 첨부 경로입니다.');
     return target;
   }
 
-  private async receive(input: Readable, target: string, mime: string, limit: number): Promise<number> {
+  private async receive(
+    input: Readable,
+    target: string,
+    mime: string,
+    limit: number,
+    reserve?: (bytes: number) => void,
+  ): Promise<number> {
     let size = 0;
     let prefix = Buffer.alloc(0);
     const counter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         size += chunk.length;
         if (size > limit) { callback(new AttachmentError('첨부 파일의 허용 용량을 초과했습니다.', 413)); return; }
+        if (reserve) {
+          try { reserve(chunk.length); }
+          catch (err) { callback(err as Error); return; }
+        }
         if (prefix.length < 32) prefix = Buffer.concat([prefix, chunk.subarray(0, 32 - prefix.length)]);
         callback(null, chunk);
       },
@@ -66,20 +209,27 @@ export class AttachmentStore {
     return size;
   }
 
-  async upload(projectId: string, name: string, mime: string, input: Readable): Promise<AttachmentRecord> {
+  async upload(projectId: string, name: string, mime: string, input: Readable, expectedBytes?: number): Promise<AttachmentRecord> {
     const format = FORMATS[mime];
     if (!format) throw new AttachmentError('지원하지 않는 첨부 형식입니다. PNG, JPEG, WebP, MP4, WebM, MOV를 사용하세요.');
+    const maxFileBytes = format.kind === 'video' ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+    const slot = await this.acquireUploadSlot(projectId, expectedBytes, 160);
     const id = randomUUID();
     const dir = this.directory(projectId, id);
     await mkdir(dir, { recursive: true });
     try {
-      const size = await this.receive(input, join(dir, 'content.' + format.ext), mime, format.kind === 'video' ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES);
+      const size = await this.receive(input, join(dir, 'content.' + format.ext), mime, maxFileBytes, slot.reserve);
       const record: AttachmentRecord = { id, name: name.replace(/[\u0000-\u001f\u007f/\\]/g, '_').slice(0, 200) || 'attachment.' + format.ext, kind: format.kind, mime, size, frames: [] };
-      await writeFile(join(dir, 'metadata.json'), JSON.stringify(record), { flag: 'wx' });
+      const metaRaw = JSON.stringify(record);
+      const totalBytes = size + Buffer.byteLength(metaRaw, 'utf8');
+      slot.commit(totalBytes);
+      await writeFile(join(dir, 'metadata.json'), metaRaw, { flag: 'wx' });
       return record;
     } catch (error) {
       await rm(dir, { recursive: true, force: true });
       throw error;
+    } finally {
+      slot.release();
     }
   }
 
@@ -93,22 +243,28 @@ export class AttachmentStore {
     }
   }
 
-  async addFrame(projectId: string, id: string, time: number, input: Readable): Promise<AttachmentRecord> {
+  async addFrame(projectId: string, id: string, time: number, input: Readable, expectedBytes?: number): Promise<AttachmentRecord> {
     const record = await this.get(projectId, id);
     if (record.kind !== 'video' || !Number.isFinite(time) || time < 0) throw new AttachmentError('유효하지 않은 동영상 프레임입니다.');
     if (record.frames.length >= MAX_VIDEO_FRAMES) throw new AttachmentError('동영상 프레임은 최대 6장입니다.');
     const dir = this.directory(projectId, id);
+    const slot = await this.acquireUploadSlot(projectId, expectedBytes, 32);
     const index = record.frames.length;
     const target = join(dir, 'frame-' + index + '.jpg');
     try {
-      await this.receive(input, target, 'image/jpeg', MAX_IMAGE_BYTES);
+      const size = await this.receive(input, target, 'image/jpeg', MAX_IMAGE_BYTES, slot.reserve);
       const updated = { ...record, frames: [...record.frames, { index, time }] };
-      await writeFile(join(dir, 'metadata.json'), JSON.stringify(updated));
+      const metaRaw = JSON.stringify(updated);
+      const metaDelta = Math.max(0, Buffer.byteLength(metaRaw, 'utf8') - Buffer.byteLength(JSON.stringify(record), 'utf8'));
+      slot.commit(size + metaDelta);
+      await writeFile(join(dir, 'metadata.json'), metaRaw);
       return updated;
     } catch (error) {
       // 동시에 같은 번호가 들어온 경우, 다른 요청이 만든 파일은 삭제하지 않는다.
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await rm(target, { force: true });
       throw error;
+    } finally {
+      slot.release();
     }
   }
 
@@ -132,7 +288,15 @@ export class AttachmentStore {
 
   async remove(projectId: string, id: string): Promise<void> {
     await this.get(projectId, id);
-    await rm(this.directory(projectId, id), { recursive: true });
+    const dir = this.directory(projectId, id);
+    await this.withProjectLock(projectId, async () => {
+      const removedBytes = await this.directoryBytes(dir);
+      await rm(dir, { recursive: true });
+      const state = this.quotaStates.get(projectId);
+      if (state) {
+        state.committedBytes = Math.max(0, state.committedBytes - removedBytes);
+      }
+    });
   }
 
   async turnInput(projectId: string, text: string, records: readonly AttachmentRecord[]): Promise<{ text: string; images?: string[] }> {
