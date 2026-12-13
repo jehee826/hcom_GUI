@@ -170,3 +170,131 @@ test('native agy 워커는 hcom PTY 없이 stream-json으로 직접 대화·병�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('네이티브 agy 워커는 delegate_work 즉시 병렬 실행되고 오케스트레이터 턴 실패 시 중단·ready 복구된다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-native-agy-immediate-'));
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+
+  let workerTurnStarted = false;
+  let workerStartedBeforeCodexTurnEnded = false;
+  let workerRunCount = 0;
+  let workerAborted = false;
+  let failOrchestratorTurn = false;
+  let releaseWorkerGate: (() => void) | undefined;
+
+  const manager = new ProjectManager({
+    dataDir,
+    codexCommand: 'mock-codex',
+    agyWorkerMode: 'native',
+    createHcom: (scope): HcomClient => ({
+      scope,
+      async initialize() {},
+      async startCodex(t) { return { projectId: scope.projectId, name: 'o', sessionId: t, tool: 'adhoc', status: 'listening' }; },
+      async stopCodex() {},
+      async launchWorker() { throw new Error('unused'); },
+      async resumeWorker() { throw new Error('unused'); },
+      async probeWorker() { throw new Error('unused'); },
+      async verifyResumedWorker(w) { return w; },
+      async stopWorker() {},
+      async stopWorkerByName() {},
+      async stopLaunch() {},
+      async listParticipants() { return []; },
+      async getStoppedWorker() { return undefined; },
+      async settleWorker() { return true; },
+      async readTerminal() { return { ready: true, promptEmpty: true, inputText: '', lines: [] }; },
+      async send() { throw new Error('unused'); },
+      follow() { return async () => {}; },
+    }),
+    createAgyOrchestrator: async (): Promise<CodexClient> => {
+      let convId = 'agy-imm-1';
+      return {
+        isAlive: () => true,
+        async startThread() { return convId; },
+        async resumeThread(id) { convId = id; return convId; },
+        async runTurn(input, signal) {
+          workerRunCount++;
+          workerTurnStarted = true;
+          releaseWorkerGate?.();
+          if (failOrchestratorTurn) {
+            await new Promise<void>((resolve, reject) => {
+              const onAbort = () => {
+                workerAborted = true;
+                reject(new Error('aborted'));
+              };
+              if (signal?.aborted) { onAbort(); return; }
+              signal?.addEventListener('abort', onAbort, { once: true });
+            });
+          }
+          const prompt = typeof input === 'string' ? input : ('text' in input ? input.text : '');
+          return { threadId: convId, turnId: `agy-t-${workerRunCount}`, status: 'completed', finalText: `immediate-reply:${prompt}` };
+        },
+        async close() {},
+      };
+    },
+    createCodex: async opts => {
+      let threadId = 'codex-imm-th';
+      let turnNo = 0;
+      return {
+        isAlive: () => true,
+        async startThread() { return threadId; },
+        async resumeThread(id) { threadId = id; return threadId; },
+        async runTurn(input) {
+          turnNo++;
+          if ('text' in input && opts.onToolCall) {
+            const listRes = await opts.onToolCall({ tool: 'list_workers', callId: `c-list-${turnNo}`, arguments: {} });
+            const workers = JSON.parse(listRes.contentItems[0]!.text) as Array<{ workerId: string; name: string }>;
+            const targetWorker = workers.find(item => item.name === '보안') ?? workers[0]!;
+            workerTurnStarted = false;
+            const startedPromise = new Promise<void>(resolve => { releaseWorkerGate = resolve; });
+            const delRes = await opts.onToolCall({
+              tool: 'delegate_work',
+              callId: `c-del-${turnNo}`,
+              arguments: { workerId: targetWorker.workerId, task: '병렬 즉시 작업' },
+            });
+            assert.equal(delRes.success, true, delRes.contentItems[0]?.text);
+            // Codex 턴이 끝나기 전에 워커가 이미 실행을 시작했는지 대기 후 확인한다.
+            await Promise.race([startedPromise, new Promise(resolve => setTimeout(resolve, 400))]);
+            workerStartedBeforeCodexTurnEnded = workerTurnStarted;
+            if (failOrchestratorTurn) {
+              return { threadId, turnId: `ct-${turnNo}`, status: 'failed', reason: 'usageLimitExceeded' };
+            }
+            return { threadId, turnId: `ct-${turnNo}`, status: 'completed', finalText: '위임 완료' };
+          }
+          const reviewText = 'toolOutput' in input ? input.toolOutput.output : '';
+          return { threadId, turnId: `ct-${turnNo}`, status: 'completed', finalText: `최종:${reviewText}` };
+        },
+        async close() {},
+      };
+    },
+  });
+
+  try {
+    const { project } = manager.registerProject(repoDir, { name: 'imm-proj' });
+    const pid = project.projectId;
+    const w = await manager.addWorker(pid, { name: '보안', requestKey: 'imm-worker-1', aiEngine: 'agy', start: false });
+
+    // 1. 정상 위임: Codex 턴 종료 전에 워커가 즉시 실행되고, 2단계에서 중복 재실행되지 않는다.
+    const okReq = await manager.submitRequest(pid, 'req-imm-ok', '워커에 위임하고 같이 작업해');
+    assert.equal(okReq.status, 'completed');
+    assert.equal(workerStartedBeforeCodexTurnEnded, true, 'delegate_work 직후 Codex 턴 종료 전에 워커가 시작되어야 합니다.');
+    assert.equal(workerRunCount, 1, '이미 시작된 워커 턴을 2단계에서 중복 실행하면 안 됩니다.');
+    assert.match(okReq.finalText ?? '', /immediate-reply:병렬 즉시 작업/);
+    assert.equal(manager.store.getWorker(pid, w.workerId)?.status, 'ready');
+
+    // 2. 위임 직후 오케스트레이터 턴이 실패(usageLimitExceeded 등)하면 워커를 abort하고 working 고착 없이 ready로 복구한다.
+    failOrchestratorTurn = true;
+    const failReq = await manager.submitRequest(pid, 'req-imm-fail', '위임 후 오케스트레이터 실패');
+    assert.equal(failReq.status, 'failed');
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(workerAborted, true, '오케스트레이터 턴 실패 시 실행 중이던 워커에 abort가 전달되어야 합니다.');
+    assert.equal(manager.store.getWorker(pid, w.workerId)?.status, 'ready');
+    const failedDels = manager.store.listDelegations(pid, 'req-imm-fail');
+    assert.equal(failedDels.length, 1);
+    assert.equal(failedDels[0]!.status, 'failed');
+  } finally {
+    await manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
