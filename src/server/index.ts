@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { sessionEnvironment } from '../session-env.ts';
+import { createUsageSettings } from './usage-settings.ts';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { statSync } from 'node:fs';
 import type { Server } from 'node:http';
@@ -54,7 +56,7 @@ async function launchExternalProjectApp(folderPath: string, target: 'folder'): P
         ? 'open'
         : 'xdg-open';
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(cmd, [resolvedDir], { detached: true, stdio: 'ignore', windowsHide: false });
+      const child = spawn(cmd, [resolvedDir], { detached: true, stdio: 'ignore', windowsHide: false, env: sessionEnvironment(process.env) });
       child.once('error', err => reject(err));
       child.once('spawn', () => {
         child.unref();
@@ -136,13 +138,16 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   const app = express();
   const token = options.token ?? randomBytes(24).toString('hex');
   const manager = options.manager;
+  const usageAccess = createUsageSettings(manager.dataDir);
+  const cookieToken = randomBytes(32).toString('hex');
+  const cookieName = 'hcom_session_' + randomBytes(8).toString('hex');
   const diagnostics = options.getDiagnostics ?? createDiagnosticsLoader(options.codexCommand);
   const getModels = options.getModels ?? createModelCatalogLoader(
     options.codexCommand,
     5 * 60_000,
     join(manager.dataDir, 'models-cache.json'),
   );
-  const getUsage = options.getUsage ?? createUsageLoader(options.codexCommand, 30_000);
+  const getUsage = options.getUsage ?? createUsageLoader(options.codexCommand, 30_000, usageAccess.get);
   const cliUpdates = options.cliUpdates ?? createCliUpdateManager({ getDiagnostics: diagnostics });
   // 실제 서버 기동 시 백그라운드로 CLI 모델 카탈로그를 미리 워밍업해 첫 클릭부터 즉시 표시한다.
   if (!options.getModels) {
@@ -177,14 +182,33 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
     const headerToken = req.header('x-hcom-token')
       ?? (req.header('authorization')?.startsWith('Bearer ') ? req.header('authorization')!.slice(7) : undefined);
-    const isSse = req.method === 'GET' && (req.path === '/events' || /^\/projects\/[^/]+\/events$/.test(req.path));
-    const isMedia = req.method === 'GET' && /^\/projects\/[^/]+\/attachments\/[^/]+\/(?:content|frames\/\d+)$/.test(req.path);
-    const supplied = headerToken ?? (isSse || isMedia ? queryString(req.query.token) : undefined);
-    if (!safeTokenEqual(supplied, token)) {
+    const cookie = req.header('cookie')?.split(';').map(part => part.trim()).find(part => part.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
+    const cookieValid = safeTokenEqual(cookie, cookieToken);
+    const sameOrigin = !req.header('origin') || req.header('origin') === `http://${req.header('host')}`;
+    const sameSiteRequest = !req.header('sec-fetch-site') || req.header('sec-fetch-site') === 'same-origin';
+    if (!safeTokenEqual(headerToken, token) && !(cookieValid && sameOrigin && sameSiteRequest)) {
       res.status(401).json({ error: '인증 토큰이 유효하지 않습니다.' });
       return;
     }
     next();
+  });
+
+  app.post('/api/auth/session', (req, res) => {
+    if (!safeTokenEqual(req.header('x-hcom-token'), token)) { res.sendStatus(401); return; }
+    res.cookie(cookieName, cookieToken, { httpOnly: true, sameSite: 'strict', path: '/api' });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/usage/access', (_req, res) => { res.json(usageAccess.get()); });
+  app.patch('/api/usage/access', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body.claude !== 'boolean' || typeof body.gemini !== 'boolean') {
+      res.status(400).json({ error: '공급자별 사용량 조회 동의가 필요합니다.' }); return;
+    }
+    try {
+      usageAccess.set({ claude: body.claude, gemini: body.gemini });
+      res.json(usageAccess.get());
+    } catch (error) { sendError(res, error); }
   });
 
   app.get('/api/health', (_req, res) => {

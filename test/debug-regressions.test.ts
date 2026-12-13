@@ -19,7 +19,7 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
 }
 
-test('전역 SSE /api/events 는 쿼리 토큰으로 200 연결되고 잘못된 토큰은 401 거부한다', async () => {
+test('전역 SSE는 URL 토큰을 거부하고 HttpOnly 세션 쿠키로 연결된다', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hcom-gui-sse-auth-'));
   const dataDir = join(root, 'data');
   const repoDir = join(root, 'repo');
@@ -34,7 +34,10 @@ test('전역 SSE /api/events 는 쿼리 토큰으로 200 연결되고 잘못된 
 
     // 정상 토큰으로 전역 SSE 연결 시 200 text/event-stream 수신 및 project.event 브로드캐스트 확인
     const ctrl = new AbortController();
-    const okRes = await fetch(`${srv.baseUrl}/api/events?token=secret-token-123`, { signal: ctrl.signal });
+    const auth = await fetch(`${srv.baseUrl}/api/auth/session`, { method: 'POST', headers: { 'x-hcom-token': 'secret-token-123' } });
+    const cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
+    assert.equal((await fetch(`${srv.baseUrl}/api/events?token=secret-token-123`)).status, 401);
+    const okRes = await fetch(`${srv.baseUrl}/api/events`, { headers: { cookie }, signal: ctrl.signal });
     assert.equal(okRes.status, 200);
     assert.match(okRes.headers.get('content-type') ?? '', /text\/event-stream/i);
 

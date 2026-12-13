@@ -196,8 +196,8 @@ test('Express API와 SSE는 토큰 인증·Origin 검증·프로젝트별 격리
       fetch(`${srv.baseUrl}/api/projects/${idB}/start`, { method: 'POST', headers: authHeaders }),
     ]);
 
-    const sseAPromise = readSseUntil(`${srv.baseUrl}/api/projects/${idA}/events?token=${srv.token}&afterSeq=0`, {}, evs => evs.some(e => e.event === 'request.finished'));
-    const sseBPromise = readSseUntil(`${srv.baseUrl}/api/projects/${idB}/events?token=${srv.token}&afterSeq=0`, {}, evs => evs.some(e => e.event === 'request.finished'));
+    const sseAPromise = readSseUntil(`${srv.baseUrl}/api/projects/${idA}/events?afterSeq=0`, authHeaders, evs => evs.some(e => e.event === 'request.finished'));
+    const sseBPromise = readSseUntil(`${srv.baseUrl}/api/projects/${idB}/events?afterSeq=0`, authHeaders, evs => evs.some(e => e.event === 'request.finished'));
 
     const [postA, postB] = await Promise.all([
       fetch(`${srv.baseUrl}/api/projects/${idA}/requests`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ requestId: 'r-a-1', prompt: 'hello A' }) }),
@@ -229,8 +229,8 @@ test('Express API와 SSE는 토큰 인증·Origin 검증·프로젝트별 격리
     });
     assert.equal(patchRes.status, 200);
     const replayed = await readSseUntil(
-      `${srv.baseUrl}/api/projects/${idA}/events?token=${srv.token}`,
-      { 'last-event-id': String(lastA) },
+      `${srv.baseUrl}/api/projects/${idA}/events`,
+      { ...authHeaders, 'last-event-id': String(lastA) },
       evs => evs.some(e => e.event === 'handoff.updated'),
     );
     assert.equal(replayed.length, 1);
@@ -243,8 +243,8 @@ test('Express API와 SSE는 토큰 인증·Origin 검증·프로젝트별 격리
     };
     const workerAId = detailA.snapshot.workers[0]!.workerId;
     const directSse = readSseUntil(
-      `${srv.baseUrl}/api/projects/${idA}/events?token=${srv.token}&afterSeq=${replayed[0]!.id}`,
-      {},
+      `${srv.baseUrl}/api/projects/${idA}/events?afterSeq=${replayed[0]!.id}`,
+      authHeaders,
       evs => evs.some(e => e.event === 'request.finished' && (e.data.payload as { requestId?: string }).requestId === 'direct-srv-1'),
     );
     const directRes = await fetch(`${srv.baseUrl}/api/projects/${idA}/workers/${workerAId}/messages`, {

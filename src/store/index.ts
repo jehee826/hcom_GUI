@@ -102,6 +102,8 @@ export interface CodexSessionRecord {
   readonly reasoningEffort: string | null;
   readonly serviceTier: string | null;
   readonly sandboxMode: StoredCodexSandboxMode;
+  readonly permissionConfirmationRequired?: boolean;
+  readonly permissionPending?: boolean;
   readonly engineSessions: Partial<Record<AiEngine, OrchestratorEngineState>>;
   readonly status: CodexSessionStatus;
   readonly lastError: string | null;
@@ -121,6 +123,8 @@ export interface WorkerRecord {
   readonly model: string | null;
   readonly reasoningEffort: string | null;
   readonly permissionMode: WorkerPermissionMode;
+  readonly permissionConfirmationRequired?: boolean;
+  readonly permissionPending?: boolean;
   readonly engineSessions: Partial<Record<AiEngine, WorkerEngineState>>;
   readonly status: WorkerSessionStatus;
   readonly lastError: string | null;
@@ -306,7 +310,7 @@ function mapCodex(row: Row): CodexSessionRecord {
   const rawSandbox = asString(row.sandbox_mode);
   const sandboxMode: StoredCodexSandboxMode = rawSandbox === 'read-only' || rawSandbox === 'workspace-write' || rawSandbox === 'danger-full-access'
     ? rawSandbox
-    : 'danger-full-access';
+    : 'workspace-write';
   const aiEngine = parseAiEngine(row.ai_engine, 'codex');
   const threadId = asNullableString(row.thread_id);
   const hcomName = asNullableString(row.hcom_name);
@@ -327,6 +331,8 @@ function mapCodex(row: Row): CodexSessionRecord {
     reasoningEffort,
     serviceTier,
     sandboxMode,
+    permissionConfirmationRequired: row.permission_confirmation_required === 1,
+    permissionPending: row.permission_pending === 1,
     engineSessions,
     status: asString(row.status) as CodexSessionStatus,
     lastError: asNullableString(row.last_error),
@@ -338,7 +344,7 @@ function mapWorker(row: Row): WorkerRecord {
   const rawPerm = asString(row.permission_mode);
   const permissionMode: WorkerPermissionMode = rawPerm === 'ask' || rawPerm === 'read-only' || rawPerm === 'always-proceed'
     ? rawPerm
-    : 'always-proceed';
+    : 'read-only';
   const aiEngine = parseAiEngine(row.ai_engine, 'agy');
   const hcomName = asNullableString(row.hcom_name);
   const conversationId = asNullableString(row.conversation_id);
@@ -361,6 +367,8 @@ function mapWorker(row: Row): WorkerRecord {
     model,
     reasoningEffort,
     permissionMode,
+    permissionConfirmationRequired: row.permission_confirmation_required === 1,
+    permissionPending: row.permission_pending === 1,
     engineSessions,
     status: asString(row.status) as WorkerSessionStatus,
     lastError: asNullableString(row.last_error),
@@ -705,6 +713,9 @@ export class ProjectStore {
       );
     `);
 
+    // 이전 버전은 대화 ID만 보고 소유권을 추정했으므로 생성 증명이 있는 새 링크와 구분한다.
+    this.ensureColumn('codex_thread_links', 'ownership_version', 'INTEGER NOT NULL DEFAULT 0');
+
     // 기존 DB 업그레이드 호환을 위한 컬럼 마이그레이션
     this.ensureColumn('projects', 'section_id', 'TEXT REFERENCES project_sections(section_id) ON DELETE SET NULL');
 
@@ -713,7 +724,11 @@ export class ProjectStore {
     this.ensureColumn('codex_sessions', 'model', 'TEXT');
     this.ensureColumn('codex_sessions', 'reasoning_effort', 'TEXT');
     this.ensureColumn('codex_sessions', 'service_tier', 'TEXT');
-    this.ensureColumn('codex_sessions', 'sandbox_mode', "TEXT NOT NULL DEFAULT 'danger-full-access'");
+    this.ensureColumn('codex_sessions', 'sandbox_mode', "TEXT NOT NULL DEFAULT 'workspace-write'");
+    const codexPermissionMigration = !(this.db.prepare('PRAGMA table_info(codex_sessions)').all() as Row[]).some(col => col.name === 'permission_confirmation_required');
+    this.ensureColumn('codex_sessions', 'permission_confirmation_required', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('codex_sessions', 'permission_pending', 'INTEGER NOT NULL DEFAULT 0');
+    if (codexPermissionMigration) this.db.exec("UPDATE codex_sessions SET permission_confirmation_required = 1 WHERE sandbox_mode = 'danger-full-access'");
     // 구버전 DB 호환을 위해 열은 유지하되 읽거나 요청에 사용하지 않는다.
     this.ensureColumn('codex_sessions', 'custom_instructions', "TEXT NOT NULL DEFAULT ''");
 
@@ -721,7 +736,11 @@ export class ProjectStore {
     this.ensureColumn('workers', 'engine_sessions_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('workers', 'model', 'TEXT');
     this.ensureColumn('workers', 'reasoning_effort', 'TEXT');
-    this.ensureColumn('workers', 'permission_mode', "TEXT NOT NULL DEFAULT 'always-proceed'");
+    this.ensureColumn('workers', 'permission_mode', "TEXT NOT NULL DEFAULT 'read-only'");
+    const workerPermissionMigration = !(this.db.prepare('PRAGMA table_info(workers)').all() as Row[]).some(col => col.name === 'permission_confirmation_required');
+    this.ensureColumn('workers', 'permission_confirmation_required', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('workers', 'permission_pending', 'INTEGER NOT NULL DEFAULT 0');
+    if (workerPermissionMigration) this.db.exec("UPDATE workers SET permission_confirmation_required = 1 WHERE permission_mode = 'always-proceed'");
 
     this.ensureColumn('requests', 'mode', "TEXT NOT NULL DEFAULT 'codex'");
     this.ensureColumn('requests', 'target_worker_id', 'TEXT');
@@ -792,13 +811,13 @@ export class ProjectStore {
       `).run(projectId, input.name, input.rootPath, input.gitCommonDirKey, input.gitCommonDir, input.hcomDir, now, now);
 
       this.db.prepare(`
-        INSERT INTO codex_sessions (project_id, cwd, thread_id, hcom_name, status, last_error, updated_at)
-        VALUES (?, ?, NULL, NULL, 'stopped', NULL, ?)
+        INSERT INTO codex_sessions (project_id, cwd, thread_id, hcom_name, sandbox_mode, status, last_error, updated_at)
+        VALUES (?, ?, NULL, NULL, 'workspace-write', 'stopped', NULL, ?)
       `).run(projectId, input.rootPath, now);
 
       this.db.prepare(`
-        INSERT INTO workers (worker_id, project_id, request_key, name, is_default, cwd, hcom_name, conversation_id, status, last_error, created_at, updated_at)
-        VALUES (?, ?, NULL, ?, 1, ?, NULL, NULL, 'stopped', NULL, ?, ?)
+        INSERT INTO workers (worker_id, project_id, request_key, name, is_default, cwd, hcom_name, conversation_id, permission_mode, status, last_error, created_at, updated_at)
+        VALUES (?, ?, NULL, ?, 1, ?, NULL, NULL, 'read-only', 'stopped', NULL, ?, ?)
       `).run(workerId, projectId, workerName, input.rootPath, now, now);
 
       this.db.prepare(`
@@ -1089,6 +1108,7 @@ export class ProjectStore {
       reasoningEffort: string | null;
       serviceTier: string | null;
       sandboxMode: StoredCodexSandboxMode;
+      permissionPending: boolean;
       lastSeenRequestId: string | null;
       needsContextHandoff: boolean;
       outgoingLastSeenRequestId: string | null;
@@ -1172,6 +1192,8 @@ export class ProjectStore {
         reasoningEffort: nextEffort,
         serviceTier: nextServiceTier,
         sandboxMode: patch.sandboxMode !== undefined ? patch.sandboxMode : current.sandboxMode,
+        permissionConfirmationRequired: patch.sandboxMode !== undefined ? false : current.permissionConfirmationRequired,
+        permissionPending: patch.permissionPending ?? current.permissionPending,
         engineSessions,
         status: patch.status !== undefined ? patch.status : (engineChanged ? 'stopped' : current.status),
         lastError: patch.lastError !== undefined ? patch.lastError : (engineChanged ? null : current.lastError),
@@ -1179,7 +1201,7 @@ export class ProjectStore {
       };
       this.db.prepare(`
         UPDATE codex_sessions
-        SET cwd = ?, ai_engine = ?, thread_id = ?, hcom_name = ?, model = ?, reasoning_effort = ?, service_tier = ?, sandbox_mode = ?, engine_sessions_json = ?, status = ?, last_error = ?, updated_at = ?
+        SET cwd = ?, ai_engine = ?, thread_id = ?, hcom_name = ?, model = ?, reasoning_effort = ?, service_tier = ?, sandbox_mode = ?, permission_confirmation_required = ?, permission_pending = ?, engine_sessions_json = ?, status = ?, last_error = ?, updated_at = ?
         WHERE project_id = ?
       `).run(
         next.cwd,
@@ -1190,6 +1212,8 @@ export class ProjectStore {
         next.reasoningEffort,
         next.serviceTier,
         next.sandboxMode,
+        next.permissionConfirmationRequired ? 1 : 0,
+        next.permissionPending ? 1 : 0,
         JSON.stringify(next.engineSessions),
         next.status,
         next.lastError,
@@ -1269,7 +1293,7 @@ export class ProjectStore {
         aiEngine,
         input.model ?? null,
         input.reasoningEffort ?? null,
-        input.permissionMode ?? 'always-proceed',
+        input.permissionMode ?? 'read-only',
         initialEngineSessions,
         now,
         now,
@@ -1290,6 +1314,7 @@ export class ProjectStore {
       model: string | null;
       reasoningEffort: string | null;
       permissionMode: WorkerPermissionMode;
+      permissionPending: boolean;
       status: WorkerSessionStatus;
       lastError: string | null;
     }>,
@@ -1353,6 +1378,8 @@ export class ProjectStore {
         model: nextModel,
         reasoningEffort: nextEffort,
         permissionMode: patch.permissionMode !== undefined ? patch.permissionMode : current.permissionMode,
+        permissionConfirmationRequired: patch.permissionMode !== undefined ? false : current.permissionConfirmationRequired,
+        permissionPending: patch.permissionPending ?? current.permissionPending,
         engineSessions,
         status: patch.status !== undefined ? patch.status : (engineChanged ? 'stopped' : current.status),
         lastError: patch.lastError !== undefined ? patch.lastError : (engineChanged ? null : current.lastError),
@@ -1360,7 +1387,7 @@ export class ProjectStore {
       };
       this.db.prepare(`
         UPDATE workers
-        SET name = ?, cwd = ?, ai_engine = ?, hcom_name = ?, conversation_id = ?, model = ?, reasoning_effort = ?, permission_mode = ?, engine_sessions_json = ?, status = ?, last_error = ?, updated_at = ?
+        SET name = ?, cwd = ?, ai_engine = ?, hcom_name = ?, conversation_id = ?, model = ?, reasoning_effort = ?, permission_mode = ?, permission_confirmation_required = ?, permission_pending = ?, engine_sessions_json = ?, status = ?, last_error = ?, updated_at = ?
         WHERE project_id = ? AND worker_id = ?
       `).run(
         next.name,
@@ -1371,6 +1398,8 @@ export class ProjectStore {
         next.model,
         next.reasoningEffort,
         next.permissionMode,
+        next.permissionConfirmationRequired ? 1 : 0,
+        next.permissionPending ? 1 : 0,
         JSON.stringify(next.engineSessions),
         next.status,
         next.lastError,
@@ -1378,9 +1407,6 @@ export class ProjectStore {
         projectId,
         workerId,
       );
-      for (const state of [current.engineSessions.codex, next.engineSessions.codex]) {
-        if (state?.conversationId) this.linkCodexThread(projectId, state.conversationId, true);
-      }
       return next;
     });
   }
@@ -1830,7 +1856,7 @@ export class ProjectStore {
   }
 
   linkCodexThread(projectId: string, threadId: string, owned: boolean): void {
-    this.db.prepare('INSERT INTO codex_thread_links(project_id, thread_id, owned) VALUES (?, ?, ?) ON CONFLICT(project_id, thread_id) DO UPDATE SET owned = MIN(codex_thread_links.owned, excluded.owned)').run(projectId, threadId, owned ? 1 : 0);
+    this.db.prepare('INSERT INTO codex_thread_links(project_id, thread_id, owned, ownership_version) VALUES (?, ?, ?, 1) ON CONFLICT(project_id, thread_id) DO UPDATE SET owned = MIN(codex_thread_links.owned, excluded.owned), ownership_version = 1').run(projectId, threadId, owned ? 1 : 0);
   }
 
   importCodexMessages(projectId: string, threadId: string, messages: readonly { turnId: string; prompt: string; answer: string; status: RequestStatus; createdAt: string; updatedAt: string }[]): number {
@@ -1847,8 +1873,8 @@ export class ProjectStore {
   }
 
   listCodexThreadLinks(projectId: string): Array<{ threadId: string; owned: boolean }> {
-    return (this.db.prepare('SELECT thread_id, owned FROM codex_thread_links WHERE project_id = ?').all(projectId) as Row[])
-      .map(row => ({ threadId: asString(row.thread_id), owned: row.owned === 1 }));
+    return (this.db.prepare('SELECT thread_id, owned, ownership_version FROM codex_thread_links WHERE project_id = ?').all(projectId) as Row[])
+      .map(row => ({ threadId: asString(row.thread_id), owned: row.owned === 1 && row.ownership_version === 1 }));
   }
 
   close(): void {

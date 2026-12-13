@@ -22,7 +22,7 @@ function fileSize(bytes: number): string {
 
 export function attachmentUrl(config: { baseUrl: string; token: string }, projectId: string, attachment: ChatAttachment, thumbnail = false): string {
   const suffix = thumbnail && attachment.kind === 'video' ? '/frames/0' : '/content';
-  return config.baseUrl + '/api/projects/' + encodeURIComponent(projectId) + '/attachments/' + attachment.id + suffix + '?token=' + encodeURIComponent(config.token);
+  return config.baseUrl + '/api/projects/' + encodeURIComponent(projectId) + '/attachments/' + attachment.id + suffix;
 }
 
 let previewDialog: HTMLDialogElement | null = null;

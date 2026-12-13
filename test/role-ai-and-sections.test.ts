@@ -126,7 +126,7 @@ function makeMultiEngineHcom(scope: ProjectScope): {
   return { client, launchedEngines, resumedSessions };
 }
 
-test('연속 요청의 인계는 한 번만 전송하고 재연결에서도 기존 본 대화 세션을 재개한다', async () => {
+test('미동의 이력은 인계하지 않고 재연결에서도 기존 본 대화 세션을 재개한다', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hcom-main-continuity-'));
   const folder = join(root, 'project'); mkdirSync(folder);
   const texts: string[] = [], resumed: string[] = [];
@@ -158,7 +158,7 @@ test('연속 요청의 인계는 한 번만 전송하고 재연결에서도 기�
     await ready;
     release();
     await Promise.all([first, second]);
-    assert.equal((texts[1]!.match(/\[이전 AI 세션 맥락 인계\]/g) ?? []).length, 1);
+    assert.equal(texts[1], 'first queued');
     assert.equal(texts[2], 'second queued');
     await manager.detachProject(id);
     await manager.submitRequest(id, 'after-reconnect', 'continue');
@@ -282,17 +282,16 @@ test('역할별 AI 전환 시 프로젝트별 독립 설정·세션 ID 보존/�
     assert.ok(aCodexThread?.startsWith('codex-thread-'));
     assert.ok(bAgyConv?.startsWith('agy-conv-real-'));
 
-    // Project A: switch orchestrator codex -> agy -> run -> back to codex => resumes SAME codex thread ID + hands off delta context!
+    // AI를 왕복해도 각 공급자의 기존 세션만 재개하고 다른 공급자 대화는 전달하지 않는다.
     await manager.switchOrchestratorEngine(pidA, 'agy');
     const reqA2 = await manager.submitRequest(pidA, 'req-a2', 'agy turn on A');
     assert.match(reqA2.finalText ?? '', /^\[Antigravity\]/);
-    assert.match(reqA2.finalText ?? '', /\[이전 AI 세션 맥락 인계\]/);
-    assert.match(reqA2.finalText ?? '', /hello A/);
-    assert.match(reqA2.finalText ?? '', /\[현재 사용자 요청\]\nagy turn on A/);
+    assert.equal(reqA2.finalText, '[Antigravity] agy turn on A');
+    assert.doesNotMatch(reqA2.finalText ?? '', /hello A|이전 AI 세션 맥락 인계/);
     const aAgyConv = manager.getProjectSnapshot(pidA).codex.threadId;
     assert.ok(aAgyConv?.startsWith('agy-conv-real-'));
 
-    // Second consecutive turn on agy must NOT repeat context handoff
+    // 같은 AI의 연속 요청에도 앱의 이력 인계 프롬프트가 붙지 않는다.
     const reqA2b = await manager.submitRequest(pidA, 'req-a2b', 'agy second turn');
     assert.equal(reqA2b.finalText, '[Antigravity] agy second turn');
 
@@ -300,18 +299,17 @@ test('역할별 AI 전환 시 프로젝트별 독립 설정·세션 ID 보존/�
     assert.equal(manager.getProjectSnapshot(pidA).codex.threadId, aCodexThread);
     const reqA3 = await manager.submitRequest(pidA, 'req-a3', 'back to codex');
     assert.ok(codexResumedIds.includes(aCodexThread!));
-    // Returning to codex receives ONLY delta turns from agy (turn (1) starts at agy turn on A, not hello A)
-    assert.match(reqA3.finalText ?? '', /\[이전 AI 세션 맥락 인계\]/);
-    assert.match(reqA3.finalText ?? '', /\(1\) 사용자: agy turn on A/);
-    assert.match(reqA3.finalText ?? '', /\(2\) 사용자: agy second turn/);
+    // Codex로 돌아가도 Antigravity의 대화 내용이 추가되지 않는다.
+    assert.equal(reqA3.finalText, '[Codex] back to codex');
+    assert.doesNotMatch(reqA3.finalText ?? '', /agy turn on A|agy second turn|이전 AI 세션 맥락 인계/);
 
-    // Switch back to agy on A => resumes SAME agy conversation ID + receives delta from req-a3!
+    // Antigravity 재방문 시 저장된 ID를 재개하며 Codex 대화는 전달하지 않는다.
     await manager.switchOrchestratorEngine(pidA, 'agy');
     assert.equal(manager.getProjectSnapshot(pidA).codex.threadId, aAgyConv);
     const reqA4 = await manager.submitRequest(pidA, 'req-a4', 'back to agy');
     assert.ok(agyResumedIds.includes(aAgyConv!));
-    assert.match(reqA4.finalText ?? '', /\[이전 AI 세션 맥락 인계\]/);
-    assert.match(reqA4.finalText ?? '', /back to codex/);
+    assert.equal(reqA4.finalText, '[Antigravity] back to agy');
+    assert.doesNotMatch(reqA4.finalText ?? '', /back to codex|이전 AI 세션 맥락 인계/);
 
     // Worker AI switching & same-session resume on switch-back (agy -> codex -> agy)
     const startedWA = await manager.startWorker(pidA, wA);

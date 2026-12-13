@@ -1,3 +1,4 @@
+import { sessionEnvironment } from '../session-env.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { CliDiagnostics } from './diagnostics.ts';
@@ -107,7 +108,7 @@ export async function runDefaultCliUpdate(
       const { stdout, stderr } = await execFileAsync(bin, ['update'], {
         encoding: 'utf8',
         timeout: 90_000,
-        windowsHide: true,
+        windowsHide: true, env: sessionEnvironment(process.env),
       });
       const out = `${stdout}\n${stderr}`.trim();
       return { ok: true, output: out.slice(-2000), message: 'hcom CLI 업데이트를 완료했습니다.' };
@@ -124,7 +125,7 @@ export async function runDefaultCliUpdate(
       const { stdout, stderr } = await execFileAsync(bin, ['update'], {
         encoding: 'utf8',
         timeout: 120_000,
-        windowsHide: true,
+        windowsHide: true, env: sessionEnvironment(process.env),
       });
       const out = `${stdout}\n${stderr}`.trim();
       return { ok: true, output: out.slice(-2000), message: 'Codex CLI 업데이트를 완료했습니다.' };
@@ -137,7 +138,7 @@ export async function runDefaultCliUpdate(
           const { stdout, stderr } = await execFileAsync(npmBin, ['install', '-g', '@openai/codex@latest'], {
             encoding: 'utf8',
             timeout: 120_000,
-            windowsHide: true,
+            windowsHide: true, env: sessionEnvironment(process.env),
           });
           const out = `${stdout}\n${stderr}`.trim();
           return { ok: true, output: out.slice(-2000), message: 'Codex CLI 업데이트를 완료했습니다.' };
@@ -156,7 +157,7 @@ export async function runDefaultCliUpdate(
     const { stdout, stderr } = await execFileAsync(agyBin, ['update'], {
       encoding: 'utf8',
       timeout: 120_000,
-      windowsHide: true,
+      windowsHide: true, env: sessionEnvironment(process.env),
     });
     const out = `${stdout}\n${stderr}`.trim();
     const alreadyLatest = /already on the latest|up to date/i.test(out);

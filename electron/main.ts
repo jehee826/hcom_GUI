@@ -62,7 +62,7 @@ function resolveCodexSandbox(): CodexSandboxMode {
   if (raw === 'read-only' || raw === 'workspace-write' || raw === 'danger-full-access') {
     return raw;
   }
-  return 'danger-full-access';
+  return 'workspace-write';
 }
 
 function showMainWindow(): void {

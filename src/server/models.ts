@@ -1,3 +1,4 @@
+import { sessionEnvironment } from '../session-env.ts';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { promisify } from 'node:util';
@@ -119,7 +120,7 @@ async function fetchAgyModels(): Promise<{ models: ModelOption[]; live: boolean 
     const { stdout } = await execFileAsync(bin, ['models'], {
       encoding: 'utf8',
       timeout: 25_000,
-      windowsHide: true,
+      windowsHide: true, env: sessionEnvironment(process.env),
     });
     const parsed = parseAgyModelsOutput(stdout);
     return parsed.length > 0

@@ -1,3 +1,4 @@
+import { sessionEnvironment } from '../session-env.ts';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, win32 } from 'node:path';
@@ -48,7 +49,7 @@ function runGit(cwd: string, args: string[]): string {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
+    windowsHide: true, env: sessionEnvironment(process.env),
     timeout: 15_000,
     maxBuffer: 10 * 1024 * 1024,
   }).trim();
@@ -58,7 +59,7 @@ async function runGitAsync(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', ['-c', 'core.quotepath=false', ...args], {
     cwd,
     encoding: 'utf8',
-    windowsHide: true,
+    windowsHide: true, env: sessionEnvironment(process.env),
     timeout: 15_000,
     maxBuffer: 10 * 1024 * 1024,
   });

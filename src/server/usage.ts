@@ -1,4 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
+import { sessionEnvironment } from '../session-env.ts';
+import type { UsageAccess } from './usage-settings.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -171,7 +173,7 @@ async function fetchCodexRateLimitsLive(codexCommand?: string, timeoutMs = 8000)
 
   return new Promise(resolve => {
     let settled = false;
-    const child = spawn(bin, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(bin, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: sessionEnvironment(process.env, undefined, 'codex') });
     const rl = createInterface({ input: child.stdout });
     let nextId = 1;
     const pending = new Map<number, (msg: Record<string, unknown>) => void>();
@@ -336,6 +338,7 @@ async function probeAgyProvider(): Promise<ProviderUsageSnapshot | null> {
 
   try {
     const { stdout } = await execFileAsync(bin, ['--output-format', 'json', '--print', '/usage'], {
+      env: sessionEnvironment(process.env, undefined, 'agy'),
       encoding: 'utf8',
       timeout: 10_000,
       windowsHide: true,
@@ -472,19 +475,26 @@ export function buildProvidersFromCodexSnapshot(codex: CodexRateLimitsSnapshot):
 export function createUsageLoader(
   codexCommand?: string,
   ttlMs = 120_000,
+  access: () => UsageAccess = () => ({ claude: false, gemini: false }),
+  probes: { codex?: () => Promise<CodexRateLimitsSnapshot>; agy?: () => Promise<ProviderUsageSnapshot | null>; claude?: () => Promise<ProviderUsageSnapshot | null>; gemini?: () => Promise<ProviderUsageSnapshot | null> } = {},
 ): (refresh?: boolean) => Promise<LoadedUsageData> {
-  let cache: { data: LoadedUsageData; expiresAt: number } | undefined;
+  let cache: { data: LoadedUsageData; expiresAt: number; accessKey: string } | undefined;
   let inflight: Promise<LoadedUsageData> | undefined;
+  let inflightAccess: string | undefined;
 
-  return async (refresh = false): Promise<LoadedUsageData> => {
-    if (!refresh && cache && Date.now() < cache.expiresAt) return cache.data;
+  return async function load(refresh = false): Promise<LoadedUsageData> {
+    const enabled = access();
+    const accessKey = JSON.stringify(enabled);
+    if (inflight && inflightAccess !== accessKey) { await inflight; return load(refresh); }
+    if (!refresh && cache && cache.accessKey === accessKey && Date.now() < cache.expiresAt) return cache.data;
     if (!inflight) {
+      inflightAccess = accessKey;
       inflight = (async () => {
         const [codex, agy, claude, gemini] = await Promise.all([
-          fetchCodexRateLimitsLive(codexCommand),
-          probeAgyProvider(),
-          probeClaudeProvider(),
-          probeGeminiCliProvider(),
+          probes.codex ? probes.codex() : fetchCodexRateLimitsLive(codexCommand),
+          probes.agy ? probes.agy() : probeAgyProvider(),
+          enabled.claude ? (probes.claude ?? probeClaudeProvider)() : Promise.resolve(null),
+          enabled.gemini ? (probes.gemini ?? probeGeminiCliProvider)() : Promise.resolve(null),
         ]);
         const providers: ProviderUsageSnapshot[] = [];
         if (codex.available) {
@@ -496,10 +506,10 @@ export function createUsageLoader(
         return { codex, providers };
       })()
         .then(data => {
-          cache = { data, expiresAt: Date.now() + ttlMs };
+          cache = { data, expiresAt: Date.now() + ttlMs, accessKey };
           return data;
         })
-        .finally(() => { inflight = undefined; });
+        .finally(() => { inflight = undefined; inflightAccess = undefined; });
     }
     return inflight;
   };
