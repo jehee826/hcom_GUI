@@ -76,6 +76,8 @@ interface ProjectRecord {
 }
 
 interface CodexRecord {
+  permissionConfirmationRequired?: boolean;
+  permissionPending?: boolean;
   projectId: string;
   cwd: string;
   aiEngine?: AiEngine;
@@ -91,6 +93,8 @@ interface CodexRecord {
 }
 
 interface WorkerRecord {
+  permissionConfirmationRequired?: boolean;
+  permissionPending?: boolean;
   workerId: string;
   projectId: string;
   name: string;
@@ -356,14 +360,20 @@ const CODEX_PERMISSION_OPTIONS: OptionChoice[] = [
 ];
 
 const WORKER_PERMISSION_OPTIONS: OptionChoice[] = [
-  { value: 'always-proceed', title: '자동 진행', subtitle: '등록 폴더 신뢰 · 승인 프롬프트 자동 통과 (권장)' },
-  { value: 'ask', title: '매번 승인', subtitle: '명령 실행 시 앱에서 승인/거절 확인' },
+  { value: 'always-proceed', title: '전체 허용', subtitle: '전체 접근 · 승인 생략' },
+  { value: 'ask', title: '묻기', subtitle: '필요 시 승인 요청 · 작업 폴더 쓰기' },
   { value: 'read-only', title: '읽기 전용', subtitle: '계획·분석 전용 (파일 수정 제한)' },
 ];
 
+function workerPermissionOptions(engine: AiEngine): OptionChoice[] {
+  return WORKER_PERMISSION_OPTIONS.map(option => engine === 'agy' && option.value === 'ask'
+    ? { ...option, title: t('묻기 (Antigravity 미지원)'), subtitle: t('실제 승인 연동이 검증되지 않은 실행은 차단합니다.') }
+    : { ...option, title: t(option.title), subtitle: option.subtitle ? t(option.subtitle) : undefined });
+}
+
 const PERMISSION_SHORT_LABELS: Record<string, string> = {
-  'always-proceed': '자동진행',
-  ask: '매번승인',
+  'always-proceed': '전체 허용',
+  ask: '묻기',
   'read-only': '읽기전용',
 };
 
@@ -460,6 +470,8 @@ const state = {
   config: { baseUrl: window.location.origin, token: '', version: '1.0.0', dataDir: '' } as BridgeConfig,
   themeMode: loadSavedThemeMode(),
   languageSaving: false,
+  usageAccess: { claude: false, gemini: false },
+  usageAccessSaving: false,
   projects: [] as ProjectSnapshot[],
   sections: [] as ProjectSectionRecord[],
   projectSearch: '',
@@ -510,7 +522,7 @@ const state = {
     aiEngine: 'agy' as AiEngine,
     model: null as string | null,
     effort: null as string | null,
-    permissionMode: 'always-proceed' as WorkerRecord['permissionMode'],
+    permissionMode: 'read-only' as WorkerRecord['permissionMode'],
   },
   sectionModal: {
     mode: 'create' as 'create' | 'rename',
@@ -2472,7 +2484,9 @@ function renderHeaderAndComposer(): void {
 
   permBtn.disabled = false;
   permBtn.title = t('{engine} 권한 범위', { engine: orchName });
-  el<HTMLSpanElement>('codexPermPickerLabel').textContent = t(CODEX_SANDBOX_LABELS[codex.sandboxMode] ?? codex.sandboxMode);
+  const permissionLabel = orchEngine === 'agy' && codex.sandboxMode === 'workspace-write'
+    ? t('파일 수정 허용') : t(CODEX_SANDBOX_LABELS[codex.sandboxMode] ?? codex.sandboxMode);
+  el<HTMLSpanElement>('codexPermPickerLabel').textContent = `${permissionLabel}${codex.permissionPending ? ` · ${t('적용 대기')}` : codex.permissionConfirmationRequired ? ` · ${t('권한 확인 필요')}` : ''}`;
 
   modelBtn.disabled = false;
   modelBtn.title = t('{engine} 모델 및 추론 강도', { engine: orchName });
@@ -4438,7 +4452,7 @@ function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLEl
     openOptionPopover({
       anchor: permBadge,
       title: t('워커 권한 수준'),
-      options: WORKER_PERMISSION_OPTIONS.map(o => ({ ...o, title: t(o.title), subtitle: o.subtitle ? t(o.subtitle) : undefined })),
+      options: workerPermissionOptions(getWorkerEngine(current)),
       currentValue: current.permissionMode,
       preferAbove: false,
       onSelect: nextPerm => {
@@ -4447,7 +4461,7 @@ function buildWorkerCardElement(projectId: string, worker: WorkerRecord): HTMLEl
           model: latest.model,
           reasoningEffort: latest.reasoningEffort,
           permissionMode: nextPerm as WorkerRecord['permissionMode'],
-        });
+        }, true);
       },
     });
   });
@@ -4497,7 +4511,9 @@ function patchWorkerCardElement(
   if (modelBtn && modelBtn.textContent !== modelLabelText) modelBtn.textContent = modelLabelText;
 
   const permBadge = card.querySelector<HTMLElement>('[data-role="worker-perm-badge"]');
-  const permBadgeText = `${permShort} ▾`;
+  const permState = worker.permissionPending ? t('적용 대기') : worker.permissionConfirmationRequired ? t('권한 확인 필요')
+    : worker.aiEngine === 'agy' && worker.permissionMode === 'ask' ? t('묻기 (미지원)') : permShort;
+  const permBadgeText = `${permState} ▾`;
   if (permBadge && permBadge.textContent !== permBadgeText) permBadge.textContent = permBadgeText;
 
   const liveLine = card.querySelector<HTMLElement>(`[data-worker-live-slot="${CSS.escape(worker.workerId)}"]`);
@@ -5210,7 +5226,7 @@ function connectGlobalSse(): void {
     state.globalEventSource.close();
     state.globalEventSource = null;
   }
-  const url = `${state.config.baseUrl}/api/events?token=${encodeURIComponent(state.config.token)}`;
+  const url = `${state.config.baseUrl}/api/events`;
   const source = new EventSource(url);
   state.globalEventSource = source;
   let globalDisconnected = false;
@@ -5264,7 +5280,7 @@ function connectGlobalSse(): void {
 
 function connectSse(projectId: string, afterSeq: number): void {
   closeSse();
-  const url = `${state.config.baseUrl}/api/projects/${encodeURIComponent(projectId)}/events?token=${encodeURIComponent(state.config.token)}&afterSeq=${afterSeq}`;
+  const url = `${state.config.baseUrl}/api/projects/${encodeURIComponent(projectId)}/events?afterSeq=${afterSeq}`;
   const source = new EventSource(url);
   state.eventSource = source;
   let sseDisconnected = false;
@@ -6600,7 +6616,39 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   }
   cliGroup.appendChild(cliCard);
 
-  return [themeGroup, langGroup, cliGroup];
+  const accessGroup = document.createElement('div');
+  accessGroup.className = 'settings-group';
+  const accessTitle = document.createElement('div');
+  accessTitle.className = 'settings-group-title';
+  accessTitle.textContent = t('로컬 인증 파일 사용 동의');
+  accessGroup.appendChild(accessTitle);
+  const accessCard = document.createElement('div');
+  accessCard.className = 'settings-card';
+  const accessHint = document.createElement('div');
+  accessHint.className = 'settings-hint';
+  accessHint.textContent = t('기본 OFF입니다. Claude는 로컬 토큰으로 공식 사용량 API를 조회하며, Gemini는 로컬 로그인 여부만 확인합니다.');
+  accessCard.appendChild(accessHint);
+  for (const provider of ['claude', 'gemini'] as const) {
+    const row = document.createElement('label');
+    row.className = 'settings-row';
+    const text = document.createElement('span'); text.textContent = provider === 'claude' ? 'Claude' : 'Gemini';
+    const checkbox = document.createElement('input'); checkbox.type = 'checkbox';
+    checkbox.checked = state.usageAccess[provider]; checkbox.disabled = state.usageAccessSaving;
+    checkbox.dataset.usageAccess = provider;
+    checkbox.addEventListener('change', async () => {
+      const next = { ...state.usageAccess, [provider]: checkbox.checked };
+      state.usageAccessSaving = true; renderSettingsModal();
+      try {
+        await api('/api/usage/access', { method: 'PATCH', body: JSON.stringify(next) });
+        state.usageAccess = next;
+        await loadUsage(true);
+      } catch { showNotice(t('사용량 조회 동의를 저장하지 못했습니다.'), true); }
+      finally { state.usageAccessSaving = false; renderSettingsModal(); }
+    });
+    row.append(text, checkbox); accessCard.appendChild(row);
+  }
+  accessGroup.appendChild(accessCard);
+  return [themeGroup, langGroup, accessGroup, cliGroup];
 }
 
 function buildAppUpdateSettingsGroup(): HTMLElement {
@@ -6689,6 +6737,19 @@ function renderSettingsModal(): void {
   orchNameWrap.append(orchNameTxt);
   orchHead.append(orchNameWrap);
   orchCard.appendChild(orchHead);
+  if (codex.permissionPending) {
+    const pending = document.createElement('div'); pending.className = 'settings-hint is-warn';
+    pending.textContent = t('권한 적용 대기 중입니다. 다음 실행 전에 세션을 재시작하며, 현재 작업 조정은 차단됩니다.');
+    orchCard.appendChild(pending);
+  }
+  if (codex.permissionConfirmationRequired) {
+    const warning = document.createElement('div'); warning.className = 'settings-hint is-warn';
+    warning.textContent = t('기존 전체 허용 권한의 확인이 필요합니다. 권한을 다시 선택한 뒤 실행하세요.');
+    const safe = document.createElement('button'); safe.type = 'button'; safe.className = 'btn btn-outline btn-xs';
+    safe.textContent = orchEngine === 'agy' ? t('파일 수정 허용으로 변경') : t('작업 폴더 쓰기로 변경');
+    safe.addEventListener('click', () => { void handleUpdateCodexSettings({ sandboxMode: 'workspace-write' }); });
+    orchCard.append(warning, safe);
+  }
 
   const orchAiRow = document.createElement('div');
   orchAiRow.className = 'settings-row';
@@ -6757,8 +6818,8 @@ function renderSettingsModal(): void {
     const hint = document.createElement('div');
     hint.className = 'settings-hint';
     hint.textContent = hasSavedOther
-      ? t('{engine}로 전환하면 저장된 세션을 이어서 사용하며, 그동안 다른 AI와 나눈 대화 맥락도 첫 메시지에 자동 인계됩니다.', { engine: engineLabel(otherEngine) })
-      : t('AI를 전환하면 첫 메시지 전송 시 직전 AI와의 대화 맥락이 자동 인계되며, 원래 AI로 돌아오면 기존 세션을 이어서 사용합니다.');
+      ? t('{engine}로 전환하면 해당 AI의 저장된 세션을 이어서 사용합니다. 다른 AI와 나눈 대화는 전송하지 않습니다.', { engine: engineLabel(otherEngine) })
+      : t('AI를 전환하면 새 메시지만 전달합니다. 원래 AI로 돌아오면 해당 AI의 기존 세션을 이어서 사용합니다.');
     orchCard.appendChild(hint);
   }
   for (const reason of orchReasons) {
@@ -6904,6 +6965,7 @@ async function handleUpdateWorkerSettings(
   projectId: string,
   workerId: string,
   payload: { model: string | null; reasoningEffort: string | null; permissionMode: WorkerRecord['permissionMode'] },
+  confirmPermission = false,
 ): Promise<void> {
   try {
     const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/settings`, {
@@ -6911,12 +6973,14 @@ async function handleUpdateWorkerSettings(
       body: JSON.stringify({
         model: payload.model,
         reasoningEffort: payload.reasoningEffort,
-        permissionMode: payload.permissionMode,
-        applyNow: false,
+        ...(confirmPermission || payload.permissionMode !== getCurrentWorkerRecord(projectId, workerId)?.permissionMode
+          ? { permissionMode: payload.permissionMode } : {}),
+        applyNow: true,
       }),
     });
     applyEventDelta(projectId, { worker: res.worker });
-    showNotice(t('워커 설정을 저장했습니다.'), false, 1500);
+    showNotice(res.worker.permissionPending ? t('권한 적용 대기 중입니다. 재시작 후 새 작업을 실행합니다.')
+      : res.worker.permissionConfirmationRequired ? t('기존 전체 허용 권한의 확인이 필요합니다. 권한을 다시 선택한 뒤 실행하세요.') : t('워커 설정을 저장했습니다.'), false, 2500);
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
@@ -7795,8 +7859,8 @@ function bindEvents(): void {
         : !cap.available
           ? (cap.reason ?? t('사용 불가'))
           : saved
-            ? t('저장된 세션 재개 + 맥락 자동 인계')
-            : t('새 세션 시작 + 직전 맥락 자동 인계');
+            ? t('해당 AI의 저장된 세션 재개')
+            : t('새 세션 시작 · 이전 대화 전송 안 함');
       return { value: engine, title: engineLabel(engine), subtitle };
     });
     openOptionPopover({
@@ -7821,7 +7885,9 @@ function bindEvents(): void {
     openOptionPopover({
       anchor: el<HTMLButtonElement>('codexPermPickerBtn'),
       title: t('{engine} 권한 범위', { engine: engineLabel(getOrchestratorEngine(codex)) }),
-      options: CODEX_PERMISSION_OPTIONS.map(o => ({ ...o, title: t(o.title), subtitle: o.subtitle ? t(o.subtitle) : undefined })),
+      options: CODEX_PERMISSION_OPTIONS.map(option => getOrchestratorEngine(codex) === 'agy' && option.value === 'workspace-write'
+        ? { ...option, title: t('파일 수정 허용'), subtitle: t('Antigravity accept-edits 모드 · Codex 작업 폴더 제한과 다릅니다.') }
+        : { ...option, title: t(option.title), subtitle: option.subtitle ? t(option.subtitle) : undefined }),
       currentValue: codex.sandboxMode,
       preferAbove: true,
       onSelect: val => {
@@ -7900,7 +7966,7 @@ function bindEvents(): void {
       aiEngine: 'agy',
       model: null,
       effort: null,
-      permissionMode: 'always-proceed',
+      permissionMode: 'read-only',
     };
     el<HTMLElement>('addWorkerProjectLabel').textContent = state.activeDetail.snapshot.project.name;
     el<HTMLInputElement>('addWorkerNameInput').value = '';
@@ -8017,7 +8083,7 @@ function bindEvents(): void {
     openOptionPopover({
       anchor: el<HTMLButtonElement>('addWorkerPermBtn'),
       title: t('워커 권한 수준'),
-      options: WORKER_PERMISSION_OPTIONS.map(o => ({ ...o, title: t(o.title), subtitle: o.subtitle ? t(o.subtitle) : undefined })),
+      options: workerPermissionOptions(state.addWorkerDraft.aiEngine),
       currentValue: state.addWorkerDraft.permissionMode,
       preferAbove: false,
       onSelect: val => {
@@ -8346,7 +8412,8 @@ async function bootstrap(): Promise<void> {
     state.config = await window.hcomGui.getConfig();
   } else {
     const params = new URLSearchParams(window.location.search);
-    state.config.token = params.get('token') ?? '';
+    state.config.token = new URLSearchParams(window.location.hash.slice(1)).get('token') ?? params.get('token') ?? window.prompt(t('웹 서버 인증 토큰을 입력하세요.')) ?? '';
+    history.replaceState(null, '', window.location.pathname);
     try {
       const health = await api<{ version?: string; dataDir?: string }>('/api/health');
       if (health.version) state.config.version = health.version;
@@ -8354,6 +8421,8 @@ async function bootstrap(): Promise<void> {
     } catch {}
   }
 
+  await api('/api/auth/session', { method: 'POST' });
+  try { state.usageAccess = await api<{ claude: boolean; gemini: boolean }>('/api/usage/access'); } catch {}
   try {
     const settings = await api<{ language: 'ko' | 'en' }>('/api/settings');
     if (settings.language === 'ko' || settings.language === 'en') setLanguage(settings.language);

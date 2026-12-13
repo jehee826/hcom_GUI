@@ -540,11 +540,11 @@ test('프로젝트 등록 폴더와 추가 worktree 경로를 워커 trustedWork
   try {
     const snap = manager.registerProject('C:\\repos\\a', { name: 'A' });
     await manager.startProject(snap.project.projectId);
-    assert.deepEqual(seenSandboxes, ['danger-full-access']);
+    assert.deepEqual(seenSandboxes, ['workspace-write']);
 
     const settingsPath = join(snap.project.hcomDir, 'agy-settings.json');
     const initialSettings = JSON.parse(readFileSync(settingsPath, 'utf8')) as { agentMode: string; trustedWorkspaces: string[] };
-    assert.equal(initialSettings.agentMode, '');
+    assert.equal(initialSettings.agentMode, 'plan');
     assert.deepEqual(initialSettings.trustedWorkspaces, ['C:\\repos\\a']);
 
     await manager.addWorker(snap.project.projectId, { name: 'WT 워커', requestKey: 'wt-trust-1', cwd: 'C:\\repos\\a-wt' });

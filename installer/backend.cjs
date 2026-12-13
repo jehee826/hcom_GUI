@@ -9,12 +9,17 @@ const path = require('node:path');
 const { promisify } = require('node:util');
 const exec = promisify(execFile);
 
+// 독립 설치 관리자의 보조 명령에는 AI·클라우드 자격증명을 상속하지 않는다.
+function commandEnvironment(extra = {}) {
+  const allowed = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|PROGRAMW6432|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|LANG|LC_[A-Z_]+|TZ|HTTPS?_PROXY|ALL_PROXY|NO_PROXY|SSL_CERT_FILE|SSL_CERT_DIR)$/i;
+  return { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => allowed.test(key))), ...extra };
+}
 async function command(file, args, options = {}) {
-  return exec(file, args, { windowsHide: true, maxBuffer: 4 * 1024 * 1024, ...options });
+  return exec(file, args, { windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: commandEnvironment(), ...options });
 }
 async function powershell(script, env = {}) {
   const source = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " + script;
-  return command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')], { env: { ...process.env, ...env } });
+  return command('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')], { env: commandEnvironment(env) });
 }
 async function exists(file) { return fs.stat(file).then(() => true, () => false); }
 function contains(parent, target) {
@@ -146,7 +151,7 @@ class Installer {
     if (!this.completedPath) throw new Error('설치가 완료된 후 실행할 수 있습니다.');
     const file = path.join(this.completedPath, this.config.executable);
     await new Promise((resolve, reject) => {
-      const child = spawn(file, [], { cwd: this.completedPath, detached: true, stdio: 'ignore', windowsHide: true });
+      const child = spawn(file, [], { cwd: this.completedPath, detached: true, stdio: 'ignore', windowsHide: true, env: commandEnvironment() });
       child.once('error', reject); child.once('spawn', () => { child.unref(); resolve(); });
     });
   }

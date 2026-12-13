@@ -51,7 +51,12 @@ test('첨부 HTTP 인증·프로젝트 격리·동영상 프레임·AI 전달·�
     const image = (await imageResponse.json()).attachment;
     const content = base + '/attachments/' + image.id + '/content';
     assert.equal((await fetch(content)).status, 401);
-    assert.deepEqual(Buffer.from(await (await fetch(content + '?token=attachment-token')).arrayBuffer()), png);
+    assert.equal((await fetch(content + '?token=attachment-token')).status, 401);
+    const auth = await fetch(server.baseUrl + '/api/auth/session', { method: 'POST', headers });
+    assert.equal(auth.status, 200);
+    const cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
+    assert.deepEqual(Buffer.from(await (await fetch(content, { headers: { cookie } })).arrayBuffer()), png);
+    assert.deepEqual(Buffer.from(await (await fetch(content, { headers })).arrayBuffer()), png);
     assert.equal((await fetch(server.baseUrl + '/api/projects/' + other + '/attachments/' + image.id + '/content', { headers })).status, 404);
 
     const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from('ftypisom00000000')]);

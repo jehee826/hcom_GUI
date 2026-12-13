@@ -50,7 +50,7 @@ function workerPassThroughArgs(options: {
     if (options.effort?.trim()) {
       args.push('-c', `model_reasoning_effort=${options.effort.trim()}`);
     }
-    if (options.permissionMode === 'read-only') {
+    if (options.permissionMode === undefined || options.permissionMode === 'read-only') {
       args.push('--sandbox', 'read-only', '-a', 'never');
     } else if (options.permissionMode === 'ask') {
       args.push('--sandbox', 'workspace-write', '-a', 'on-request');
@@ -135,7 +135,7 @@ export class HcomAdapter {
     if (!scope.projectId || !(isAbsolute(scope.cwd) || win32.isAbsolute(scope.cwd)) || !(isAbsolute(scope.hcomDir) || win32.isAbsolute(scope.hcomDir))) throw new Error('프로젝트와 절대 경로가 필요합니다');
     this.scope = Object.freeze({ ...scope });
     this.runner = runner;
-    this.env = sessionEnvironment(process.env, scope.hcomDir);
+    this.env = sessionEnvironment(process.env, scope.hcomDir, 'hcom');
   }
   private async command(args: string[], codexThreadId?: string): Promise<string> {
     const env = { ...this.env };
@@ -191,10 +191,10 @@ export class HcomAdapter {
     const norm = normalizeWorkerOptions(options);
     const toolArg = norm.engine === 'codex' ? 'codex' : 'agy';
     const dirArgs = norm.cwd && !samePath(norm.cwd, this.scope.cwd) ? ['--dir', norm.cwd] : [];
-    return this.startWorker([toolArg, '--headless', '--json', '--go', ...dirArgs, ...workerPassThroughArgs(norm)], undefined, norm.cwd);
+    return this.startWorker([toolArg, '--headless', '--json', '--go', ...dirArgs, ...workerPassThroughArgs(norm)], undefined, norm.cwd, norm.engine ?? 'agy');
   }
-  private async startWorker(args: string[], expectedName?: string, cwd?: string): Promise<WorkerLaunch> {
-    const result = await this.runner(args, { ...this.env }, cwd ?? this.scope.cwd);
+  private async startWorker(args: string[], expectedName?: string, cwd?: string, engine: HcomWorkerEngine = 'agy'): Promise<WorkerLaunch> {
+    const result = await this.runner(args, sessionEnvironment(process.env, this.scope.hcomDir, engine), cwd ?? this.scope.cwd);
     if (result.code !== 0 && result.code !== 2) {
       throw new Error(`hcom 워커 실행 실패 (${result.code}): ${result.stderr || result.stdout}`);
     }
@@ -335,7 +335,7 @@ export class HcomAdapter {
     const engine: HcomWorkerEngine = rawNorm.engine ?? (worker.tool === 'codex' ? 'codex' : 'agy');
     const norm = { ...rawNorm, engine };
     const dirArgs = norm.cwd && !samePath(norm.cwd, worker.directory) ? ['--dir', norm.cwd] : [];
-    return this.startWorker(['r', worker.name, '--headless', '--json', '--go', ...dirArgs, ...workerPassThroughArgs(norm)], worker.name, norm.cwd ?? worker.directory);
+    return this.startWorker(['r', worker.name, '--headless', '--json', '--go', ...dirArgs, ...workerPassThroughArgs(norm)], worker.name, norm.cwd ?? worker.directory, engine);
   }
   async verifyResumedWorker(worker: WorkerBinding, expectedCwd?: string): Promise<WorkerBinding> {
     const current = await this.probeWorker(worker.name, expectedCwd ?? worker.directory);
