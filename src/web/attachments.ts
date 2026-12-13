@@ -26,16 +26,34 @@ export function attachmentUrl(config: { baseUrl: string; token: string }, projec
 }
 
 const MAX_MEDIA_CACHE = 64;
-const mediaBlobCache = new Map<string, string>();
-const mediaInflight = new Map<string, Promise<string | null>>();
+const MAX_MEDIA_CACHE_BYTES = 64 * 1024 * 1024;
+const mediaBlobCache = new Map<string, { url: string; bytes: number }>();
+let mediaBlobCacheBytes = 0;
+const mediaInflight = new Map<string, Promise<{ url: string; transient: boolean } | null>>();
 
-async function loadAuthorizedMediaUrl(url: string, token: string): Promise<string | null> {
-  if (url.startsWith('blob:') || url.startsWith('data:')) return url;
+function evictMediaCache(incomingBytes: number): void {
+  while (
+    mediaBlobCache.size > 0
+    && (mediaBlobCache.size >= MAX_MEDIA_CACHE || mediaBlobCacheBytes + incomingBytes > MAX_MEDIA_CACHE_BYTES)
+  ) {
+    const oldestKey = mediaBlobCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = mediaBlobCache.get(oldestKey);
+    mediaBlobCache.delete(oldestKey);
+    if (oldest) {
+      mediaBlobCacheBytes = Math.max(0, mediaBlobCacheBytes - oldest.bytes);
+      URL.revokeObjectURL(oldest.url);
+    }
+  }
+}
+
+async function loadAuthorizedMediaUrl(url: string, token: string): Promise<{ url: string; transient: boolean } | null> {
+  if (url.startsWith('blob:') || url.startsWith('data:')) return { url, transient: false };
   const cached = mediaBlobCache.get(url);
   if (cached) {
     mediaBlobCache.delete(url);
     mediaBlobCache.set(url, cached);
-    return cached;
+    return { url: cached.url, transient: false };
   }
   const pending = mediaInflight.get(url);
   if (pending) return pending;
@@ -49,16 +67,13 @@ async function loadAuthorizedMediaUrl(url: string, token: string): Promise<strin
       if (!res.ok) return null;
       const blob = await res.blob();
       const objectUrl = URL.createObjectURL(blob);
-      if (mediaBlobCache.size >= MAX_MEDIA_CACHE) {
-        const oldestKey = mediaBlobCache.keys().next().value;
-        if (oldestKey) {
-          const oldestUrl = mediaBlobCache.get(oldestKey);
-          mediaBlobCache.delete(oldestKey);
-          if (oldestUrl) URL.revokeObjectURL(oldestUrl);
-        }
+      if (blob.size > MAX_MEDIA_CACHE_BYTES) {
+        return { url: objectUrl, transient: true };
       }
-      mediaBlobCache.set(url, objectUrl);
-      return objectUrl;
+      evictMediaCache(blob.size);
+      mediaBlobCache.set(url, { url: objectUrl, bytes: blob.size });
+      mediaBlobCacheBytes += blob.size;
+      return { url: objectUrl, transient: false };
     } catch {
       return null;
     } finally {
@@ -70,6 +85,7 @@ async function loadAuthorizedMediaUrl(url: string, token: string): Promise<strin
 }
 
 let previewDialog: HTMLDialogElement | null = null;
+let previewTransientUrl: string | null = null;
 function previewAttachment(url: string, name: string, kind: 'image' | 'video', token?: string): void {
   if (!previewDialog) {
     previewDialog = document.createElement('dialog');
@@ -78,8 +94,16 @@ function previewAttachment(url: string, name: string, kind: 'image' | 'video', t
     previewDialog.addEventListener('close', () => {
       previewDialog?.querySelector('video')?.pause();
       previewDialog?.replaceChildren();
+      if (previewTransientUrl) {
+        URL.revokeObjectURL(previewTransientUrl);
+        previewTransientUrl = null;
+      }
     });
     document.body.appendChild(previewDialog);
+  }
+  if (previewTransientUrl) {
+    URL.revokeObjectURL(previewTransientUrl);
+    previewTransientUrl = null;
   }
   const head = document.createElement('div');
   head.className = 'attachment-preview-head';
@@ -94,7 +118,13 @@ function previewAttachment(url: string, name: string, kind: 'image' | 'video', t
     media.src = url;
   } else {
     void loadAuthorizedMediaUrl(url, token).then(resolved => {
-      if (resolved && media.isConnected) media.src = resolved;
+      if (!resolved) return;
+      if (media.isConnected) {
+        media.src = resolved.url;
+        if (resolved.transient) previewTransientUrl = resolved.url;
+      } else if (resolved.transient) {
+        URL.revokeObjectURL(resolved.url);
+      }
     });
   }
   if (media instanceof HTMLVideoElement) { media.controls = true; media.preload = 'metadata'; }
@@ -114,7 +144,12 @@ export function renderMessageAttachments(records: readonly ChatAttachment[], con
     const image = document.createElement('img');
     const thumbUrl = attachmentUrl(config, projectId, record, true);
     void loadAuthorizedMediaUrl(thumbUrl, config.token).then(resolved => {
-      if (resolved) image.src = resolved;
+      if (!resolved) return;
+      if (resolved.transient) {
+        image.addEventListener('load', () => { URL.revokeObjectURL(resolved.url); }, { once: true });
+        image.addEventListener('error', () => { URL.revokeObjectURL(resolved.url); }, { once: true });
+      }
+      image.src = resolved.url;
     });
     image.alt = record.name; image.loading = 'lazy';
     const name = document.createElement('strong');

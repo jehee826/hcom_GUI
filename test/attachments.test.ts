@@ -113,13 +113,32 @@ test('첨부 스트림 용량 초과 시 임시 파일을 정리한다', async (
 test('프로젝트 누적 첨부 저장 용량 한도와 업로드 빈도 제한(429)이 동작한다', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hcom-attachment-quota-'));
   try {
-    // 1. 프로젝트 누적 용량 한도 초과 시 413 거부
-    const smallQuotaStore = new AttachmentStore(root, png.length + 120);
-    await smallQuotaStore.upload('proj-quota', 'first.png', 'image/png', Readable.from([png]));
-    await assert.rejects(
-      () => smallQuotaStore.upload('proj-quota', 'second.png', 'image/png', Readable.from([png])),
-      (err: unknown) => err instanceof Error && 'statusCode' in err && (err as { statusCode: number }).statusCode === 413,
-    );
+    // 1. 프로젝트 누적 용량 한도 초과 시 413 거부 + 동시 업로드 경합에서도 상한 초과 및 예약 누수 없음
+    const singleBudget = png.length + 180;
+    const smallQuotaStore = new AttachmentStore(root, singleBudget);
+    const makeSlowPng = () => Readable.from((async function* () {
+      yield png.subarray(0, 20);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      yield png.subarray(20);
+    })());
+    const concurrent = await Promise.allSettled([
+      smallQuotaStore.upload('proj-quota', 'a.png', 'image/png', makeSlowPng()),
+      smallQuotaStore.upload('proj-quota', 'b.png', 'image/png', makeSlowPng()),
+      smallQuotaStore.upload('proj-quota', 'c.png', 'image/png', makeSlowPng()),
+    ]);
+    const okCount = concurrent.filter(r => r.status === 'fulfilled').length;
+    const err413Count = concurrent.filter(
+      r => r.status === 'rejected' && r.reason instanceof Error && 'statusCode' in r.reason && (r.reason as { statusCode: number }).statusCode === 413,
+    ).length;
+    assert.equal(okCount, 1);
+    assert.equal(err413Count, 2);
+    assert.ok(await smallQuotaStore.projectUsageBytes('proj-quota') <= singleBudget);
+    // 실패한 업로드는 예약을 반환해 다른 프로젝트/후속 정상 업로드를 막지 않는다
+    const rollbackStore = new AttachmentStore(root, singleBudget);
+    await assert.rejects(() => rollbackStore.upload('proj-rollback', 'bad.png', 'image/png', Readable.from([Buffer.from('not-a-png')])), /일치하지 않습니다/);
+    assert.equal(await rollbackStore.projectUsageBytes('proj-rollback'), 0);
+    const afterFailure = await rollbackStore.upload('proj-rollback', 'ok.png', 'image/png', Readable.from([png]));
+    assert.equal(afterFailure.size, png.length);
 
     // 2. 업로드 빈도 제한 초과 시 429 거부
     const dataDir = join(root, 'srv-data');
