@@ -1,10 +1,29 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chatTimeline, hasCompletedAnswer } from '../src/web/chat-display.ts';
+import { chatTimeline, hasCompletedAnswer, queuedRequestIds } from '../src/web/chat-display.ts';
 import { usageLimit, structuredUsageLimit } from '../src/web/usage-limit.ts';
 
 const record = (requestId: string, status: string, createdAt: number, updatedAt = createdAt) => ({ requestId, status, createdAt, updatedAt });
 const order = (records: Parameters<typeof chatTimeline>[0]) => chatTimeline(records).map(event => event.requestId + ':' + event.part);
+
+test('작업이 없으면 접수된 첫 요청은 바로 시작하며 뒤에서 기다리는 요청만 예약으로 분류한다', () => {
+  assert.deepEqual([...queuedRequestIds([record('a', 'accepted', 1)])], []);
+  assert.deepEqual([...queuedRequestIds([record('done', 'completed', 0), record('a', 'accepted', 1), record('b', 'accepted', 2)])], ['b']);
+  for (const status of ['codex_running', 'codex_reviewing', 'worker_working', 'waiting_approval']) {
+    assert.deepEqual([...queuedRequestIds([record('a', status, 1), record('b', 'accepted', 2)])], ['b']);
+  }
+  for (const status of ['cancelled', 'failed', 'waiting_user']) {
+    assert.deepEqual([...queuedRequestIds([record('old', status, 0), record('a', 'accepted', 1)])], []);
+  }
+});
+
+test('현재 작업 조정은 받은 위치에 표시하고 진행 중 응답은 조정 메시지 뒤에 표시한다', () => {
+  const active = { ...record('a', 'codex_running', 1, 2), commentary: [3], userReplies: [
+    { kind: 'steer', createdAt: '1970-01-01T00:00:00.004Z' },
+  ] };
+  assert.deepEqual(order([active]), ['a:user', 'a:commentary', 'a:steer', 'a:assistant']);
+  assert.deepEqual(order([{ ...active, status: 'completed', updatedAt: 5 }]), ['a:user', 'a:commentary', 'a:steer', 'a:assistant']);
+});
 test('최종 답변이 완료된 경우에만 진행 안내를 작업 로그로 접는다', () => {
   assert.equal(hasCompletedAnswer({ status: 'completed', finalText: '최종 답변' }), true);
   for (const status of ['codex_running', 'waiting_user', 'failed', 'needs_verification']) {

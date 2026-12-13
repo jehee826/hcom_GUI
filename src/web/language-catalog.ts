@@ -3,6 +3,19 @@
  * AI 프롬프트, 프로젝트명, 대화 내용, CLI 원문은 번역 대상에서 제외한다.
  */
 export const EN_DICTIONARY: Readonly<Record<string, string>> = {
+  '예약 메시지': 'Queued messages',
+  '첨부 파일': 'Attachments',
+  '예약 메시지 {count}개': '{count} queued messages',
+  '다음 메시지 예약': 'Queue next message',
+  '현재 작업 조정': 'Steer current task',
+  '현재 작업이 끝나면 전송됩니다.': 'Sends when the current task finishes.',
+  '첨부 {count}개': '{count} attachments',
+  '예약 취소': 'Cancel queued message',
+  '현재 상태에서는 예약만 가능합니다.': 'Only queueing is available in the current state.',
+  '메시지 전송': 'Message delivery',
+  '작업 중 Enter 동작': 'Enter while working',
+  '전송 설정을 저장하지 못했습니다. 다시 시도해 주세요.': 'Could not save the delivery setting. Please try again.',
+  '기본은 다음 메시지 예약입니다. 현재 작업 조정은 Codex에서 지원하며, 지원하지 않는 상태에서는 예약합니다.': 'Queue next message is the default. Steering is supported by Codex; messages are queued when steering is unavailable.',
   "'{name}' 프로젝트와 대화 기록을 삭제할까요?\nhcom이 만든 Codex 저장 세션도 삭제됩니다. 가져온 외부 세션과 실제 작업 폴더는 보존됩니다.": "Delete project '{name}' and its chat history?\nSaved Codex sessions created by hcom will also be deleted. Imported external sessions and your working folder will be preserved.",
   '세션 가져오기': 'Import session',
   '더 보기': 'Load more',
