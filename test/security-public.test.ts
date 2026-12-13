@@ -24,6 +24,17 @@ test('SEC07 신규 커밋의 개인 이메일과 내부 문서를 공개 전 차
     mkdirSync(join(root, 'docs')); writeFileSync(join(root, 'docs', 'devlog.md'), 'internal fixture');
     git('add', 'docs/devlog.md'); git('commit', '-m', 'test: internal fixture');
     const result = check(newBase); assert.equal(result.status, 1); assert.match(result.stderr, /docs\/devlog.md/);
+    // 범위 내에서 추가 후 삭제한 내부 문서도 여전히 검출된다
+    git('rm', 'docs/devlog.md'); git('commit', '-m', 'test: remove internal fixture');
+    assert.equal(check(newBase).status, 1);
+    // 삭제 이후 새 기준점에서는 통과하며, 민감 패턴(개인키 헤더) 추가 시 차단된다
+    const cleanBase = git('rev-parse', 'HEAD');
+    assert.equal(check(cleanBase).status, 0);
+    writeFileSync(join(root, 'leak.txt'), '-----BEGIN ' + 'PRIVATE KEY-----\nfake-body\n');
+    git('add', 'leak.txt'); git('commit', '-m', 'test: key header fixture');
+    const keyResult = check(cleanBase);
+    assert.equal(keyResult.status, 1);
+    assert.match(keyResult.stderr, /개인키 헤더/);
   } finally {
     assert.equal(resolve(dirname(root)), resolve(tmpdir()));
     rmSync(root, { recursive: true, force: true });
