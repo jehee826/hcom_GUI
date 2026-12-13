@@ -1,6 +1,6 @@
 import { applyStaticTranslations, getLanguage, setLanguage, t } from './i18n.js';
 import { AttachmentComposer, renderMessageAttachments, type ChatAttachment } from './attachments.js';
-import { chatTimeline, hasCompletedAnswer, type ChatTimelineRecord } from './chat-display.js';
+import { chatTimeline, hasCompletedAnswer, queuedRequestIds, type ChatTimelineRecord } from './chat-display.js';
 import { usageLimit, structuredUsageLimit } from './usage-limit.js';
 import './composer-input.js';
 import type { ComposerInput } from './composer-input.js';
@@ -127,6 +127,8 @@ interface UserReplyEntry {
   question: string;
   answer: string;
   createdAt: string;
+  kind?: 'steer';
+  attachments?: ChatAttachment[];
 }
 
 interface PendingApprovalRecord {
@@ -460,6 +462,9 @@ const state = {
   config: { baseUrl: window.location.origin, token: '', version: '1.0.0', dataDir: '' } as BridgeConfig,
   themeMode: loadSavedThemeMode(),
   languageSaving: false,
+  messageDelivery: 'queue' as 'queue' | 'steer',
+  messageDeliverySaving: false,
+  collapsedQueues: new Set<string>(),
   projects: [] as ProjectSnapshot[],
   sections: [] as ProjectSectionRecord[],
   projectSearch: '',
@@ -2282,16 +2287,16 @@ function getActiveCancellableRequest(): RequestRecord | null {
   const target = state.composerTarget || 'codex';
   const isWorkerTarget = target.startsWith('worker:');
   const targetWorkerId = isWorkerTarget ? target.slice('worker:'.length) : null;
+  let queued: RequestRecord | null = null;
   for (let i = detail.requests.length - 1; i >= 0; i -= 1) {
     const req = detail.requests[i]!;
     if (!CANCELLABLE_REQUEST_STATUSES.has(req.status)) continue;
-    if (isWorkerTarget) {
-      if (req.mode === 'direct_worker' && req.targetWorkerId === targetWorkerId) return req;
-    } else if (req.mode !== 'direct_worker') {
-      return req;
-    }
+    const matchesTarget = isWorkerTarget ? req.mode === 'direct_worker' && req.targetWorkerId === targetWorkerId : req.mode !== 'direct_worker';
+    if (!matchesTarget) continue;
+    if (req.status === 'accepted') { queued ??= req; continue; }
+    return req;
   }
-  return null;
+  return queued;
 }
 
 function autoResizePromptInput(): void {
@@ -2325,12 +2330,71 @@ function scrollConversationToBottom(smooth = false): void {
   updateScrollBottomBtn();
 }
 
+function composerDeliveryState(): { busy: boolean; active?: RequestRecord; supportsSteer: boolean; delivery: 'queue' | 'steer' } {
+  const detail = state.activeDetail;
+  const busy = Boolean(detail?.requests.some(req => ACTIVE_REQUEST_STATUSES.has(req.status)));
+  const active = detail?.requests.find(req => req.mode === 'codex' && ['codex_running', 'codex_reviewing'].includes(req.status));
+  const supportsSteer = Boolean(active && state.composerTarget === 'codex' && detail?.snapshot.codex.aiEngine === 'codex' && !detail.snapshot.compacting);
+  return { busy, active, supportsSteer, delivery: supportsSteer ? state.messageDelivery : 'queue' };
+}
+
+function renderQueuedMessages(): void {
+  const panel = el<HTMLElement>('queuedMessages');
+  const detail = state.activeDetail;
+  const queuedIds = queuedRequestIds(detail?.requests ?? []);
+  const queued = detail?.requests.filter(req => queuedIds.has(req.requestId)) ?? [];
+  panel.classList.toggle('hidden', !queued.length);
+  panel.replaceChildren();
+  if (!detail || !queued.length) return;
+  const projectId = detail.snapshot.project.projectId;
+  const collapsed = state.collapsedQueues.has(projectId);
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'queued-messages-toggle';
+  toggle.textContent = `${collapsed ? '›' : '⌄'} ${t('예약 메시지 {count}개', { count: queued.length })}`;
+  toggle.setAttribute('aria-expanded', String(!collapsed));
+  toggle.addEventListener('click', () => {
+    if (collapsed) state.collapsedQueues.delete(projectId);
+    else state.collapsedQueues.add(projectId);
+    renderQueuedMessages();
+  });
+  panel.appendChild(toggle);
+  if (collapsed) return;
+  const list = document.createElement('ol');
+  list.className = 'queued-messages-list';
+  for (const req of queued) {
+    const item = document.createElement('li');
+    item.dataset.queuedRequest = req.requestId;
+    const body = document.createElement('div');
+    body.className = 'queued-message-body';
+    const text = document.createElement('div');
+    text.className = 'queued-message-text';
+    text.textContent = req.prompt || t('첨부 파일');
+    const meta = document.createElement('small');
+    const targetName = req.mode === 'direct_worker'
+      ? detail.snapshot.workers.find(worker => worker.workerId === req.targetWorkerId)?.name ?? t('워커') : t('오케스트레이터');
+    meta.textContent = `${targetName} · ${t('현재 작업이 끝나면 전송됩니다.')}${req.attachments?.length ? ' · ' + t('첨부 {count}개', { count: req.attachments.length }) : ''}`;
+    body.append(text, meta);
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'queued-message-cancel';
+    cancel.textContent = '×';
+    cancel.title = t('예약 취소');
+    cancel.setAttribute('aria-label', t('예약 취소'));
+    cancel.addEventListener('click', () => { void handleCancelRequest(projectId, req.requestId); });
+    item.append(body, cancel);
+    list.appendChild(item);
+  }
+  panel.appendChild(list);
+}
+
 function syncComposerSendButton(): void {
   const sendBtn = el<HTMLButtonElement>('sendBtn');
   const input = el<ComposerInput>('promptInput');
   const arrowIcon = document.getElementById('sendBtnArrowIcon');
   const stopIcon = document.getElementById('sendBtnStopIcon');
   const detail = state.activeDetail;
+  const delivery = composerDeliveryState();
 
   if (!detail) {
     sendBtn.disabled = true;
@@ -2351,8 +2415,9 @@ function syncComposerSendButton(): void {
   sendBtn.disabled = !showStop && (!hasDraft || attachmentComposer.isBlocked(state.selectedProjectId));
   sendBtn.classList.toggle('is-stop', showStop);
   sendBtn.dataset.mode = showStop ? 'stop' : 'send';
-  sendBtn.title = showStop ? t('작업 취소') : t('전송 (Enter)');
-  sendBtn.setAttribute('aria-label', showStop ? t('작업 취소') : t('전송'));
+  const sendLabel = delivery.busy ? delivery.delivery === 'queue' ? t('다음 메시지 예약') : t('현재 작업 조정') : t('전송');
+  sendBtn.title = showStop ? t('작업 취소') : `${sendLabel} (Enter)`;
+  sendBtn.setAttribute('aria-label', showStop ? t('작업 취소') : sendLabel);
   arrowIcon?.classList.toggle('hidden', showStop);
   stopIcon?.classList.toggle('hidden', !showStop);
 }
@@ -2380,6 +2445,7 @@ function readableChatError(raw: string): string {
 }
 
 function renderHeaderAndComposer(): void {
+  renderQueuedMessages();
   renderSessionActivity();
   attachmentComposer.render();
   syncOrchestratorUsageNotice();
@@ -3304,6 +3370,18 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
   }
 
   for (const entry of req.userReplies) {
+    if (entry.kind === 'steer') {
+      const wrap = document.createElement('div');
+      wrap.className = 'user-bubble-wrap steered-message';
+      wrap.dataset.chatSteer = req.requestId;
+      const bubble = document.createElement('div');
+      bubble.className = 'user-bubble';
+      bubble.textContent = entry.answer;
+      if (entry.attachments?.length) bubble.appendChild(renderMessageAttachments(entry.attachments, state.config, projectId));
+      wrap.appendChild(bubble);
+      group.appendChild(wrap);
+      continue;
+    }
     const note = document.createElement('div');
     note.className = 'user-reply-note';
     note.textContent = `Q. ${entry.question}\nA. ${entry.answer}`;
@@ -3545,11 +3623,15 @@ function arrangeChatTimeline(container: HTMLElement, records: readonly ChatTimel
   const users = new Map<string, HTMLElement>();
   const responses = new Map<string, HTMLElement>();
   const commentaries = new Map<string, HTMLElement[]>();
+  const steers = new Map<string, HTMLElement[]>();
   for (const record of records) {
     const escaped = CSS.escape(record.requestId);
     const user = container.querySelector<HTMLElement>('[data-chat-user="' + escaped + '"]');
     const response = container.querySelector<HTMLElement>('[data-chat-response="' + escaped + '"]');
     if (user) users.set(record.requestId, user);
+    const adjustments = Array.from(container.querySelectorAll<HTMLElement>('[data-chat-steer="' + escaped + '"]'));
+    steers.set(record.requestId, adjustments);
+    adjustments.forEach(node => node.remove());
     const comments = Array.from(container.querySelectorAll<HTMLElement>('[data-chat-commentary="' + escaped + '"]'));
     commentaries.set(record.requestId, comments);
     comments.forEach(comment => comment.remove());
@@ -3560,7 +3642,8 @@ function arrangeChatTimeline(container: HTMLElement, records: readonly ChatTimel
     commentary: commentaries.get(record.requestId)?.map(comment => comment.dataset.chatTime!),
   }));
   for (const entry of chatTimeline(timelineRecords)) {
-    const node = entry.part === 'commentary' ? commentaries.get(entry.requestId)?.[entry.index!]
+    const node = entry.part === 'steer' ? steers.get(entry.requestId)?.[entry.index!]
+      : entry.part === 'commentary' ? commentaries.get(entry.requestId)?.[entry.index!]
       : (entry.part === 'user' ? users : responses).get(entry.requestId);
     if (!node) continue;
     node.classList.remove('hidden');
@@ -3596,7 +3679,8 @@ function renderTurnMinimap(): void {
   const minimap = el<HTMLDivElement>('turnMinimap');
   clearChildren(minimap);
   const detail = state.activeDetail;
-  const codexRequests = detail ? detail.requests.filter(r => r.mode !== 'direct_worker') : [];
+  const queuedIds = queuedRequestIds(detail?.requests ?? []);
+  const codexRequests = detail ? detail.requests.filter(r => r.mode !== 'direct_worker' && !queuedIds.has(r.requestId)) : [];
   if (!detail || codexRequests.length < 2) {
     minimap.classList.add('hidden');
     return;
@@ -3631,12 +3715,15 @@ function patchRequestGroup(requestId: string): void {
   const req = detail.requests.find(r => r.requestId === requestId);
   if (!req || req.mode === 'direct_worker') return;
   const feed = el<HTMLDivElement>('messageFeed');
+  const queuedIds = queuedRequestIds(detail.requests);
+  if (queuedIds.has(req.requestId)) return;
   const scroller = el<HTMLElement>('conversationScroll');
   const wasNearBottom = isConversationNearBottom(scroller);
   const projectId = detail.snapshot.project.projectId;
   const workerById = new Map(detail.snapshot.workers.map(w => [w.workerId, w]));
   const nextEl = buildRequestGroupElement(req, projectId, workerById);
   feed.querySelectorAll('[data-chat-commentary="' + CSS.escape(requestId) + '"]').forEach(node => node.remove());
+  feed.querySelectorAll('[data-chat-steer="' + CSS.escape(requestId) + '"]').forEach(node => node.remove());
   feed.querySelector('[data-chat-response="' + CSS.escape(requestId) + '"]')?.remove();
   const existing = feed.querySelector<HTMLElement>(`[data-request-group="${CSS.escape(requestId)}"]`);
   if (existing) {
@@ -3647,7 +3734,13 @@ function patchRequestGroup(requestId: string): void {
     feed.appendChild(nextEl);
     renderTurnMinimap();
   }
-  arrangeChatTimeline(feed, detail.requests.filter(record => record.mode !== 'direct_worker'));
+  const visible = detail.requests.filter(record => record.mode !== 'direct_worker' && !queuedIds.has(record.requestId));
+  for (const starting of visible.filter(record => record.status === 'accepted')) {
+    if (!feed.querySelector('[data-request-group="' + CSS.escape(starting.requestId) + '"]')) {
+      feed.appendChild(buildRequestGroupElement(starting, projectId, workerById));
+    }
+  }
+  arrangeChatTimeline(feed, visible);
   syncOrchestratorUsageNotice();
   if (wasNearBottom) scrollConversationToBottom(false);
   else updateScrollBottomBtn();
@@ -3673,7 +3766,8 @@ function renderMessages(): void {
     loadOlderWrap.classList.add('hidden');
   }
 
-  const codexRequests = detail.requests.filter(r => r.mode !== 'direct_worker');
+  const queuedIds = queuedRequestIds(detail.requests);
+  const codexRequests = detail.requests.filter(r => r.mode !== 'direct_worker' && !queuedIds.has(r.requestId));
   if (codexRequests.length === 0) {
     const placeholder = document.createElement('div');
     placeholder.className = 'empty-card welcome-placeholder';
@@ -5301,6 +5395,7 @@ function connectSse(projectId: string, afterSeq: number): void {
     'request.waiting_approval',
     'request.approval_resolved',
     'request.user_replied',
+    'request.steered',
     'request.cancelled',
     'request.finished',
     'request.failed',
@@ -6600,7 +6695,52 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
   }
   cliGroup.appendChild(cliCard);
 
-  return [themeGroup, langGroup, cliGroup];
+  const deliveryGroup = document.createElement('div');
+  deliveryGroup.className = 'settings-group';
+  const deliveryTitle = document.createElement('div');
+  deliveryTitle.className = 'settings-group-title';
+  deliveryTitle.textContent = t('메시지 전송');
+  const deliveryCard = document.createElement('div');
+  deliveryCard.className = 'settings-card';
+  const deliveryRow = document.createElement('div');
+  deliveryRow.className = 'settings-row';
+  const deliveryLabel = document.createElement('span');
+  deliveryLabel.className = 'settings-row-label';
+  deliveryLabel.textContent = t('작업 중 Enter 동작');
+  const deliveryOptions = document.createElement('div');
+  deliveryOptions.className = 'engine-segmented';
+  for (const [value, label] of [['queue', '다음 메시지 예약'], ['steer', '현재 작업 조정']] as const) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `engine-seg-btn${state.messageDelivery === value ? ' is-active' : ''}`;
+    button.dataset.deliveryOption = value;
+    button.textContent = t(label);
+    button.disabled = state.messageDeliverySaving;
+    button.setAttribute('aria-pressed', String(state.messageDelivery === value));
+    button.addEventListener('click', async () => {
+      if (state.messageDeliverySaving || state.messageDelivery === value) return;
+      state.messageDeliverySaving = true;
+      renderSettingsModal();
+      try {
+        await api('/api/settings', { method: 'PATCH', body: JSON.stringify({ messageDelivery: value }) });
+        state.messageDelivery = value;
+        syncComposerSendButton();
+      } catch {
+        showNotice(t('전송 설정을 저장하지 못했습니다. 다시 시도해 주세요.'), true);
+      } finally {
+        state.messageDeliverySaving = false;
+        renderSettingsModal();
+      }
+    });
+    deliveryOptions.appendChild(button);
+  }
+  const deliveryHint = document.createElement('div');
+  deliveryHint.className = 'settings-hint';
+  deliveryHint.textContent = t('기본은 다음 메시지 예약입니다. 현재 작업 조정은 Codex에서 지원하며, 지원하지 않는 상태에서는 예약합니다.');
+  deliveryRow.append(deliveryLabel, deliveryOptions);
+  deliveryCard.append(deliveryRow, deliveryHint);
+  deliveryGroup.append(deliveryTitle, deliveryCard);
+  return [themeGroup, langGroup, deliveryGroup, cliGroup];
 }
 
 function buildAppUpdateSettingsGroup(): HTMLElement {
@@ -7405,7 +7545,7 @@ function updateComposerAutocomplete(): void {
   }, 60);
 }
 
-async function handleSendPrompt(): Promise<void> {
+async function handleSendPrompt(deliveryOverride?: 'queue' | 'steer'): Promise<void> {
   const projectId = state.selectedProjectId;
   if (!projectId) return;
   closeComposerAutocomplete();
@@ -7475,6 +7615,12 @@ async function handleSendPrompt(): Promise<void> {
   }
 
   const target = state.composerTarget || 'codex';
+  const deliveryState = composerDeliveryState();
+  const delivery = deliveryOverride ?? deliveryState.delivery;
+  if (deliveryState.busy && delivery === 'steer' && !deliveryState.supportsSteer) {
+    showNotice(t('현재 상태에서는 예약만 가능합니다.'), true);
+    return;
+  }
   const attachmentIds = attachmentComposer.records(projectId).map(record => record.id);
   const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   attachmentComposer.setSending(projectId, true);
@@ -7500,6 +7646,11 @@ async function handleSendPrompt(): Promise<void> {
       const res = await api<{ request?: RequestRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(targetWorkerId)}/messages`, {
         method: 'POST',
         body: JSON.stringify({ requestId, prompt, attachmentIds }),
+      });
+      if (res.request) applyEventDelta(projectId, { request: res.request });
+    } else if (deliveryState.busy && delivery === 'steer' && deliveryState.active) {
+      const res = await api<{ request?: RequestRecord }>(`/api/projects/${encodeURIComponent(projectId)}/requests/${encodeURIComponent(deliveryState.active.requestId)}/steer`, {
+        method: 'POST', body: JSON.stringify({ replyKey: requestId, prompt, attachmentIds }),
       });
       if (res.request) applyEventDelta(projectId, { request: res.request });
     } else {
@@ -8089,6 +8240,12 @@ function bindEvents(): void {
     window.setTimeout(() => { closeComposerAutocomplete(); }, 120);
   });
   promptInput.addEventListener('keydown', event => {
+    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'm' && !event.isComposing) {
+      event.preventDefault();
+      const delivery = composerDeliveryState();
+      void handleSendPrompt(delivery.busy && delivery.delivery === 'queue' ? 'steer' : 'queue');
+      return;
+    }
     if (
       state.composerModeChip
       && event.key === 'Backspace'
@@ -8355,8 +8512,9 @@ async function bootstrap(): Promise<void> {
   }
 
   try {
-    const settings = await api<{ language: 'ko' | 'en' }>('/api/settings');
+    const settings = await api<{ language: 'ko' | 'en'; messageDelivery?: 'queue' | 'steer' }>('/api/settings');
     if (settings.language === 'ko' || settings.language === 'en') setLanguage(settings.language);
+    state.messageDelivery = settings.messageDelivery === 'steer' ? 'steer' : 'queue';
   } catch {}
   applyStaticTranslations(document);
   await refreshProjectsList();
