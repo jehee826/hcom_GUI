@@ -1,5 +1,7 @@
 import { sessionEnvironment } from '../session-env.ts';
 import { execFile } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import type { CliDiagnostics } from './diagnostics.ts';
 
@@ -102,15 +104,113 @@ export function isExactSemver(raw: string | null | undefined): raw is string {
   return typeof raw === 'string' && /^\d+\.\d+\.\d+$/.test(raw.trim());
 }
 
+export interface TrustedNpmRunner {
+  readonly executable: string;
+  readonly baseArgs: readonly string[];
+}
+
+function isInsideDirectory(rootDir: string, targetPath: string): boolean {
+  const rel = process.platform === 'win32'
+    ? win32.relative(rootDir.toLowerCase(), targetPath.toLowerCase())
+    : relative(rootDir, targetPath);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * Windows에서는 Electron의 process.execPath가 배포 앱 EXE일 수 있으므로,
+ * 셸을 열지 않고 신뢰할 수 있는 node.exe와 동일 설치 폴더의 npm-cli.js 쌍을 검증해 반환한다.
+ */
+export async function resolveTrustedNpmRunner(options: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  candidateNodePaths?: readonly string[];
+} = {}): Promise<TrustedNpmRunner | null> {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (platform !== 'win32') {
+    return { executable: 'npm', baseArgs: [] };
+  }
+
+  const candidates: string[] = [];
+  if (options.candidateNodePaths) {
+    candidates.push(...options.candidateNodePaths);
+  } else {
+    if (!process.versions.electron && basename(process.execPath).toLowerCase() === 'node.exe') {
+      candidates.push(process.execPath);
+    }
+    const progFiles = env.ProgramFiles;
+    const progFiles86 = env['ProgramFiles(x86)'];
+    const localAppData = env.LOCALAPPDATA;
+    const nvmSymlink = env.NVM_SYMLINK;
+    if (progFiles) candidates.push(join(progFiles, 'nodejs', 'node.exe'));
+    if (progFiles86) candidates.push(join(progFiles86, 'nodejs', 'node.exe'));
+    if (localAppData) candidates.push(join(localAppData, 'Programs', 'nodejs', 'node.exe'));
+    if (nvmSymlink) candidates.push(join(nvmSymlink, 'node.exe'));
+    try {
+      const { stdout } = await execFileAsync('where.exe', ['node.exe'], {
+        encoding: 'utf8',
+        timeout: 3000,
+        windowsHide: true,
+        env: sessionEnvironment(env),
+      });
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) candidates.push(trimmed);
+      }
+    } catch {}
+  }
+
+  const seen = new Set<string>();
+  for (const rawCandidate of candidates) {
+    if (!rawCandidate || !existsSync(rawCandidate)) continue;
+    let realNode: string;
+    try {
+      realNode = realpathSync.native(rawCandidate);
+    } catch {
+      continue;
+    }
+    const lowerNode = realNode.toLowerCase();
+    if (seen.has(lowerNode)) continue;
+    seen.add(lowerNode);
+    if (basename(realNode).toLowerCase() !== 'node.exe') continue;
+    const nodeDir = dirname(realNode);
+    const npmRoot = join(nodeDir, 'node_modules', 'npm');
+    const npmCli = join(npmRoot, 'bin', 'npm-cli.js');
+    if (!existsSync(npmCli)) continue;
+    try {
+      const realNpmRoot = realpathSync.native(npmRoot);
+      const realNpmCli = realpathSync.native(npmCli);
+      if (basename(realNpmCli).toLowerCase() !== 'npm-cli.js') continue;
+      if (!isInsideDirectory(realNpmRoot, realNpmCli)) continue;
+      return { executable: realNode, baseArgs: [realNpmCli] };
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+export interface CliUpdateRunnerDeps {
+  readonly execFile?: (
+    file: string,
+    args: readonly string[],
+    options: { encoding: 'utf8'; timeout: number; windowsHide: boolean; env: NodeJS.ProcessEnv },
+  ) => Promise<{ stdout: string; stderr: string }>;
+  readonly resolveNpmRunner?: () => Promise<TrustedNpmRunner | null>;
+}
+
 export async function runDefaultCliUpdate(
   key: CliUpdateKey,
   diag: CliDiagnostics,
   targetVersion?: string | null,
+  deps: CliUpdateRunnerDeps = {},
 ): Promise<{ ok: boolean; output: string; message: string }> {
+  const execRun = deps.execFile ?? ((file, args, options) => execFileAsync(file, [...args], options));
+  const resolveNpm = deps.resolveNpmRunner ?? (() => resolveTrustedNpmRunner());
   if (key === 'hcom') {
     const bin = diag.hcom.path || 'hcom';
     try {
-      const { stdout, stderr } = await execFileAsync(bin, ['update'], {
+      const { stdout, stderr } = await execRun(bin, ['update'], {
         encoding: 'utf8',
         timeout: 90_000,
         windowsHide: true, env: sessionEnvironment(process.env),
@@ -135,7 +235,7 @@ export async function runDefaultCliUpdate(
     }
     const bin = diag.codex.path || 'codex';
     try {
-      const { stdout, stderr } = await execFileAsync(bin, ['update'], {
+      const { stdout, stderr } = await execRun(bin, ['update'], {
         encoding: 'utf8',
         timeout: 120_000,
         windowsHide: true, env: sessionEnvironment(process.env),
@@ -146,13 +246,24 @@ export async function runDefaultCliUpdate(
       const errObj = error as { stdout?: string; stderr?: string; message?: string };
       const errOut = `${errObj.stdout ?? ''}\n${errObj.stderr ?? ''}\n${errObj.message ?? ''}`.trim();
       if (!isCodexDesktopBundledPath(diag.codex.path) && /unrecognized subcommand|unknown command/i.test(errOut)) {
-        const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+        const npmRunner = await resolveNpm();
+        if (!npmRunner) {
+          return {
+            ok: false,
+            output: errOut.slice(-2000),
+            message: `신뢰할 수 있는 Node/npm 실행 경로를 확인하지 못해 자동 폴백을 중단했습니다. 터미널에서 직접 실행해 주세요: npm install -g @openai/codex@${pinnedVersion}`,
+          };
+        }
         try {
-          const { stdout, stderr } = await execFileAsync(npmBin, ['install', '-g', `@openai/codex@${pinnedVersion}`], {
-            encoding: 'utf8',
-            timeout: 120_000,
-            windowsHide: true, env: sessionEnvironment(process.env),
-          });
+          const { stdout, stderr } = await execRun(
+            npmRunner.executable,
+            [...npmRunner.baseArgs, 'install', '-g', `@openai/codex@${pinnedVersion}`],
+            {
+              encoding: 'utf8',
+              timeout: 120_000,
+              windowsHide: true, env: sessionEnvironment(process.env),
+            },
+          );
           const out = `${stdout}\n${stderr}`.trim();
           return { ok: true, output: out.slice(-2000), message: `Codex CLI v${pinnedVersion} 업데이트를 완료했습니다.` };
         } catch (npmErr) {
@@ -167,7 +278,7 @@ export async function runDefaultCliUpdate(
 
   const agyBin = diag.agy.path || 'agy';
   try {
-    const { stdout, stderr } = await execFileAsync(agyBin, ['update'], {
+    const { stdout, stderr } = await execRun(agyBin, ['update'], {
       encoding: 'utf8',
       timeout: 120_000,
       windowsHide: true, env: sessionEnvironment(process.env),
@@ -310,6 +421,18 @@ export function createCliUpdateManager(options: {
     const result = await runUpdate(key, diag, approvedVersion ?? snapshot.items[key].latestVersion);
     cache = undefined;
     const updates = await check(true);
+    if (result.ok && key === 'codex' && approvedVersion) {
+      const installedVersion = updates.items.codex.currentVersion;
+      if (!installedVersion || compareSemver(installedVersion, approvedVersion) < 0) {
+        return {
+          ok: false,
+          key,
+          message: `Codex 업데이트 명령은 종료되었지만 설치된 버전이 v${approvedVersion}로 확인되지 않았습니다 (현재: ${installedVersion ? `v${installedVersion}` : '확인 불가'}).`,
+          output: result.output,
+          updates,
+        };
+      }
+    }
     return {
       ok: result.ok,
       key,

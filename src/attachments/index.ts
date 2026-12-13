@@ -152,27 +152,27 @@ export class AttachmentStore {
     return resolve(this.dataDir, 'projects', projectId, 'attachments');
   }
 
+  private async directoryBytes(dir: string): Promise<number> {
+    let entries;
+    try { entries = await readdir(dir, { withFileTypes: true }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      throw error;
+    }
+    let total = 0;
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) total += await this.directoryBytes(full);
+      else if (entry.isFile()) {
+        const info = await stat(full).catch(() => null);
+        if (info) total += info.size;
+      }
+    }
+    return total;
+  }
+
   async projectUsageBytes(projectId: string): Promise<number> {
-    const root = this.projectRoot(projectId);
-    const walk = async (dir: string): Promise<number> => {
-      let entries;
-      try { entries = await readdir(dir, { withFileTypes: true }); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
-        throw error;
-      }
-      let total = 0;
-      for (const entry of entries) {
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) total += await walk(full);
-        else if (entry.isFile()) {
-          const info = await stat(full).catch(() => null);
-          if (info) total += info.size;
-        }
-      }
-      return total;
-    };
-    return walk(root);
+    return this.directoryBytes(this.projectRoot(projectId));
   }
 
   private directory(projectId: string, id: string): string {
@@ -288,7 +288,15 @@ export class AttachmentStore {
 
   async remove(projectId: string, id: string): Promise<void> {
     await this.get(projectId, id);
-    await rm(this.directory(projectId, id), { recursive: true });
+    const dir = this.directory(projectId, id);
+    await this.withProjectLock(projectId, async () => {
+      const removedBytes = await this.directoryBytes(dir);
+      await rm(dir, { recursive: true });
+      const state = this.quotaStates.get(projectId);
+      if (state) {
+        state.committedBytes = Math.max(0, state.committedBytes - removedBytes);
+      }
+    });
   }
 
   async turnInput(projectId: string, text: string, records: readonly AttachmentRecord[]): Promise<{ text: string; images?: string[] }> {

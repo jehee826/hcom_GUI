@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.event_name == 'push' && github.event.after || github.sha }}
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - name: 버전과 릴리즈 노트 확인
         id: version
@@ -73,7 +73,12 @@ jobs:
           package-manager-cache: false
       - run: npm ci
       - name: 릴리스 전 공개 보안 검사
-        run: node scripts/check-public.ts HEAD~1
+        shell: pwsh
+        run: |
+          $prevTag = (git describe --tags --abbrev=0 --match 'v*' HEAD~1 2>$null)
+          $base = if ($LASTEXITCODE -eq 0 -and $prevTag) { $prevTag.Trim() } else { 'HEAD~1' }
+          Write-Host "공개 검사 기준: $base..HEAD"
+          node scripts/check-public.ts $base
       - run: npm run typecheck
       - name: 단위·통합 테스트
         run: node --test --test-skip-pattern='Git 공용 디렉터리로 worktree 중복 등록' 'test/*.test.ts'

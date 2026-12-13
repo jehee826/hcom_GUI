@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ProjectManager, type HcomClient } from '../src/runtime/index.ts';
 import { startGuiServer } from '../src/server/index.ts';
 
 test('Desktop 세션은 원래 ID로 재개하고 기록을 중복 가져오지 않으며 외부 원본을 삭제하지 않는다', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'hcom-import-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'hcom-import-')));
   const folder = join(root, 'project'); mkdirSync(folder);
+  const canonicalFolder = realpathSync.native(folder);
   const inputs: string[] = [], resumed: string[] = [], deleted: string[] = [];
   let starts = 0, blocked = false, wrongFolder = false;
   const manager = new ProjectManager({ dataDir: join(root, 'data'), codexCommand: 'fake',
@@ -20,8 +21,11 @@ test('Desktop 세션은 원래 ID로 재개하고 기록을 중복 가져오지 
       return {
         async startThread() { starts++; return 'unexpected-new'; },
         async resumeThread(id) { if (blocked) throw new Error('already has an active writer'); resumed.push(id); currentId = id; return id; },
-        async listThreads(options) { assert.equal(options.cwd, folder); return { threads: [{ id: 'desktop', cwd: folder, name: 'My session', preview: 'hello' }, { id: 'foreign', cwd: root }], nextCursor: 'next' }; },
-        async readThread(id) { return { id, cwd: wrongFolder ? root : folder, createdAt: 1000, turns: [{ id: 'old-turn', status: 'completed', startedAt: 1001, completedAt: 1002,
+        async listThreads(options) {
+          assert.equal(realpathSync.native(options.cwd), canonicalFolder);
+          return { threads: [{ id: 'desktop', cwd: canonicalFolder, name: 'My session', preview: 'hello' }, { id: 'foreign', cwd: root }], nextCursor: 'next' };
+        },
+        async readThread(id) { return { id, cwd: wrongFolder ? root : canonicalFolder, createdAt: 1000, turns: [{ id: 'old-turn', status: 'completed', startedAt: 1001, completedAt: 1002,
           items: [{ type: 'userMessage', content: [{ type: 'text', text: 'old question' }] }, { type: 'agentMessage', phase: 'final_answer', text: 'old answer' }] }] }; },
         async runTurn(input) { inputs.push('text' in input ? input.text : 'tool'); return { threadId: currentId, turnId: 'new-turn', status: 'completed', finalText: 'continued' }; },
         async deleteThread(id) { deleted.push(id); }, async close() {},
@@ -31,10 +35,12 @@ test('Desktop 세션은 원래 ID로 재개하고 기록을 중복 가져오지 
   const server = await startGuiServer({ manager, token: 'import-test', appVersion: '1.5.0' });
   const headers = { 'x-hcom-token': 'import-test', 'content-type': 'application/json' };
   try {
-    const id = manager.registerProject(folder).project.projectId;
+    const id = manager.registerProject(canonicalFolder).project.projectId;
     manager.store.updateCodexSession(id, { threadId: 'prior' });
     const response = await fetch(`${server.baseUrl}/api/projects/${id}/codex/sessions`, { headers });
-    const list = await response.json() as { threads: Array<{ id: string }>; nextCursor: string | null };
+    const rawBody = await response.text();
+    assert.equal(response.status, 200, `GET /codex/sessions 실패(${response.status}): ${rawBody}`);
+    const list = JSON.parse(rawBody) as { threads: Array<{ id: string }>; nextCursor: string | null };
     assert.deepEqual(list.threads.map(t => t.id), ['desktop']);
     assert.equal(list.nextCursor, 'next');
     blocked = true;

@@ -116,12 +116,17 @@ function createWindow(baseUrl: string): BrowserWindow {
     return { action: 'deny' };
   });
   const allowedOrigin = new URL(baseUrl).origin;
-  win.webContents.on('will-navigate', (event, targetUrl) => {
+  const preventDisallowedNavigation = (event: Electron.Event, targetUrl: string): void => {
     try {
       if (new URL(targetUrl).origin !== allowedOrigin) event.preventDefault();
     } catch {
       event.preventDefault();
     }
+  };
+  win.webContents.on('will-navigate', preventDisallowedNavigation);
+  win.webContents.on('will-redirect', preventDisallowedNavigation);
+  win.webContents.on('will-attach-webview', event => {
+    event.preventDefault();
   });
 
   win.on('close', event => {
