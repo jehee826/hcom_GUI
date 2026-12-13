@@ -52,11 +52,10 @@ test('첨부 HTTP 인증·프로젝트 격리·동영상 프레임·AI 전달·�
     const content = base + '/attachments/' + image.id + '/content';
     assert.equal((await fetch(content)).status, 401);
     assert.equal((await fetch(content + '?token=attachment-token')).status, 401);
-    const auth = await fetch(server.baseUrl + '/api/auth/session', { method: 'POST', headers });
-    assert.equal(auth.status, 200);
-    const cookie = auth.headers.get('set-cookie')!.split(';')[0]!;
-    assert.deepEqual(Buffer.from(await (await fetch(content, { headers: { cookie } })).arrayBuffer()), png);
-    assert.deepEqual(Buffer.from(await (await fetch(content, { headers })).arrayBuffer()), png);
+    const contentRes = await fetch(content, { headers });
+    assert.equal(contentRes.status, 200);
+    assert.equal(contentRes.headers.get('set-cookie'), null);
+    assert.deepEqual(Buffer.from(await contentRes.arrayBuffer()), png);
     assert.equal((await fetch(server.baseUrl + '/api/projects/' + other + '/attachments/' + image.id + '/content', { headers })).status, 404);
 
     const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from('ftypisom00000000')]);
@@ -109,4 +108,43 @@ test('첨부 스트림 용량 초과 시 임시 파일을 정리한다', async (
     await assert.rejects(store.upload('project', 'oversized.png', 'image/png', Readable.from([payload])), /허용 용량/);
     assert.deepEqual(await readdir(join(root, 'projects', 'project', 'attachments')), []);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('프로젝트 누적 첨부 저장 용량 한도와 업로드 빈도 제한(429)이 동작한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-attachment-quota-'));
+  try {
+    // 1. 프로젝트 누적 용량 한도 초과 시 413 거부
+    const smallQuotaStore = new AttachmentStore(root, png.length + 120);
+    await smallQuotaStore.upload('proj-quota', 'first.png', 'image/png', Readable.from([png]));
+    await assert.rejects(
+      () => smallQuotaStore.upload('proj-quota', 'second.png', 'image/png', Readable.from([png])),
+      (err: unknown) => err instanceof Error && 'statusCode' in err && (err as { statusCode: number }).statusCode === 413,
+    );
+
+    // 2. 업로드 빈도 제한 초과 시 429 거부
+    const dataDir = join(root, 'srv-data');
+    mkdirSync(join(root, 'proj'));
+    const manager = new ProjectManager({ dataDir, codexCommand: 'fake', agyWorkerMode: 'native', createHcom: unusedHcom });
+    const id = manager.registerProject(join(root, 'proj')).project.projectId;
+    const server = await startGuiServer({
+      manager,
+      appVersion: 'test',
+      port: 0,
+      token: 'rate-token',
+      uploadRateLimit: { maxRequests: 2, windowMs: 60_000 },
+      getModels: async () => ({ codex: [], agy: [], cachedAt: '' }),
+    });
+    try {
+      const url = `${server.baseUrl}/api/projects/${id}/attachments?name=test.png`;
+      const headers = { 'x-hcom-token': server.token, 'content-type': 'image/png' };
+      assert.equal((await fetch(url, { method: 'POST', headers, body: new Uint8Array(png) })).status, 201);
+      assert.equal((await fetch(url, { method: 'POST', headers, body: new Uint8Array(png) })).status, 201);
+      assert.equal((await fetch(url, { method: 'POST', headers, body: new Uint8Array(png) })).status, 429);
+    } finally {
+      await server.close();
+      await manager.shutdownAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

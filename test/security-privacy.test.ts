@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sessionEnvironment } from '../src/session-env.ts';
@@ -77,23 +77,38 @@ test('SEC04 hcom 메타데이터 조회에는 키를 주지 않고 실행 공급
   }
 });
 
-test('SEC05 URL 토큰을 거부하고 HttpOnly 쿠키로 SSE를 인증하며 다른 Origin의 쿠키 요청은 거부한다', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'hcom-cookie-auth-'));
+test('SEC05 쿠키·URL 토큰을 쓰지 않고 동일 포트 Origin과 x-hcom-token 헤더로만 API·SSE를 인증한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-header-auth-'));
   const manager = new ProjectManager({ dataDir: root, codexCommand: 'fake' });
   const server = await startGuiServer({ manager, appVersion: 'test', token: 'fake-token-not-for-logs' });
   try {
+    // URL 쿼리 토큰 거부
     assert.equal((await fetch(server.baseUrl + '/api/events?token=fake-token-not-for-logs')).status, 401);
-    const auth = await fetch(server.baseUrl + '/api/auth/session', { method: 'POST', headers: { 'x-hcom-token': server.token } });
-    assert.equal(auth.status, 200);
-    const cookie = auth.headers.get('set-cookie')!;
-    assert.match(cookie, /HttpOnly/i); assert.match(cookie, /SameSite=Strict/i); assert.ok(!cookie.includes(server.token));
-    const headers = { cookie: cookie.split(';')[0]! };
-    assert.equal((await fetch(server.baseUrl + '/api/health', { headers })).status, 200);
-    assert.equal((await fetch(server.baseUrl + '/api/health', { headers: { ...headers, origin: 'http://localhost:12345' } })).status, 401);
-    const events = await fetch(server.baseUrl + '/api/events', { headers });
-    assert.equal(events.status, 200); assert.match(events.headers.get('content-type')!, /text\/event-stream/);
+    // 포트 간 공유 위험이 있는 세션 쿠키 발급 경로 제거 확인
+    const sessionRes = await fetch(server.baseUrl + '/api/auth/session', { method: 'POST', headers: { 'x-hcom-token': server.token } });
+    assert.equal(sessionRes.status, 404);
+    assert.equal(sessionRes.headers.get('set-cookie'), null);
+    // 쿠키 단독 요청 거부
+    assert.equal((await fetch(server.baseUrl + '/api/health', { headers: { cookie: 'hcom_session=fake-token-not-for-logs' } })).status, 401);
+    // 다른 포트·다른 Origin·null Origin은 유효 토큰이 있어도 403 차단
+    const headers = { 'x-hcom-token': server.token };
+    assert.equal((await fetch(server.baseUrl + '/api/health', { headers: { ...headers, origin: 'http://localhost:12345' } })).status, 403);
+    assert.equal((await fetch(server.baseUrl + '/api/health', { headers: { ...headers, origin: 'http://127.0.0.1:9999' } })).status, 403);
+    assert.equal((await fetch(server.baseUrl + '/api/health', { headers: { ...headers, origin: 'null' } })).status, 403);
+    assert.equal((await fetch(server.baseUrl + '/api/health', { headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status, 403);
+    // 동일 포트 Origin + 헤더 토큰 요청 성공 및 Set-Cookie 미발행 확인
+    const health = await fetch(server.baseUrl + '/api/health', { headers: { ...headers, origin: server.baseUrl, 'sec-fetch-site': 'same-origin' } });
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.get('set-cookie'), null);
+    const events = await fetch(server.baseUrl + '/api/events', { headers: { ...headers, origin: server.baseUrl } });
+    assert.equal(events.status, 200);
+    assert.equal(events.headers.get('set-cookie'), null);
+    assert.match(events.headers.get('content-type')!, /text\/event-stream/);
     await events.body?.cancel();
     const access = await fetch(server.baseUrl + '/api/usage/access', { headers });
     assert.deepEqual(await access.json(), { claude: false, gemini: false });
+    // Electron 메인 프로세스가 환경변수로 인증 토큰을 파일에 쓰지 않는지 확인
+    const electronMain = readFileSync(join(process.cwd(), 'electron', 'main.ts'), 'utf8');
+    assert.equal(electronMain.includes('HCOM_GUI_TEST_INFO_FILE'), false);
   } finally { await server.close(); await manager.shutdownAll(); rmSync(root, { recursive: true, force: true }); }
 });

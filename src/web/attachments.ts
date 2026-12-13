@@ -25,8 +25,52 @@ export function attachmentUrl(config: { baseUrl: string; token: string }, projec
   return config.baseUrl + '/api/projects/' + encodeURIComponent(projectId) + '/attachments/' + attachment.id + suffix;
 }
 
+const MAX_MEDIA_CACHE = 64;
+const mediaBlobCache = new Map<string, string>();
+const mediaInflight = new Map<string, Promise<string | null>>();
+
+async function loadAuthorizedMediaUrl(url: string, token: string): Promise<string | null> {
+  if (url.startsWith('blob:') || url.startsWith('data:')) return url;
+  const cached = mediaBlobCache.get(url);
+  if (cached) {
+    mediaBlobCache.delete(url);
+    mediaBlobCache.set(url, cached);
+    return cached;
+  }
+  const pending = mediaInflight.get(url);
+  if (pending) return pending;
+  const task = (async () => {
+    try {
+      const res = await fetch(url, {
+        headers: { 'x-hcom-token': token },
+        cache: 'no-store',
+        credentials: 'omit',
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      if (mediaBlobCache.size >= MAX_MEDIA_CACHE) {
+        const oldestKey = mediaBlobCache.keys().next().value;
+        if (oldestKey) {
+          const oldestUrl = mediaBlobCache.get(oldestKey);
+          mediaBlobCache.delete(oldestKey);
+          if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+        }
+      }
+      mediaBlobCache.set(url, objectUrl);
+      return objectUrl;
+    } catch {
+      return null;
+    } finally {
+      mediaInflight.delete(url);
+    }
+  })();
+  mediaInflight.set(url, task);
+  return task;
+}
+
 let previewDialog: HTMLDialogElement | null = null;
-function previewAttachment(url: string, name: string, kind: 'image' | 'video'): void {
+function previewAttachment(url: string, name: string, kind: 'image' | 'video', token?: string): void {
   if (!previewDialog) {
     previewDialog = document.createElement('dialog');
     previewDialog.className = 'attachment-preview-dialog';
@@ -46,7 +90,13 @@ function previewAttachment(url: string, name: string, kind: 'image' | 'video'): 
   close.addEventListener('click', () => previewDialog?.close());
   head.append(title, close);
   const media = kind === 'video' ? document.createElement('video') : document.createElement('img');
-  media.src = url;
+  if (url.startsWith('blob:') || url.startsWith('data:') || !token) {
+    media.src = url;
+  } else {
+    void loadAuthorizedMediaUrl(url, token).then(resolved => {
+      if (resolved && media.isConnected) media.src = resolved;
+    });
+  }
   if (media instanceof HTMLVideoElement) { media.controls = true; media.preload = 'metadata'; }
   else media.alt = name;
   previewDialog.replaceChildren(head, media);
@@ -62,14 +112,17 @@ export function renderMessageAttachments(records: readonly ChatAttachment[], con
     card.type = 'button'; card.className = 'attachment-message-card';
     card.setAttribute('aria-label', t('{name} 미리보기', { name: record.name }));
     const image = document.createElement('img');
-    image.src = attachmentUrl(config, projectId, record, true);
+    const thumbUrl = attachmentUrl(config, projectId, record, true);
+    void loadAuthorizedMediaUrl(thumbUrl, config.token).then(resolved => {
+      if (resolved) image.src = resolved;
+    });
     image.alt = record.name; image.loading = 'lazy';
     const name = document.createElement('strong');
     name.textContent = record.name;
     const meta = document.createElement('small');
     meta.textContent = fileSize(record.size) + (record.kind === 'video' ? ' · ' + t('대표 프레임 {count}장 · 음성 제외', { count: record.frames.length }) : '');
     card.append(image, name, meta);
-    card.addEventListener('click', () => previewAttachment(attachmentUrl(config, projectId, record), record.name, record.kind));
+    card.addEventListener('click', () => previewAttachment(attachmentUrl(config, projectId, record), record.name, record.kind, config.token));
     list.appendChild(card);
   }
   return list;
@@ -182,7 +235,7 @@ export class AttachmentComposer {
   private async upload(projectId: string, suffix: string, body: Blob, mime: string, signal: AbortSignal): Promise<ChatAttachment> {
     const config = this.context.getConfig();
     const response = await fetch(config.baseUrl + '/api/projects/' + encodeURIComponent(projectId) + '/attachments' + suffix, {
-      method: 'POST', headers: { 'x-hcom-token': config.token, 'content-type': mime }, body, signal,
+      method: 'POST', headers: { 'x-hcom-token': config.token, 'content-type': mime }, body, signal, credentials: 'omit',
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || t('첨부 파일을 업로드하지 못했습니다.'));
@@ -216,7 +269,7 @@ export class AttachmentComposer {
   private async removeUploaded(projectId: string, id: string): Promise<void> {
     const config = this.context.getConfig();
     await fetch(config.baseUrl + '/api/projects/' + encodeURIComponent(projectId) + '/attachments/' + id, {
-      method: 'DELETE', headers: { 'x-hcom-token': config.token },
+      method: 'DELETE', headers: { 'x-hcom-token': config.token }, credentials: 'omit',
     }).catch(() => {});
   }
   clear(projectId: string, deleteUploaded = false): void {

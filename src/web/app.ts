@@ -514,8 +514,8 @@ const state = {
   usageActiveTab: null as ProviderUsageSnapshot['id'] | null,
   usageRefreshTimer: null as number | null,
   usageHoverHideTimer: null as number | null,
-  eventSource: null as EventSource | null,
-  globalEventSource: null as EventSource | null,
+  eventSource: null as HeaderSseClient | null,
+  globalEventSource: null as HeaderSseClient | null,
   unreadCompletedProjects: new Set<string>(),
   addWorkerDraft: {
     projectId: null as string | null,
@@ -966,7 +966,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
     'x-hcom-token': state.config.token,
     ...(init?.body ? { 'content-type': 'application/json' } : {}),
   };
-  const res = await fetch(`${state.config.baseUrl}${path}`, { ...init, headers });
+  const res = await fetch(`${state.config.baseUrl}${path}`, { ...init, headers, credentials: 'omit' });
   const data = await res.json().catch(() => ({})) as Record<string, unknown>;
   if (!res.ok) {
     throw new Error(typeof data.error === 'string' ? data.error : t('요청 실패 ({status})', { status: res.status }));
@@ -5221,13 +5221,127 @@ function scheduleProjectsListRefresh(): void {
   }, 220);
 }
 
+interface HeaderSseClient {
+  onopen: (() => void) | null;
+  onerror: (() => void) | null;
+  addEventListener(type: string, listener: (event: MessageEvent<string>) => void): void;
+  close(): void;
+}
+
+// 포트 간 공유되는 인증 쿠키를 쓰지 않고 x-hcom-token 헤더로만 SSE를 연결한다.
+function createHeaderEventSource(url: string, getToken: () => string): HeaderSseClient {
+  const listeners = new Map<string, Array<(event: MessageEvent<string>) => void>>();
+  let closed = false;
+  let controller: AbortController | null = null;
+  let reconnectTimer: number | null = null;
+  let lastEventId = '';
+
+  const client: HeaderSseClient = {
+    onopen: null,
+    onerror: null,
+    addEventListener(type, listener) {
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
+    },
+    close() {
+      closed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      controller?.abort();
+      controller = null;
+    },
+  };
+
+  const dispatch = (eventName: string, data: string): void => {
+    const targets = listeners.get(eventName);
+    if (!targets || targets.length === 0) return;
+    const evt = { data, type: eventName, lastEventId } as MessageEvent<string>;
+    for (const fn of targets) {
+      try { fn(evt); } catch {}
+    }
+  };
+
+  const scheduleReconnect = (): void => {
+    if (closed || reconnectTimer !== null) return;
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      void connect();
+    }, 1500);
+  };
+
+  const connect = async (): Promise<void> => {
+    if (closed) return;
+    const ctrl = new AbortController();
+    controller = ctrl;
+    try {
+      const headers: Record<string, string> = {
+        'x-hcom-token': getToken(),
+        accept: 'text/event-stream',
+      };
+      if (lastEventId) headers['last-event-id'] = lastEventId;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+        credentials: 'omit',
+        signal: ctrl.signal,
+      });
+      if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
+      if (closed) return;
+      client.onopen?.();
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, '\n');
+        let sep = buffer.indexOf('\n\n');
+        while (sep >= 0) {
+          const rawBlock = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of rawBlock.split('\n')) {
+            if (!line || line.startsWith(':')) continue;
+            const colon = line.indexOf(':');
+            const field = colon >= 0 ? line.slice(0, colon) : line;
+            const val = colon >= 0 ? line.slice(colon + 1).replace(/^ /, '') : '';
+            if (field === 'event' && val) eventName = val;
+            else if (field === 'data') dataLines.push(val);
+            else if (field === 'id') lastEventId = val;
+          }
+          if (dataLines.length > 0) dispatch(eventName, dataLines.join('\n'));
+          sep = buffer.indexOf('\n\n');
+        }
+      }
+      if (!closed) {
+        client.onerror?.();
+        scheduleReconnect();
+      }
+    } catch {
+      if (!closed) {
+        client.onerror?.();
+        scheduleReconnect();
+      }
+    }
+  };
+
+  void connect();
+  return client;
+}
+
 function connectGlobalSse(): void {
   if (state.globalEventSource) {
     state.globalEventSource.close();
     state.globalEventSource = null;
   }
   const url = `${state.config.baseUrl}/api/events`;
-  const source = new EventSource(url);
+  const source = createHeaderEventSource(url, () => state.config.token);
   state.globalEventSource = source;
   let globalDisconnected = false;
   source.onerror = () => { globalDisconnected = true; };
@@ -5281,7 +5395,7 @@ function connectGlobalSse(): void {
 function connectSse(projectId: string, afterSeq: number): void {
   closeSse();
   const url = `${state.config.baseUrl}/api/projects/${encodeURIComponent(projectId)}/events?afterSeq=${afterSeq}`;
-  const source = new EventSource(url);
+  const source = createHeaderEventSource(url, () => state.config.token);
   state.eventSource = source;
   let sseDisconnected = false;
   source.onerror = () => { sseDisconnected = true; projectSseDisconnected = true; renderSessionActivity(); };
@@ -8421,7 +8535,6 @@ async function bootstrap(): Promise<void> {
     } catch {}
   }
 
-  await api('/api/auth/session', { method: 'POST' });
   try { state.usageAccess = await api<{ claude: boolean; gemini: boolean }>('/api/usage/access'); } catch {}
   try {
     const settings = await api<{ language: 'ko' | 'en' }>('/api/settings');

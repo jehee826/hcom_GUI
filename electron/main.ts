@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -197,18 +197,6 @@ async function startApp(): Promise<void> {
   });
 
   mainWindow = createWindow(serverHandle.baseUrl);
-
-  const testInfoFile = process.env.HCOM_GUI_TEST_INFO_FILE?.trim();
-  if (testInfoFile) {
-    mkdirSync(dirname(resolve(testInfoFile)), { recursive: true });
-    writeFileSync(resolve(testInfoFile), JSON.stringify({
-      baseUrl: serverHandle.baseUrl,
-      token: serverHandle.token,
-      version: app.getVersion(),
-      dataDir,
-      pid: process.pid,
-    }, null, 2), 'utf8');
-  }
 }
 
 const gotSingleInstanceLock = process.env.HCOM_GUI_ALLOW_MULTI_INSTANCE === '1'

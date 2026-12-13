@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -9,6 +9,7 @@ export const MAX_ATTACHMENTS = 6;
 export const MAX_VIDEO_FRAMES = 6;
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+export const MAX_PROJECT_ATTACHMENT_BYTES = 500 * 1024 * 1024;
 const FORMATS: Record<string, { kind: 'image' | 'video'; ext: string }> = {
   'image/png': { kind: 'image', ext: 'png' },
   'image/jpeg': { kind: 'image', ext: 'jpg' },
@@ -40,11 +41,52 @@ function validSignature(mime: string, data: Buffer): boolean {
 
 export class AttachmentStore {
   private readonly dataDir: string;
-  constructor(dataDir: string) { this.dataDir = dataDir; }
+  private readonly maxProjectBytes: number;
+  constructor(dataDir: string, maxProjectBytes = MAX_PROJECT_ATTACHMENT_BYTES) {
+    this.dataDir = dataDir;
+    this.maxProjectBytes = maxProjectBytes;
+  }
+
+  private projectRoot(projectId: string): string {
+    if (!/^[\w-]+$/.test(projectId)) throw new AttachmentError('유효하지 않은 프로젝트 ID입니다.');
+    return resolve(this.dataDir, 'projects', projectId, 'attachments');
+  }
+
+  async projectUsageBytes(projectId: string): Promise<number> {
+    const root = this.projectRoot(projectId);
+    const walk = async (dir: string): Promise<number> => {
+      let entries;
+      try { entries = await readdir(dir, { withFileTypes: true }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+        throw error;
+      }
+      let total = 0;
+      for (const entry of entries) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) total += await walk(full);
+        else if (entry.isFile()) {
+          const info = await stat(full).catch(() => null);
+          if (info) total += info.size;
+        }
+      }
+      return total;
+    };
+    return walk(root);
+  }
+
+  private async remainingQuota(projectId: string): Promise<number> {
+    const used = await this.projectUsageBytes(projectId);
+    const remaining = this.maxProjectBytes - used;
+    if (remaining <= 0) {
+      throw new AttachmentError('프로젝트 첨부 저장 용량 한도를 초과했습니다.', 413);
+    }
+    return remaining;
+  }
 
   private directory(projectId: string, id: string): string {
     if (!/^[\w-]+$/.test(projectId) || !/^[0-9a-f-]{36}$/.test(id)) throw new AttachmentError('유효하지 않은 첨부 ID입니다.');
-    const root = resolve(this.dataDir, 'projects', projectId, 'attachments');
+    const root = this.projectRoot(projectId);
     const target = resolve(root, id);
     if (target !== join(root, id)) throw new AttachmentError('유효하지 않은 첨부 경로입니다.');
     return target;
@@ -69,11 +111,14 @@ export class AttachmentStore {
   async upload(projectId: string, name: string, mime: string, input: Readable): Promise<AttachmentRecord> {
     const format = FORMATS[mime];
     if (!format) throw new AttachmentError('지원하지 않는 첨부 형식입니다. PNG, JPEG, WebP, MP4, WebM, MOV를 사용하세요.');
+    const remaining = await this.remainingQuota(projectId);
+    const maxFileBytes = format.kind === 'video' ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+    const effectiveLimit = Math.min(maxFileBytes, remaining);
     const id = randomUUID();
     const dir = this.directory(projectId, id);
     await mkdir(dir, { recursive: true });
     try {
-      const size = await this.receive(input, join(dir, 'content.' + format.ext), mime, format.kind === 'video' ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES);
+      const size = await this.receive(input, join(dir, 'content.' + format.ext), mime, effectiveLimit);
       const record: AttachmentRecord = { id, name: name.replace(/[\u0000-\u001f\u007f/\\]/g, '_').slice(0, 200) || 'attachment.' + format.ext, kind: format.kind, mime, size, frames: [] };
       await writeFile(join(dir, 'metadata.json'), JSON.stringify(record), { flag: 'wx' });
       return record;
@@ -98,10 +143,11 @@ export class AttachmentStore {
     if (record.kind !== 'video' || !Number.isFinite(time) || time < 0) throw new AttachmentError('유효하지 않은 동영상 프레임입니다.');
     if (record.frames.length >= MAX_VIDEO_FRAMES) throw new AttachmentError('동영상 프레임은 최대 6장입니다.');
     const dir = this.directory(projectId, id);
+    const remaining = await this.remainingQuota(projectId);
     const index = record.frames.length;
     const target = join(dir, 'frame-' + index + '.jpg');
     try {
-      await this.receive(input, target, 'image/jpeg', MAX_IMAGE_BYTES);
+      await this.receive(input, target, 'image/jpeg', Math.min(MAX_IMAGE_BYTES, remaining));
       const updated = { ...record, frames: [...record.frames, { index, time }] };
       await writeFile(join(dir, 'metadata.json'), JSON.stringify(updated));
       return updated;
