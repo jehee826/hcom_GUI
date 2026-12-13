@@ -19,7 +19,12 @@ await build({
   projectDir: root, targets: Platform.WINDOWS.createTarget('nsis', Arch.x64), publish: 'never',
   config: {
     appId: testing ? 'com.hcomgui.installertest' : manifest.build.appId,
-    ...(testing ? { extraMetadata: { name: 'hcom-gui-installertest' } } : {}),
+    ...((testing || devBuild) ? {
+      extraMetadata: {
+        ...(testing ? { name: 'hcom-gui-installertest' } : {}),
+        ...(devBuild ? { hcomDisplayVersion: manifest.version + 'b' } : {}),
+      },
+    } : {}),
     productName, directories: { output: payloadDir },
     win: { executableName: productName },
     nsis: { guid, shortcutName: productName, artifactName: 'payload.exe', runAfterFinish: false },
@@ -38,7 +43,9 @@ await writeFile(join(stage, 'ui', 'index.html'), html);
 await writeFile(join(output, 'payload.json'), JSON.stringify({
   guid, productName, executable: productName + '.exe', shortcutName: productName,
   cacheDir: (testing ? 'hcom-gui-installertest' : manifest.name) + '-updater',
-  version: manifest.version, sha256,
+  version: manifest.version,
+  displayVersion: manifest.version + (devBuild ? 'b' : ''),
+  sha256,
   executableSha256: createHash('sha256').update(await readFile(join(payloadDir, 'win-unpacked', productName + '.exe'))).digest('hex'),
 }, null, 2));
 await writeFile(join(stage, 'package.json'), JSON.stringify({

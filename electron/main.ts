@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,6 +55,17 @@ function resolveCodexModel(): string | undefined {
 function resolveCodexEffort(): string | undefined {
   const raw = process.env.HCOM_GUI_EFFORT?.trim();
   return raw || undefined;
+}
+
+function resolveDisplayVersion(): string {
+  try {
+    const pkgPath = resolve(DIST_DIR, '..', 'package.json');
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { hcomDisplayVersion?: unknown };
+    if (typeof pkg.hcomDisplayVersion === 'string' && pkg.hcomDisplayVersion.trim()) {
+      return pkg.hcomDisplayVersion.trim();
+    }
+  } catch {}
+  return app.getVersion();
 }
 
 function resolveCodexSandbox(): CodexSandboxMode {
@@ -161,9 +172,11 @@ async function startApp(): Promise<void> {
     workerSettings,
   });
 
+  const displayVersion = resolveDisplayVersion();
+
   serverHandle = await startGuiServer({
     manager,
-    appVersion: app.getVersion(),
+    appVersion: displayVersion,
     staticDir: WEB_DIR,
     codexCommand,
   });
@@ -178,7 +191,7 @@ async function startApp(): Promise<void> {
     return {
       baseUrl: serverHandle!.baseUrl,
       token: serverHandle!.token,
-      version: app.getVersion(),
+      version: displayVersion,
       dataDir,
     };
   });
