@@ -75,7 +75,7 @@ class Installer {
     return {
       installPath: installedPath || this.config.defaultPath,
       operation: installedPath ? 'update' : 'install',
-      version: this.config.version, dataPath: this.config.dataPath,
+      version: this.config.displayVersion || this.config.version, dataPath: this.config.dataPath,
     };
   }
   async install(options, progress) {
