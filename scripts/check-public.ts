@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { sessionEnvironment } from '../src/session-env.ts';
 
 const git = (...args: string[]) => execFileSync('git', args, {
@@ -39,6 +40,8 @@ const BLOCKED_PATH_PATTERNS: readonly RegExp[] = [
   /\.(?:pem|key|p12|pfx)$/i,
 ];
 
+const BINARY_EXT_RE = /\.(?:png|ico|bmp|jpg|jpeg|webp|gif|woff2?|ttf|eot|exe|dll|zip|asar|pdf)$/i;
+
 const SECRET_LINE_PATTERNS: ReadonlyArray<{ readonly label: string; readonly regex: RegExp }> = [
   { label: '개인키 헤더', regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
   { label: 'GitHub 토큰', regex: /\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,})\b/ },
@@ -78,8 +81,34 @@ function scanPatchForSecrets(patch: string): boolean {
   return found;
 }
 
+function scanTrackedTreeForSecrets(files: readonly string[]): boolean {
+  let found = false;
+  for (const file of files) {
+    if (file === 'package-lock.json' || BINARY_EXT_RE.test(file)) continue;
+    let content: string;
+    try {
+      content = readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]!;
+      if (isSyntheticExemptLine(file, line)) continue;
+      for (const rule of SECRET_LINE_PATTERNS) {
+        if (rule.regex.test(line)) {
+          console.error(`[공개 검사] 최종 트리 ${file}:${i + 1}: 민감 패턴(${rule.label})이 포함되어 있습니다.`);
+          found = true;
+        }
+      }
+    }
+  }
+  return found;
+}
+
 const args = process.argv.slice(2);
 const stagedOnly = args.includes('--staged');
+const fullTree = args.includes('--full-tree');
 const baseArg = args.find(arg => !arg.startsWith('--'));
 let failed = false;
 
@@ -133,6 +162,10 @@ if (stagedOnly) {
   const stagedPatch = git('diff', '--cached', '--no-color', '--unified=0');
   if (stagedPatch && scanPatchForSecrets(stagedPatch)) failed = true;
 
+  if (fullTree && scanTrackedTreeForSecrets(trackedFiles)) {
+    failed = true;
+  }
+
   if (failed) process.exitCode = 1;
-  else console.log(`[공개 검사] 신규 커밋 ${commits.length}개 이메일·경로·민감 패턴 검사 통과`);
+  else console.log(`[공개 검사] 신규 커밋 ${commits.length}개 이메일·경로·민감 패턴${fullTree ? ' 및 최종 트리' : ''} 검사 통과`);
 }

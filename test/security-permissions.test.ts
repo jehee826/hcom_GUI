@@ -290,3 +290,113 @@ test('위임을 포함한 동일 요청도 다음 검토 턴 전에 권한 변�
     assert.equal(closed, 1);
   } finally { await manager.shutdownAll(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test('부모 턴 취소 시 즉시 실행된 네이티브 AGY 자식 프로세스가 실제로 종료되고 낮춘 권한이 재사용 없이 적용된다', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-security-agy-abort-'));
+  const folder = join(root, 'project'); mkdirSync(folder);
+  const originalSpawn = childProcess.spawn;
+  const spawnedArgs: string[][] = [];
+  let childPid: number | undefined;
+  let resolveSpawned!: () => void;
+  const childSpawned = new Promise<void>(resolve => { resolveSpawned = resolve; });
+  let releaseParent!: () => void;
+  const parentGate = new Promise<void>(resolve => { releaseParent = resolve; });
+  let cancelMode = true;
+  let manager!: ProjectManager;
+  let projectId = '';
+  let workerId = '';
+
+  const isPidAlive = (pid: number): boolean => {
+    try { process.kill(pid, 0); return true; }
+    catch { return false; }
+  };
+
+  t.mock.method(childProcess, 'spawn', ((command: string, args?: readonly string[], options?: childProcess.SpawnOptions) => {
+    if (command === 'mock-real-agy') {
+      spawnedArgs.push([...(args ?? [])]);
+      const script = cancelMode
+        ? 'process.stdin.resume(); setInterval(() => {}, 1000);'
+        : 'let buf=""; process.stdin.setEncoding("utf8"); process.stdin.on("data", c => buf += c); process.stdin.on("end", () => { console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", conversation_id: "agy-conv-real", response: "ok-read-only" } })); });';
+      const realChild = originalSpawn(process.execPath, ['-e', script], {
+        cwd: options?.cwd,
+        env: options?.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      if (cancelMode && realChild.pid) {
+        childPid = realChild.pid;
+        resolveSpawned();
+      }
+      return realChild;
+    }
+    return originalSpawn(command, args ?? [], options ?? {});
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+
+  manager = new ProjectManager({
+    dataDir: join(root, 'data'),
+    codexCommand: 'unused',
+    agyCommand: 'mock-real-agy',
+    agyWorkerMode: 'native',
+    createHcom: fakeHcom,
+    createAgyOrchestrator: async (options: AgyOrchestratorOptions) => AgyOrchestratorSession.connect({ ...options, command: 'mock-real-agy' }),
+    createCodex: async options => ({
+      isAlive: () => true,
+      async startThread() { return 'parent-thread'; },
+      async resumeThread(id) { return id; },
+      async runTurn(input, signal) {
+        if ('text' in input) {
+          const del = await options.onToolCall!({ callId: 'c-abort-del', tool: 'delegate_work', arguments: { workerId, task: '장기 작업' } });
+          assert.equal(del.success, true);
+          if (cancelMode) {
+            await new Promise<void>((resolve, reject) => {
+              const onAbort = () => reject(new Error('parent aborted'));
+              if (signal?.aborted) { onAbort(); return; }
+              signal?.addEventListener('abort', onAbort, { once: true });
+              void parentGate.then(() => resolve());
+            });
+          }
+          return { threadId: 'parent-thread', turnId: 't-del', status: 'completed' };
+        }
+        return { threadId: 'parent-thread', turnId: 't-rev', status: 'completed', finalText: `done:${input.toolOutput.output}` };
+      },
+      async close() {},
+    }),
+  });
+
+  try {
+    const snap = manager.registerProject(folder);
+    projectId = snap.project.projectId;
+    workerId = snap.workers[0]!.workerId;
+    // 1. 워커를 always-proceed로 명시 설정한 뒤 부모 요청 시작 -> delegate_work 즉시 실제 자식 프로세스 기동
+    await manager.updateWorkerSettings(projectId, workerId, { permissionMode: 'always-proceed', applyNow: false });
+    const reqPromise = manager.submitRequest(projectId, 'req-cancel-real', '워커에 위임해줘');
+    await childSpawned;
+    assert.ok(childPid && isPidAlive(childPid), '네이티브 AGY 워커 자식 프로세스가 실제로 실행 중이어야 합니다.');
+    assert.equal(spawnedArgs[0]!.includes('--dangerously-skip-permissions'), true);
+
+    // 2. 부모 턴 취소 -> 실제 OS 자식 프로세스 종료 확인
+    await manager.cancelRequest(projectId, 'req-cancel-real');
+    const cancelled = await reqPromise.catch(() => manager.getRequest(projectId, 'req-cancel-real'));
+    assert.equal(cancelled?.status, 'cancelled');
+    for (let i = 0; i < 40 && isPidAlive(childPid!); i++) await new Promise(r => setTimeout(r, 50));
+    assert.equal(isPidAlive(childPid!), false, '부모 턴 취소 후 네이티브 AGY 자식 프로세스가 실제로 종료되어야 합니다.');
+    assert.equal(manager.store.getWorker(projectId, workerId)?.status, 'ready');
+
+    // 3. 권한을 read-only로 낮춘 뒤 재실행 -> 이전 always-proceed 클라이언트를 재사용하지 않고 --sandbox로 실행됨
+    cancelMode = false;
+    await manager.updateWorkerSettings(projectId, workerId, { permissionMode: 'read-only', applyNow: false });
+    const nextReq = await manager.submitRequest(projectId, 'req-lowered-perm', '읽기 전용으로 다시 작업');
+    assert.equal(nextReq.status, 'completed');
+    assert.match(nextReq.finalText ?? '', /ok-read-only/);
+    assert.equal(spawnedArgs.length, 2);
+    assert.equal(spawnedArgs[1]!.includes('--dangerously-skip-permissions'), false);
+    assert.equal(spawnedArgs[1]!.includes('--sandbox'), true);
+  } finally {
+    releaseParent();
+    await manager.shutdownAll();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
