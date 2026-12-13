@@ -16,7 +16,8 @@
     "dist": "npm run dist:installer",
     "dist:installer": "npm run build && node scripts/package-installer.ts",
     "test": "node scripts/test.ts",
-    "check:public": "node scripts/check-public.ts"
+    "check:public": "node scripts/check-public.ts",
+    "check:public:staged": "node scripts/check-public.ts --staged"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
