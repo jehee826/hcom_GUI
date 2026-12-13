@@ -134,11 +134,16 @@ test('Electron IPC 발신자·메인 프레임·정확한 Origin 및 파일 위�
   assert.throws(() => assertAuthorizedIpcEvent({ sender: expectedWc, senderFrame: nullOriginFrame }, { mainFrame: nullOriginFrame }, 'http://127.0.0.1:43120'));
   assert.throws(() => assertAuthorizedIpcEvent({ sender: expectedWc, senderFrame: mainFrame }, null, 'http://127.0.0.1:43120'));
 
-  // Electron 메인 프로세스의 3개 IPC 핸들러 모두 authorizeIpc 호출 확인
+  // Electron 메인 프로세스의 3개 IPC 핸들러 모두 authorizeIpc 호출 및 webview·리다이렉트 차단 확인
   const electronMain = readFileSync(join(process.cwd(), 'electron', 'main.ts'), 'utf8');
   assert.match(electronMain, /ipcMain\.handle\('hcomGui:getConfig'[\s\S]{0,80}authorizeIpc\(event\)/);
   assert.match(electronMain, /ipcMain\.handle\('hcomGui:revealLocalFile'[\s\S]{0,80}authorizeIpc\(event\)/);
   assert.match(electronMain, /ipcMain\.handle\('hcomGui:pickFolder'[\s\S]{0,80}authorizeIpc\(event\)/);
+  assert.ok(electronMain.includes("'will-redirect'"));
+  assert.ok(electronMain.includes("'will-attach-webview'"));
+  // 서버 CSP가 불필요한 임의 로컬 포트 대신 connect-src 'self'만 허용하는지 확인
+  const serverSrc = readFileSync(join(process.cwd(), 'src', 'server', 'index.ts'), 'utf8');
+  assert.ok(serverSrc.includes("connect-src 'self';"));
 
   // 허용 루트 검사(내부 파일 허용, 외부 파일·외부 심볼릭 링크 차단)
   const root = mkdtempSync(join(tmpdir(), 'hcom-ipc-roots-'));

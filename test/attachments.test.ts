@@ -140,6 +140,25 @@ test('프로젝트 누적 첨부 저장 용량 한도와 업로드 빈도 제한
     const afterFailure = await rollbackStore.upload('proj-rollback', 'ok.png', 'image/png', Readable.from([png]));
     assert.equal(afterFailure.size, png.length);
 
+    // 진행 중 업로드와 기존 첨부 삭제가 겹쳐도 프로젝트 용량 계산이 정확하게 유지된다
+    const twoFileBudget = (png.length + 180) * 2;
+    const overlapStore = new AttachmentStore(root, twoFileBudget);
+    const first = await overlapStore.upload('proj-overlap', 'one.png', 'image/png', Readable.from([png]));
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+    const slowUpload = overlapStore.upload('proj-overlap', 'two.png', 'image/png', Readable.from((async function* () {
+      yield png.subarray(0, 20);
+      await slowGate;
+      yield png.subarray(20);
+    })()));
+    await new Promise(resolve => setTimeout(resolve, 15));
+    await overlapStore.remove('proj-overlap', first.id);
+    const thirdWhileSlow = await overlapStore.upload('proj-overlap', 'three.png', 'image/png', Readable.from([png]));
+    releaseSlow();
+    const second = await slowUpload;
+    assert.ok(second.id && thirdWhileSlow.id);
+    assert.ok(await overlapStore.projectUsageBytes('proj-overlap') <= twoFileBudget);
+
     // 2. 업로드 빈도 제한 초과 시 429 거부
     const dataDir = join(root, 'srv-data');
     mkdirSync(join(root, 'proj'));

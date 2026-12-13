@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ProjectManager, type CodexClient, type HcomClient } from '../src/runtime/index.ts';
-import { compareSemver, createCliUpdateManager, extractSemver } from '../src/server/cli-updates.ts';
+import { compareSemver, createCliUpdateManager, extractSemver, resolveTrustedNpmRunner, runDefaultCliUpdate } from '../src/server/cli-updates.ts';
 import type { CliDiagnostics } from '../src/server/diagnostics.ts';
 import { startGuiServer } from '../src/server/index.ts';
 
@@ -148,6 +148,72 @@ test('GET /api/cli-updates와 POST /api/cli-updates/:cli/update가 업데이트 
   } finally {
     await srv.close();
     await manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows npm 폴백은 검증된 node.exe + npm-cli.js 쌍만 인자 배열로 실행하고 미확인 시 차단하며 업데이트 후 버전을 재확인한다', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-npm-runner-'));
+  try {
+    // 1. 신뢰 가능한 node.exe + sibling npm-cli.js 검증 및 비정상 실행 파일(hcom_gui.exe) 거부
+    const goodDir = join(root, 'nodejs');
+    const npmBinDir = join(goodDir, 'node_modules', 'npm', 'bin');
+    mkdirSync(npmBinDir, { recursive: true });
+    const fakeNode = join(goodDir, 'node.exe');
+    const fakeNpmCli = join(npmBinDir, 'npm-cli.js');
+    writeFileSync(fakeNode, 'stub');
+    writeFileSync(fakeNpmCli, '// stub');
+
+    const badAppExe = join(root, 'hcom_gui.exe');
+    writeFileSync(badAppExe, 'stub');
+    const badNodeOnly = join(root, 'orphan', 'node.exe');
+    mkdirSync(join(root, 'orphan'), { recursive: true });
+    writeFileSync(badNodeOnly, 'stub');
+
+    assert.equal(await resolveTrustedNpmRunner({ platform: 'win32', candidateNodePaths: [badAppExe, badNodeOnly] }), null);
+    const resolved = await resolveTrustedNpmRunner({ platform: 'win32', candidateNodePaths: [badAppExe, fakeNode] });
+    assert.ok(resolved);
+    assert.equal(resolved.executable.toLowerCase(), fakeNode.toLowerCase());
+    assert.deepEqual(resolved.baseArgs.map(a => a.toLowerCase()), [fakeNpmCli.toLowerCase()]);
+
+    // 2. 가짜 실행기 테스트: codex update 미지원 시 verified node.exe + npm-cli.js로 고정 버전 실행
+    const diag: CliDiagnostics = {
+      codex: { ok: true, path: 'C:\\Users\\test\\AppData\\Roaming\\npm\\codex.cmd', version: 'codex-cli 0.120.0', authenticated: true },
+      hcom: { ok: true, path: 'hcom', version: 'hcom 0.7.31' },
+      agy: { ok: true, path: 'agy', version: '1.5.26', authenticated: true },
+    };
+    const calls: Array<{ file: string; args: readonly string[] }> = [];
+    const okRes = await runDefaultCliUpdate('codex', diag, '0.121.0', {
+      resolveNpmRunner: async () => resolved,
+      execFile: async (file, args) => {
+        calls.push({ file, args });
+        if (args[0] === 'update') throw new Error('unrecognized subcommand update');
+        return { stdout: 'added 1 package', stderr: '' };
+      },
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]!.file, resolved.executable);
+    assert.deepEqual(calls[1]!.args, [resolved.baseArgs[0]!, 'install', '-g', '@openai/codex@0.121.0']);
+
+    // 3. 신뢰할 수 있는 Node/npm 미확인 시 폴백 차단 + 수동 안내
+    const blockedRes = await runDefaultCliUpdate('codex', diag, '0.121.0', {
+      resolveNpmRunner: async () => null,
+      execFile: async () => { throw new Error('unrecognized subcommand update'); },
+    });
+    assert.equal(blockedRes.ok, false);
+    assert.match(blockedRes.message, /npm install -g @openai\/codex@0\.121\.0/);
+
+    // 4. 업데이트 명령이 0으로 끝나도 실제 설치 버전이 오르지 않았으면 실패로 판정
+    const staleMgr = createCliUpdateManager({
+      getDiagnostics: () => diag,
+      fetchLatest: async key => (key === 'codex' ? '0.121.0' : null),
+      runUpdate: async () => ({ ok: true, output: 'noop', message: 'ok' }),
+    });
+    const staleResult = await staleMgr.update('codex', '0.121.0');
+    assert.equal(staleResult.ok, false);
+    assert.match(staleResult.message, /확인되지 않았습니다/);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
