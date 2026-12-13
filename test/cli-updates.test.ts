@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ProjectManager, type CodexClient, type HcomClient } from '../src/runtime/index.ts';
-import { compareSemver, createCliUpdateManager, extractSemver, resolveTrustedNpmRunner, runDefaultCliUpdate } from '../src/server/cli-updates.ts';
+import { classifyCodexInstall, compareSemver, createCliUpdateManager, extractSemver, resolveTrustedNpmRunner, runDefaultCliUpdate } from '../src/server/cli-updates.ts';
 import type { CliDiagnostics } from '../src/server/diagnostics.ts';
 import { startGuiServer } from '../src/server/index.ts';
 
@@ -37,6 +37,13 @@ test('GET /api/cli-updates와 POST /api/cli-updates/:cli/update가 업데이트 
 
   const cliUpdates = createCliUpdateManager({
     getDiagnostics,
+    platform: 'win32',
+    resolveNpmRunner: async () => ({
+      executable: 'C:\\Program Files\\nodejs\\node.exe',
+      baseArgs: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js'],
+      nodeVersion: '24.14.0',
+      npmVersion: '11.9.0',
+    }),
     fetchLatest: async key => (key === 'hcom' ? '0.7.32' : key === 'codex' ? '0.121.0' : null),
     runUpdate: async (key, _diag, targetVersion) => {
       updateCalls++;
@@ -152,67 +159,95 @@ test('GET /api/cli-updates와 POST /api/cli-updates/:cli/update가 업데이트 
   }
 });
 
-test('Windows npm 폴백은 검증된 node.exe + npm-cli.js 쌍만 인자 배열로 실행하고 미확인 시 차단하며 업데이트 후 버전을 재확인한다', async () => {
+test('Windows npm 폴백은 OS 신뢰 설치 위치와 실실행 검증을 통과한 Node/npm만 허용하고 설치 형태·버전 차이를 명확히 구분한다', async () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'hcom-npm-runner-')));
   try {
-    // 1. 신뢰 가능한 node.exe + sibling npm-cli.js 검증 및 비정상 실행 파일(hcom_gui.exe) 거부
-    const goodDir = join(root, 'nodejs');
-    const npmBinDir = join(goodDir, 'node_modules', 'npm', 'bin');
-    mkdirSync(npmBinDir, { recursive: true });
-    const fakeNode = join(goodDir, 'node.exe');
-    const fakeNpmCli = join(npmBinDir, 'npm-cli.js');
-    writeFileSync(fakeNode, 'stub');
-    writeFileSync(fakeNpmCli, '// stub');
+    // 1. 설치 형태 분류 확인
+    assert.equal(classifyCodexInstall('C:\\Users\\test\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe', 'win32'), 'desktop-exe');
+    assert.equal(classifyCodexInstall('C:\\Tools\\codex.exe', 'win32'), 'native-exe');
+    assert.equal(classifyCodexInstall('C:\\Users\\test\\AppData\\Roaming\\npm\\codex.cmd', 'win32'), 'npm-wrapper');
+    assert.equal(classifyCodexInstall('C:\\Users\\test\\codex-script', 'win32'), 'unsupported');
 
-    const badAppExe = join(root, 'hcom_gui.exe');
-    writeFileSync(badAppExe, 'stub');
-    const badNodeOnly = join(root, 'orphan', 'node.exe');
-    mkdirSync(join(root, 'orphan'), { recursive: true });
-    writeFileSync(badNodeOnly, 'stub');
+    // 2. 내용이 'stub'인 가짜 node.exe는 실제 실행 검증에서 반드시 거부된다
+    const stubDir = join(root, 'stub-nodejs');
+    const stubNpmDir = join(stubDir, 'node_modules', 'npm');
+    mkdirSync(join(stubNpmDir, 'bin'), { recursive: true });
+    writeFileSync(join(stubDir, 'node.exe'), 'stub');
+    writeFileSync(join(stubNpmDir, 'package.json'), JSON.stringify({ name: 'npm' }));
+    writeFileSync(join(stubNpmDir, 'bin', 'npm-cli.js'), '// stub');
+    assert.equal(await resolveTrustedNpmRunner({ platform: 'win32', trustedRoots: [stubDir] }), null);
 
-    assert.equal(await resolveTrustedNpmRunner({ platform: 'win32', candidateNodePaths: [badAppExe, badNodeOnly] }), null);
-    const resolved = await resolveTrustedNpmRunner({ platform: 'win32', candidateNodePaths: [badAppExe, fakeNode] });
-    assert.ok(resolved);
-    assert.equal(resolved.executable.toLowerCase(), fakeNode.toLowerCase());
-    assert.deepEqual(resolved.baseArgs.map(a => a.toLowerCase()), [fakeNpmCli.toLowerCase()]);
+    // 3. package.json 이름이 npm이 아닌 경우 거부 + 검증 통과 모의 실행기 허용
+    writeFileSync(join(stubNpmDir, 'package.json'), JSON.stringify({ name: 'not-npm' }));
+    const badPkg = await resolveTrustedNpmRunner({
+      platform: 'win32',
+      trustedRoots: [stubDir],
+      execFile: async (_file, args) => ({ stdout: args[0] === '-p' ? '24.14.0\n' : '11.9.0\n', stderr: '' }),
+    });
+    assert.equal(badPkg, null);
 
-    // 2. 가짜 실행기 테스트: codex update 미지원 시 verified node.exe + npm-cli.js로 고정 버전 실행
-    const diag: CliDiagnostics = {
+    writeFileSync(join(stubNpmDir, 'package.json'), JSON.stringify({ name: 'npm' }));
+    const verified = await resolveTrustedNpmRunner({
+      platform: 'win32',
+      trustedRoots: [stubDir],
+      execFile: async (_file, args) => ({ stdout: args[0] === '-p' ? '24.14.0\n' : '11.9.0\n', stderr: '' }),
+    });
+    assert.ok(verified);
+    assert.equal(verified.executable.toLowerCase(), join(stubDir, 'node.exe').toLowerCase());
+    assert.equal(verified.nodeVersion, '24.14.0');
+    assert.equal(verified.npmVersion, '11.9.0');
+
+    // 4. Windows .cmd(npm-wrapper) 설치는 codex.cmd 직접 실행(EINVAL)을 시도하지 않고 검증된 node + npm-cli.js로 바로 실행한다
+    const npmCodexDiag: CliDiagnostics = {
       codex: { ok: true, path: 'C:\\Users\\test\\AppData\\Roaming\\npm\\codex.cmd', version: 'codex-cli 0.120.0', authenticated: true },
       hcom: { ok: true, path: 'hcom', version: 'hcom 0.7.31' },
       agy: { ok: true, path: 'agy', version: '1.5.26', authenticated: true },
     };
     const calls: Array<{ file: string; args: readonly string[] }> = [];
-    const okRes = await runDefaultCliUpdate('codex', diag, '0.121.0', {
-      resolveNpmRunner: async () => resolved,
+    const okRes = await runDefaultCliUpdate('codex', npmCodexDiag, '0.121.0', {
+      platform: 'win32',
+      resolveNpmRunner: async () => verified,
       execFile: async (file, args) => {
         calls.push({ file, args });
-        if (args[0] === 'update') throw new Error('unrecognized subcommand update');
         return { stdout: 'added 1 package', stderr: '' };
       },
     });
     assert.equal(okRes.ok, true);
-    assert.equal(calls.length, 2);
-    assert.equal(calls[1]!.file, resolved.executable);
-    assert.deepEqual(calls[1]!.args, [resolved.baseArgs[0]!, 'install', '-g', '@openai/codex@0.121.0']);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.file, verified.executable);
+    assert.deepEqual(calls[0]!.args, [verified.baseArgs[0]!, 'install', '-g', '@openai/codex@0.121.0']);
 
-    // 3. 신뢰할 수 있는 Node/npm 미확인 시 폴백 차단 + 수동 안내
-    const blockedRes = await runDefaultCliUpdate('codex', diag, '0.121.0', {
+    // 5. 신뢰 가능한 시스템 Node/npm이 없으면 .cmd 설치는 처음부터 수동 업데이트로 안내하고 자동 실행을 막는다
+    const blockedMgr = createCliUpdateManager({
+      getDiagnostics: () => npmCodexDiag,
+      platform: 'win32',
       resolveNpmRunner: async () => null,
-      execFile: async () => { throw new Error('unrecognized subcommand update'); },
-    });
-    assert.equal(blockedRes.ok, false);
-    assert.match(blockedRes.message, /npm install -g @openai\/codex@0\.121\.0/);
-
-    // 4. 업데이트 명령이 0으로 끝나도 실제 설치 버전이 오르지 않았으면 실패로 판정
-    const staleMgr = createCliUpdateManager({
-      getDiagnostics: () => diag,
       fetchLatest: async key => (key === 'codex' ? '0.121.0' : null),
-      runUpdate: async () => ({ ok: true, output: 'noop', message: 'ok' }),
     });
-    const staleResult = await staleMgr.update('codex', '0.121.0');
+    const blockedCheck = await blockedMgr.check(true);
+    assert.equal(blockedCheck.items.codex.canSelfUpdate, false);
+    assert.equal(blockedCheck.items.codex.updateCommand, 'npm install -g @openai/codex@0.121.0');
+    const blockedUpd = await blockedMgr.update('codex', '0.121.0');
+    assert.equal(blockedUpd.ok, false);
+    assert.match(blockedUpd.message, /npm install -g @openai\/codex@0\.121\.0/);
+
+    // 6. 업데이트 후 실제 버전 재확인: 미상승 시 실패, 요청보다 높은 버전 설치 시 요청·실제 버전을 구분해 표시한다
+    let actualCodexVer = 'codex-cli 0.120.0';
+    const verMgr = createCliUpdateManager({
+      getDiagnostics: () => ({ ...npmCodexDiag, codex: { ...npmCodexDiag.codex, version: actualCodexVer } }),
+      platform: 'win32',
+      resolveNpmRunner: async () => verified,
+      fetchLatest: async key => (key === 'codex' ? '0.121.0' : null),
+      runUpdate: async () => ({ ok: true, output: 'done', message: 'ok' }),
+    });
+    const staleResult = await verMgr.update('codex', '0.121.0');
     assert.equal(staleResult.ok, false);
-    assert.match(staleResult.message, /확인되지 않았습니다/);
+    assert.match(staleResult.message, /요청 v0\.121\.0 · 현재 v0\.120\.0/);
+
+    actualCodexVer = 'codex-cli 0.122.0';
+    const higherResult = await verMgr.update('codex', '0.121.0');
+    assert.equal(higherResult.ok, true);
+    assert.match(higherResult.message, /요청 v0\.121\.0 · 실제 설치 v0\.122\.0/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

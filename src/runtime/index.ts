@@ -2771,6 +2771,10 @@ export class ProjectManager {
           // 1-C. 위임 도구를 호출했으나 Codex 턴 자체가 비정상 종료된 경우 (중간 위임 턴의 final_answer 생략은 정상)
           if (!turnSucceededForTool) {
             abortController.abort();
+            const inflightNative = delegatedList.map(p => p.nativeAgyPromise).filter((p): p is Promise<{ replyText: string; conversationId: string | null }> => Boolean(p));
+            if (inflightNative.length > 0) {
+              await Promise.race([Promise.allSettled(inflightNative), new Promise(resolve => setTimeout(resolve, 3000))]);
+            }
             const failReason = turn.reason ?? '위임 턴이 완료되지 않았습니다.';
             for (const pending of delegatedList) {
               this.store.updateDelegation(projectId, pending.delegation.delegationId, { status: 'failed' });
@@ -3007,6 +3011,12 @@ export class ProjectManager {
       }
     } catch (error) {
       abortController.abort();
+      const inflightNative = (active?.delegations ?? [])
+        .map(p => p.nativeAgyPromise)
+        .filter((p): p is Promise<{ replyText: string; conversationId: string | null }> => Boolean(p));
+      if (inflightNative.length > 0) {
+        await Promise.race([Promise.allSettled(inflightNative), new Promise(resolve => setTimeout(resolve, 3000))]);
+      }
       const updated = this.handleRequestFailure(projectId, requestId, error);
       if (error instanceof RequestCancelledError || error instanceof WorkerTimeoutError) {
         return updated;

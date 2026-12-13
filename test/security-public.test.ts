@@ -47,6 +47,12 @@ test('SEC07 신규 커밋의 개인 이메일과 내부 문서를 공개 전 차
     git('add', 'test/accidental.test.ts');
     const stagedPass = spawnSync(process.execPath, [script, '--staged'], { cwd: root, env, windowsHide: true, encoding: 'utf8' });
     assert.equal(stagedPass.status, 0);
+    // --full-tree 옵션은 기준 커밋 이전에 이미 들어가 최종 트리에 남은 비밀 패턴(leak.txt)까지 검출한다
+    git('reset', 'HEAD', 'test/accidental.test.ts');
+    const fullTreeBase = git('rev-parse', 'HEAD');
+    const fullTreeRes = spawnSync(process.execPath, [script, fullTreeBase, '--full-tree'], { cwd: root, env, windowsHide: true, encoding: 'utf8' });
+    assert.equal(fullTreeRes.status, 1);
+    assert.match(fullTreeRes.stderr, /최종 트리 leak\.txt/);
   } finally {
     assert.equal(resolve(dirname(root)), resolve(tmpdir()));
     rmSync(root, { recursive: true, force: true });
