@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { assertAuthorizedIpcEvent, isPathWithinAllowedRoots } from '../electron/local-file.ts';
 import { sessionEnvironment } from '../src/session-env.ts';
 import { createUsageLoader, type CodexRateLimitsSnapshot } from '../src/server/usage.ts';
 import { createUsageSettings } from '../src/server/usage-settings.ts';
@@ -110,5 +111,52 @@ test('SEC05 쿠키·URL 토큰을 쓰지 않고 동일 포트 Origin과 x-hcom-t
     // Electron 메인 프로세스가 환경변수로 인증 토큰을 파일에 쓰지 않는지 확인
     const electronMain = readFileSync(join(process.cwd(), 'electron', 'main.ts'), 'utf8');
     assert.equal(electronMain.includes('HCOM_GUI_TEST_INFO_FILE'), false);
+    // 웹 부트스트랩이 URL 쿼리·해시에서 인증 토큰을 읽지 않는지 확인
+    const webApp = readFileSync(join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8');
+    assert.equal(/location\.(?:search|hash)[^\n]*get\(['"]token['"]\)/.test(webApp), false);
+    assert.equal(/new URLSearchParams\(window\.location\.(?:search|hash)/.test(webApp), false);
   } finally { await server.close(); await manager.shutdownAll(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Electron IPC 발신자·메인 프레임·정확한 Origin 및 파일 위치 열기 허용 루트를 검증한다', () => {
+  const mainFrame = { url: 'http://127.0.0.1:43120/' };
+  const subFrame = { url: 'http://127.0.0.1:43120/' };
+  const wrongOriginFrame = { url: 'http://127.0.0.1:9999/' };
+  const nullOriginFrame = { url: 'about:blank' };
+  const expectedWc = { mainFrame };
+
+  // 정상 메인 창 + 메인 프레임 + 동일 Origin 허용
+  assert.doesNotThrow(() => assertAuthorizedIpcEvent({ sender: expectedWc, senderFrame: mainFrame }, expectedWc, 'http://127.0.0.1:43120'));
+  // 다른 창·서브프레임·다른 포트·null Origin·닫힌 창 모두 차단
+  assert.throws(() => assertAuthorizedIpcEvent({ sender: { mainFrame }, senderFrame: mainFrame }, expectedWc, 'http://127.0.0.1:43120'));
+  assert.throws(() => assertAuthorizedIpcEvent({ sender: expectedWc, senderFrame: subFrame }, expectedWc, 'http://127.0.0.1:43120'));
+  assert.throws(() => assertAuthorizedIpcEvent({ sender: expectedWc, senderFrame: wrongOriginFrame }, { mainFrame: wrongOriginFrame }, 'http://127.0.0.1:43120'));
+  assert.throws(() => assertAuthorizedIpcEvent({ sender: expectedWc, senderFrame: nullOriginFrame }, { mainFrame: nullOriginFrame }, 'http://127.0.0.1:43120'));
+  assert.throws(() => assertAuthorizedIpcEvent({ sender: expectedWc, senderFrame: mainFrame }, null, 'http://127.0.0.1:43120'));
+
+  // Electron 메인 프로세스의 3개 IPC 핸들러 모두 authorizeIpc 호출 확인
+  const electronMain = readFileSync(join(process.cwd(), 'electron', 'main.ts'), 'utf8');
+  assert.match(electronMain, /ipcMain\.handle\('hcomGui:getConfig'[\s\S]{0,80}authorizeIpc\(event\)/);
+  assert.match(electronMain, /ipcMain\.handle\('hcomGui:revealLocalFile'[\s\S]{0,80}authorizeIpc\(event\)/);
+  assert.match(electronMain, /ipcMain\.handle\('hcomGui:pickFolder'[\s\S]{0,80}authorizeIpc\(event\)/);
+
+  // 허용 루트 검사(내부 파일 허용, 외부 파일·외부 심볼릭 링크 차단)
+  const root = mkdtempSync(join(tmpdir(), 'hcom-ipc-roots-'));
+  try {
+    const projectDir = join(root, 'project');
+    const outsideDir = join(root, 'outside');
+    mkdirSync(projectDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    const insideFile = join(projectDir, 'inside.txt');
+    const outsideFile = join(outsideDir, 'secret.txt');
+    writeFileSync(insideFile, 'ok');
+    writeFileSync(outsideFile, 'outside');
+    assert.equal(isPathWithinAllowedRoots(insideFile, [projectDir]), true);
+    assert.equal(isPathWithinAllowedRoots(outsideFile, [projectDir]), false);
+    const linkDir = join(projectDir, 'linked-out');
+    symlinkSync(outsideDir, linkDir, 'junction');
+    assert.equal(isPathWithinAllowedRoots(join(linkDir, 'secret.txt'), [projectDir]), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

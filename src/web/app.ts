@@ -8478,12 +8478,23 @@ async function loadCliUpdates(refresh = false): Promise<void> {
 
 async function handleRunCliUpdate(key: 'codex' | 'hcom' | 'agy', label: string): Promise<void> {
   if (state.cliUpdatingKeys.has(key)) return;
+  const item = state.cliUpdates?.items?.[key];
+  const targetVersion = item?.latestVersion ?? null;
+  if (key === 'codex' && targetVersion) {
+    const versionSummary = item?.currentVersion ? `v${item.currentVersion} → v${targetVersion}` : `v${targetVersion}`;
+    const cmdText = item?.updateCommand ?? `codex update (v${targetVersion})`;
+    const confirmed = window.confirm(`${label} 업데이트를 진행할까요?\n대상 버전: ${versionSummary}\n실행 명령: ${cmdText}`);
+    if (!confirmed) return;
+  }
   state.cliUpdatingKeys.add(key);
   renderSettingsModal();
   try {
     const res = await api<{ ok: boolean; message: string; updates?: NonNullable<typeof state.cliUpdates> }>(
       `/api/cli-updates/${encodeURIComponent(key)}/update`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        ...(targetVersion ? { body: JSON.stringify({ targetVersion }) } : {}),
+      },
     );
     if (res.updates) {
       state.cliUpdates = res.updates;
@@ -8525,9 +8536,11 @@ async function bootstrap(): Promise<void> {
   if (window.hcomGui) {
     state.config = await window.hcomGui.getConfig();
   } else {
-    const params = new URLSearchParams(window.location.search);
-    state.config.token = new URLSearchParams(window.location.hash.slice(1)).get('token') ?? params.get('token') ?? window.prompt(t('웹 서버 인증 토큰을 입력하세요.')) ?? '';
-    history.replaceState(null, '', window.location.pathname);
+    // URL 쿼리·해시의 토큰 입력을 허용하지 않고 주소창에 남은 값만 즉시 정리한다.
+    if (window.location.search || window.location.hash) {
+      history.replaceState(null, '', window.location.pathname);
+    }
+    state.config.token = (window.prompt(t('웹 서버 인증 토큰을 입력하세요.')) ?? '').trim();
     try {
       const health = await api<{ version?: string; dataDir?: string }>('/api/health');
       if (health.version) state.config.version = health.version;

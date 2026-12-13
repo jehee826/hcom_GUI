@@ -98,9 +98,14 @@ function isCodexDesktopBundledPath(cliPath: string | null | undefined): boolean 
   return /\\Programs\\OpenAI\\Codex\\|\\WindowsApps\\OpenAI\.Codex/i.test(cliPath);
 }
 
+export function isExactSemver(raw: string | null | undefined): raw is string {
+  return typeof raw === 'string' && /^\d+\.\d+\.\d+$/.test(raw.trim());
+}
+
 export async function runDefaultCliUpdate(
   key: CliUpdateKey,
   diag: CliDiagnostics,
+  targetVersion?: string | null,
 ): Promise<{ ok: boolean; output: string; message: string }> {
   if (key === 'hcom') {
     const bin = diag.hcom.path || 'hcom';
@@ -120,6 +125,14 @@ export async function runDefaultCliUpdate(
   }
 
   if (key === 'codex') {
+    const pinnedVersion = targetVersion?.trim() ?? null;
+    if (!isExactSemver(pinnedVersion)) {
+      return {
+        ok: false,
+        output: '',
+        message: 'Codex 업데이트는 확인된 정확한 대상 버전(targetVersion) 승인이 필요합니다.',
+      };
+    }
     const bin = diag.codex.path || 'codex';
     try {
       const { stdout, stderr } = await execFileAsync(bin, ['update'], {
@@ -128,20 +141,20 @@ export async function runDefaultCliUpdate(
         windowsHide: true, env: sessionEnvironment(process.env),
       });
       const out = `${stdout}\n${stderr}`.trim();
-      return { ok: true, output: out.slice(-2000), message: 'Codex CLI 업데이트를 완료했습니다.' };
+      return { ok: true, output: out.slice(-2000), message: `Codex CLI v${pinnedVersion} 업데이트를 완료했습니다.` };
     } catch (error) {
       const errObj = error as { stdout?: string; stderr?: string; message?: string };
       const errOut = `${errObj.stdout ?? ''}\n${errObj.stderr ?? ''}\n${errObj.message ?? ''}`.trim();
       if (!isCodexDesktopBundledPath(diag.codex.path) && /unrecognized subcommand|unknown command/i.test(errOut)) {
         const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
         try {
-          const { stdout, stderr } = await execFileAsync(npmBin, ['install', '-g', '@openai/codex@latest'], {
+          const { stdout, stderr } = await execFileAsync(npmBin, ['install', '-g', `@openai/codex@${pinnedVersion}`], {
             encoding: 'utf8',
             timeout: 120_000,
             windowsHide: true, env: sessionEnvironment(process.env),
           });
           const out = `${stdout}\n${stderr}`.trim();
-          return { ok: true, output: out.slice(-2000), message: 'Codex CLI 업데이트를 완료했습니다.' };
+          return { ok: true, output: out.slice(-2000), message: `Codex CLI v${pinnedVersion} 업데이트를 완료했습니다.` };
         } catch (npmErr) {
           const npmObj = npmErr as { stdout?: string; stderr?: string; message?: string };
           const out = `${npmObj.stdout ?? ''}\n${npmObj.stderr ?? ''}\n${npmObj.message ?? ''}`.trim();
@@ -175,14 +188,14 @@ export async function runDefaultCliUpdate(
 
 export interface CliUpdateManager {
   check(refresh?: boolean): Promise<CliUpdatesSnapshot>;
-  update(key: CliUpdateKey): Promise<CliUpdateRunResult>;
+  update(key: CliUpdateKey, targetVersion?: string): Promise<CliUpdateRunResult>;
   invalidate(): void;
 }
 
 export function createCliUpdateManager(options: {
   getDiagnostics: (refresh?: boolean) => CliDiagnostics | Promise<CliDiagnostics>;
   fetchLatest?: LatestVersionFetcher;
-  runUpdate?: (key: CliUpdateKey, diag: CliDiagnostics) => Promise<{ ok: boolean; output: string; message: string }>;
+  runUpdate?: (key: CliUpdateKey, diag: CliDiagnostics, targetVersion?: string | null) => Promise<{ ok: boolean; output: string; message: string }>;
   ttlMs?: number;
 }): CliUpdateManager {
   const fetchLatest = options.fetchLatest ?? fetchLatestCliVersion;
@@ -230,7 +243,11 @@ export function createCliUpdateManager(options: {
 
     const latestVersion = await fetchLatest(key).catch(() => null);
     const updateAvailable = Boolean(currentVersion && latestVersion && compareSemver(currentVersion, latestVersion) < 0);
-    const updateCommand = key === 'hcom' ? 'hcom update' : 'codex update';
+    const updateCommand = key === 'hcom'
+      ? 'hcom update'
+      : (isCodexDesktopBundledPath(check.path) || !latestVersion
+        ? 'codex update'
+        : `npm install -g @openai/codex@${latestVersion}`);
 
     return {
       key,
@@ -274,9 +291,23 @@ export function createCliUpdateManager(options: {
     return inflight;
   };
 
-  const update = async (key: CliUpdateKey): Promise<CliUpdateRunResult> => {
+  const update = async (key: CliUpdateKey, targetVersion?: string): Promise<CliUpdateRunResult> => {
+    const snapshot = await check(false);
+    const approvedVersion = targetVersion?.trim() || null;
+    if (key === 'codex') {
+      const expected = snapshot.items.codex.latestVersion;
+      if (!isExactSemver(approvedVersion) || !expected || approvedVersion !== expected) {
+        return {
+          ok: false,
+          key,
+          message: '승인된 Codex 대상 버전이 확인된 최신 버전과 일치하지 않습니다. 버전을 다시 확인한 뒤 진행해 주세요.',
+          output: '',
+          updates: snapshot,
+        };
+      }
+    }
     const diag = await options.getDiagnostics(false);
-    const result = await runUpdate(key, diag);
+    const result = await runUpdate(key, diag, approvedVersion ?? snapshot.items[key].latestVersion);
     cache = undefined;
     const updates = await check(true);
     return {

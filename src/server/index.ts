@@ -230,8 +230,10 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       manager.getProjectSnapshot(projectId);
       const mime = (req.header('content-type') ?? '').split(';')[0]!.toLowerCase();
       const limit = mime.startsWith('video/') ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
-      if (Number(req.header('content-length')) > limit) throw new AttachmentError('첨부 파일의 허용 용량을 초과했습니다.', 413);
-      const record = await manager.attachments.upload(projectId, queryString(req.query.name) ?? 'attachment', mime, req);
+      const contentLength = Number(req.header('content-length'));
+      if (contentLength > limit) throw new AttachmentError('첨부 파일의 허용 용량을 초과했습니다.', 413);
+      const expectedBytes = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : undefined;
+      const record = await manager.attachments.upload(projectId, queryString(req.query.name) ?? 'attachment', mime, req, expectedBytes);
       res.status(201).json({ attachment: record });
     } catch (error) { sendError(res, error); }
   });
@@ -243,7 +245,9 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       const id = paramString(req.params.attachmentId);
       manager.getProjectSnapshot(projectId);
       if (manager.store.isAttachmentReferenced(projectId, id)) throw new AttachmentError('전송된 첨부 파일은 변경할 수 없습니다.', 409);
-      const record = await manager.attachments.addFrame(projectId, id, Number(req.query.time), req);
+      const contentLength = Number(req.header('content-length'));
+      const expectedBytes = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : undefined;
+      const record = await manager.attachments.addFrame(projectId, id, Number(req.query.time), req, expectedBytes);
       res.status(201).json({ attachment: record });
     } catch (error) { sendError(res, error); }
   });
@@ -329,8 +333,10 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         res.status(400).json({ error: `지원하지 않는 CLI 대상입니다: ${cli}` });
         return;
       }
-      const result = await cliUpdates.update(cli as CliUpdateKey);
-      res.status(result.ok ? 200 : 500).json(result);
+      const targetVersion = typeof req.body?.targetVersion === 'string' ? req.body.targetVersion.trim() : undefined;
+      const result = await cliUpdates.update(cli as CliUpdateKey, targetVersion);
+      const badRequest = !result.ok && /일치하지 않습니다|승인이 필요합니다/.test(result.message);
+      res.status(result.ok ? 200 : (badRequest ? 400 : 500)).json(result);
     } catch (error) {
       sendError(res, error);
     }
