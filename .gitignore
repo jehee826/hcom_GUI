@@ -6,7 +6,10 @@ release/
 !.env.example
 
 # 내부 개발 기록은 로컬에만 보관한다.
+/AGENTS.md
 /docs/handoff.md
 /docs/devlog.md
 /docs/manual-test-checklist.md
 /docs/plan/
+/docs/sequrity/
+/docs/security/

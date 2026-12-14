@@ -24,7 +24,6 @@ export interface UsageWindowSnapshot {
 export interface CodexRateLimitsSnapshot {
   readonly available: boolean;
   readonly planType: string | null;
-  readonly email: string | null;
   readonly primary: UsageWindowSnapshot | null;
   readonly secondary: UsageWindowSnapshot | null;
   readonly creditsBalance: string | null;
@@ -125,13 +124,11 @@ export function parseCodexUsagePayload(accountResult: unknown, rateLimitsResult:
   const planType = typeof rl.planType === 'string'
     ? rl.planType
     : (typeof acc.planType === 'string' ? acc.planType : null);
-  const email = typeof acc.email === 'string' ? acc.email : null;
   const resetCountRaw = typeof resetCredits.availableCount === 'number' ? resetCredits.availableCount : 0;
 
   return {
     available: Boolean(primary || secondary),
     planType,
-    email,
     primary,
     secondary,
     creditsBalance: typeof credits.balance === 'string' ? credits.balance : null,
@@ -147,7 +144,6 @@ async function fetchCodexRateLimitsLive(codexCommand?: string, timeoutMs = 8000)
     return {
       available: false,
       planType: null,
-      email: null,
       primary: null,
       secondary: null,
       creditsBalance: null,
@@ -161,7 +157,6 @@ async function fetchCodexRateLimitsLive(codexCommand?: string, timeoutMs = 8000)
     return {
       available: false,
       planType: null,
-      email: null,
       primary: null,
       secondary: null,
       creditsBalance: null,
@@ -191,7 +186,6 @@ async function fetchCodexRateLimitsLive(codexCommand?: string, timeoutMs = 8000)
     const fail = (error: string) => finish({
       available: false,
       planType: null,
-      email: null,
       primary: null,
       secondary: null,
       creditsBalance: null,

@@ -133,6 +133,21 @@ test('SEC05 쿠키·URL 토큰을 쓰지 않고 동일 포트 Origin과 x-hcom-t
     await events.body?.cancel();
     const access = await fetch(server.baseUrl + '/api/usage/access', { headers });
     assert.deepEqual(await access.json(), { claude: false, gemini: false });
+
+    const settingsUrl = server.baseUrl + '/api/usage/access';
+    const jsonHeaders = { 'content-type': 'application/json' };
+    const badJson = { method: 'PATCH', body: 'invalid-json-fixture' };
+    const unauthenticated = await fetch(settingsUrl, { ...badJson, headers: jsonHeaders });
+    assert.equal(unauthenticated.status, 401);
+    const malformed = await fetch(settingsUrl, { ...badJson, headers: { ...headers, ...jsonHeaders } });
+    assert.equal(malformed.status, 400);
+    assert.deepEqual(await malformed.json(), { error: '요청 본문 형식이 올바르지 않습니다.' });
+    const oversized = await fetch(settingsUrl, {
+      method: 'PATCH', headers: { ...headers, ...jsonHeaders }, body: JSON.stringify('x'.repeat(1024 * 1024)),
+    });
+    assert.equal(oversized.status, 413);
+    assert.deepEqual(await oversized.json(), { error: '요청 본문이 최대 크기를 초과했습니다.' });
+
     // Electron 메인 프로세스가 환경변수로 인증 토큰을 파일에 쓰지 않는지 확인
     const electronMain = readFileSync(join(process.cwd(), 'electron', 'main.ts'), 'utf8');
     assert.equal(electronMain.includes('HCOM_GUI_TEST_INFO_FILE'), false);

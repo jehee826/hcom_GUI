@@ -26,6 +26,6 @@ jobs:
         shell: pwsh
         env:
           SECURITY_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: node scripts/check-public.ts $env:SECURITY_BASE_SHA
+        run: node scripts/check-public.ts $env:SECURITY_BASE_SHA --full-tree
       - run: npm run typecheck
       - run: npm test
