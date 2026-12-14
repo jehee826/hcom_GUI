@@ -21,8 +21,12 @@ const gitOk = (...args: string[]): boolean => {
 function resolveRange(rawBase: string | undefined): string {
   const zeroSha = /^0+$/;
   const candidate = rawBase?.trim();
-  if (candidate && !zeroSha.test(candidate) && gitOk('rev-parse', '--verify', candidate)) {
-    return `${candidate}..HEAD`;
+  if (candidate && !zeroSha.test(candidate)) {
+    if (gitOk('rev-parse', '--verify', '--quiet', `${candidate}^{commit}`)) {
+      return `${candidate}..HEAD`;
+    }
+    // 이력을 재작성해 기존 기준 커밋이 없으면 현재 이력 전체를 검사한다.
+    return 'HEAD';
   }
   if (gitOk('rev-parse', '--verify', 'origin/develop')) {
     return 'origin/develop..HEAD';
