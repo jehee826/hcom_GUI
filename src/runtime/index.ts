@@ -111,6 +111,7 @@ export interface LiveProgressEvent {
   readonly entry?: ProgressLogEntry;
   readonly totalEntries?: number;
   readonly tokenUsage?: SessionTokenUsage;
+  readonly sessionTokens?: Partial<Record<AiEngine, SessionTokenUsage>>;
 }
 
 export interface ProjectManagerOptions {
@@ -605,6 +606,7 @@ export class ProjectManager {
         await client.compactThread();
         this.store.updateHandoff(projectId, { lastCodexReview: summary });
         this.tokenUsageByProject.delete(projectId);
+        this.emitProjectTokenUsage(projectId);
       } finally {
         this.compactingProjects.delete(projectId);
         this.emitEvent(projectId, 'codex.compaction', { active: false });
@@ -1285,6 +1287,17 @@ export class ProjectManager {
 
   getProjectTokenUsage(projectId: string): Partial<Record<AiEngine, SessionTokenUsage>> {
     return { ...(this.tokenUsageByProject.get(projectId) ?? {}) };
+  }
+
+  private emitProjectTokenUsage(projectId: string, tokenUsage?: SessionTokenUsage): void {
+    const event: LiveProgressEvent = {
+      projectId,
+      kind: 'usage.updated',
+      ...(tokenUsage ? { tokenUsage } : { sessionTokens: this.getProjectTokenUsage(projectId) }),
+    };
+    for (const listener of this.liveSubscribers) {
+      try { listener(event); } catch {}
+    }
   }
 
   getCachedHcomParticipants(projectId: string): ActiveParticipant[] {
@@ -3673,11 +3686,7 @@ export class ProjectManager {
         const cur = this.tokenUsageByProject.get(projectId) ?? {};
         cur[engine] = snapshot;
         this.tokenUsageByProject.set(projectId, cur);
-        for (const listener of this.liveSubscribers) {
-          try {
-            listener({ projectId, kind: 'usage.updated', tokenUsage: snapshot });
-          } catch {}
-        }
+        this.emitProjectTokenUsage(projectId, snapshot);
       }
       return;
     }

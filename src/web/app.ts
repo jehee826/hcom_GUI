@@ -303,14 +303,12 @@ interface ProviderUsageSnapshot {
   creditsBalance: string | null;
   creditsUnlimited: boolean;
   resetCreditsAvailable: number;
-  sessionTokens?: SessionTokenUsage | null;
   note?: string | null;
 }
 
 interface UsageSnapshot {
   codex: CodexRateLimitsSnapshot;
   providers: ProviderUsageSnapshot[];
-  sessionTokens: Partial<Record<AiEngine, SessionTokenUsage>>;
   fetchedAt: string;
 }
 
@@ -484,6 +482,7 @@ const state = {
   composerTarget: 'codex',
   activeDetail: null as {
     snapshot: ProjectSnapshot;
+    sessionTokens: Partial<Record<AiEngine, SessionTokenUsage>>;
     requests: RequestRecord[];
     delegations: DelegationRecord[];
     progressByRequest: Record<string, ProgressLogEntry[]>;
@@ -515,9 +514,8 @@ const state = {
   cliSetupAutoShown: false,
   cliSetupChecking: false,
   usage: null as UsageSnapshot | null,
-  usageLoading: false,
+  usageRequest: null as Promise<void> | null,
   usageActiveTab: null as ProviderUsageSnapshot['id'] | null,
-  usageRefreshTimer: null as number | null,
   usageHoverHideTimer: null as number | null,
   eventSource: null as HeaderSseClient | null,
   globalEventSource: null as HeaderSseClient | null,
@@ -567,7 +565,6 @@ const state = {
   refreshQueuedProjectId: null as string | null,
   activeRefreshSeq: 0,
   fileDiffReqSeq: 0,
-  usageReqSeq: 0,
   slashCommandsCache: new Map<string, ReturnType<typeof fetchProjectSlashCommands>>(),
   acOpen: false,
   acKind: null as 'slash' | 'mention' | null,
@@ -5547,7 +5544,6 @@ function connectSse(projectId: string, afterSeq: number): void {
           state.activeDetail.latestSeq = parsed.seq;
         }
         if (parsed.delta && kind !== 'project.stopped' && kind !== 'project.folder_assigned' && kind !== 'hcom.db_reset' && kind !== 'codex.session_imported') {
-          if (kind === 'request.finished' || kind === 'request.failed') scheduleUsageRefresh();
           if (applyEventDelta(projectId, parsed.delta)) return;
         }
       } catch {}
@@ -5625,41 +5621,22 @@ function connectSse(projectId: string, afterSeq: number): void {
   });
 
   source.addEventListener('usage.updated', event => {
-    if (state.selectedProjectId !== projectId) return;
+    const detail = state.activeDetail;
+    if (state.eventSource !== source || state.selectedProjectId !== projectId || detail?.snapshot.project.projectId !== projectId) return;
     try {
       const parsed = JSON.parse((event as MessageEvent<string>).data) as {
         projectId: string;
+        sessionTokens?: Partial<Record<AiEngine, SessionTokenUsage>>;
         tokenUsage?: SessionTokenUsage;
       };
-      if (parsed.projectId !== projectId || !parsed.tokenUsage) return;
-      if (!state.usage) {
-        state.usage = {
-          codex: {
-            available: false,
-            planType: null,
-            email: null,
-            primary: null,
-            secondary: null,
-            creditsBalance: null,
-            creditsUnlimited: false,
-            resetCreditsAvailable: 0,
-          },
-          providers: [],
-          sessionTokens: {},
-          fetchedAt: new Date().toISOString(),
-        };
+      if (parsed.projectId !== projectId) return;
+      if (parsed.sessionTokens) {
+        detail.sessionTokens = parsed.sessionTokens;
+      } else if (parsed.tokenUsage) {
+        detail.sessionTokens[parsed.tokenUsage.engine] = parsed.tokenUsage;
+      } else {
+        return;
       }
-      const nextSessionTokens = {
-        ...state.usage.sessionTokens,
-        [parsed.tokenUsage.engine]: parsed.tokenUsage,
-      };
-      state.usage = {
-        ...state.usage,
-        sessionTokens: nextSessionTokens,
-        providers: state.usage.providers.map(p =>
-          p.id === parsed.tokenUsage!.engine ? { ...p, sessionTokens: parsed.tokenUsage } : p,
-        ),
-      };
       renderUsage();
     } catch {}
   });
@@ -5705,8 +5682,11 @@ async function refreshActiveProject(projectId: string, reconnectSse: boolean): P
       ...(state.activeDetail?.snapshot.project.projectId === projectId ? state.activeDetail.progressByRequest : {}),
       ...(data.progressByRequest ?? {}),
     };
+    const sessionTokens = state.activeDetail?.snapshot.project.projectId === projectId
+      ? state.activeDetail.sessionTokens : {};
     state.activeDetail = {
       snapshot: data.snapshot,
+      sessionTokens,
       requests: data.requests,
       delegations: data.delegations,
       progressByRequest: mergedProgress,
@@ -5808,7 +5788,6 @@ async function selectProject(projectId: string): Promise<void> {
     await refreshActiveProject(projectId, true);
     if (state.selectedProjectId !== projectId) return;
     scrollConversationToBottom(false);
-    void loadUsage(false);
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
@@ -5881,7 +5860,7 @@ function getConnectedUsageProviders(): ProviderUsageSnapshot[] {
   const usage = state.usage;
   if (!usage) return [];
   const raw = Array.isArray(usage.providers) && usage.providers.length > 0
-    ? usage.providers.filter(p => p.connected)
+    ? usage.providers.filter(p => p.connected && (p.id !== 'claude' && p.id !== 'gemini' || state.usageAccess[p.id]))
     : (usage.codex.available
       ? [{
         id: 'codex' as const,
@@ -5893,10 +5872,15 @@ function getConnectedUsageProviders(): ProviderUsageSnapshot[] {
         creditsBalance: usage.codex.creditsBalance,
         creditsUnlimited: usage.codex.creditsUnlimited,
         resetCreditsAvailable: usage.codex.resetCreditsAvailable,
-        sessionTokens: usage.sessionTokens.codex ?? null,
       }]
       : []);
   return [...raw].sort((a, b) => USAGE_TAB_ORDER.indexOf(a.id) - USAGE_TAB_ORDER.indexOf(b.id));
+}
+
+function getActiveSessionTokenUsage(providerId: ProviderUsageSnapshot['id']): SessionTokenUsage | undefined {
+  const detail = state.activeDetail;
+  if (detail?.snapshot.project.projectId !== state.selectedProjectId) return undefined;
+  return providerId === 'codex' || providerId === 'agy' ? detail?.sessionTokens[providerId] : undefined;
 }
 
 function resolveActiveUsageProvider(connected: ProviderUsageSnapshot[]): ProviderUsageSnapshot | undefined {
@@ -5982,12 +5966,12 @@ function renderUsageHoverPopover(): void {
     title.textContent = t('남은 사용량');
     const badge = document.createElement('span');
     badge.className = 'usage-hover-badge';
-    badge.textContent = state.usageLoading ? t('확인 중') : '-';
+    badge.textContent = state.usageRequest ? t('확인 중') : '-';
     head.append(title, badge);
     pop.appendChild(head);
     const note = document.createElement('div');
     note.className = 'usage-hover-sub';
-    note.textContent = state.usageLoading ? t('연동된 AI 사용량을 불러오는 중...') : t('사용량 정보를 불러올 수 없습니다.');
+    note.textContent = state.usageRequest ? t('연동된 AI 사용량을 불러오는 중...') : t('사용량 정보를 불러올 수 없습니다.');
     pop.appendChild(note);
   } else if (connected.length === 0) {
     const head = document.createElement('div');
@@ -6075,7 +6059,7 @@ function renderUsageHoverPopover(): void {
         }
       }
     } else {
-      const tok = provider.sessionTokens ?? (provider.id === 'codex' || provider.id === 'agy' ? usage.sessionTokens[provider.id] : null);
+      const tok = getActiveSessionTokenUsage(provider.id);
       const sub = document.createElement('div');
       sub.className = 'usage-hover-sub';
       sub.textContent = tok
@@ -6158,7 +6142,7 @@ function renderUsageModal(): void {
     const loading = document.createElement('div');
     loading.className = 'muted-text';
     loading.style.fontSize = '12.5px';
-    loading.textContent = state.usageLoading ? t('실시간 사용량을 불러오는 중입니다...') : t('사용량 정보를 불러올 수 없습니다.');
+    loading.textContent = state.usageRequest ? t('실시간 사용량을 불러오는 중입니다...') : t('사용량 정보를 불러올 수 없습니다.');
     container.appendChild(loading);
     return;
   }
@@ -6278,7 +6262,7 @@ function renderUsageModal(): void {
       card.appendChild(creditHint);
     }
 
-    const tok = provider.sessionTokens ?? (provider.id === 'codex' || provider.id === 'agy' ? usage.sessionTokens[provider.id] : null);
+    const tok = getActiveSessionTokenUsage(provider.id);
     if (tok) {
       const grid = document.createElement('div');
       grid.className = 'usage-token-grid';
@@ -6338,34 +6322,18 @@ function renderUsageModal(): void {
   }
 }
 
-async function loadUsage(refresh = false): Promise<void> {
-  const reqSeq = ++state.usageReqSeq;
-  state.usageLoading = true;
-  renderUsage();
-  try {
-    const params = new URLSearchParams();
-    if (refresh) params.set('refresh', '1');
-    if (state.selectedProjectId) params.set('projectId', state.selectedProjectId);
-    const qs = params.toString();
-    const nextUsage = await api<UsageSnapshot>(`/api/usage${qs ? `?${qs}` : ''}`);
-    if (state.usageReqSeq !== reqSeq) return;
-    state.usage = nextUsage;
-  } catch {
-  } finally {
-    if (state.usageReqSeq === reqSeq) {
-      state.usageLoading = false;
+function loadUsage(refresh = false): Promise<void> {
+  if (state.usageRequest) return state.usageRequest;
+  state.usageRequest = api<UsageSnapshot>(`/api/usage${refresh ? '?refresh=1' : ''}`)
+    .then(usage => { state.usage = usage; })
+    .catch(() => {})
+    .finally(() => {
+      state.usageRequest = null;
       renderUsage();
       refreshUsageAlerts();
-    }
-  }
-}
-
-function scheduleUsageRefresh(): void {
-  if (state.usageRefreshTimer !== null) window.clearTimeout(state.usageRefreshTimer);
-  state.usageRefreshTimer = window.setTimeout(() => {
-    state.usageRefreshTimer = null;
-    if (!document.hidden) void loadUsage(true);
-  }, 1500);
+    });
+  renderUsage();
+  return state.usageRequest;
 }
 
 interface CliSetupGuide {
@@ -6895,7 +6863,7 @@ function buildAppearanceAndCliSettingsGroups(): HTMLElement[] {
       try {
         await api('/api/usage/access', { method: 'PATCH', body: JSON.stringify(next) });
         state.usageAccess = next;
-        await loadUsage(true);
+        renderUsage();
       } catch { showNotice(t('사용량 조회 동의를 저장하지 못했습니다.'), true); }
       finally { state.usageAccessSaving = false; renderSettingsModal(); }
     });
@@ -8500,7 +8468,6 @@ function bindEvents(): void {
     hideUsageHoverPopover(true);
     renderUsageModal();
     openModal('usageModal');
-    void loadUsage(false);
   });
   el<HTMLButtonElement>('refreshUsageBtn').addEventListener('click', () => { void loadUsage(true); });
 
@@ -8706,6 +8673,8 @@ async function bootstrap(): Promise<void> {
   }
 
   try { state.usageAccess = await api<{ claude: boolean; gemini: boolean }>('/api/usage/access'); } catch {}
+  void loadUsage();
+  window.setInterval(() => { void loadUsage(); }, 60_000);
   try {
     const settings = await api<{ language: 'ko' | 'en'; messageDelivery?: 'queue' | 'steer' }>('/api/settings');
     if (settings.language === 'ko' || settings.language === 'en') setLanguage(settings.language);
@@ -8722,7 +8691,6 @@ async function bootstrap(): Promise<void> {
   void loadDiagnostics(false);
   void loadCliUpdates(false);
   void loadModels(false);
-  void loadUsage(false);
   window.setInterval(() => {
     if (!document.hidden) {
       tickLiveElapsedTimers();

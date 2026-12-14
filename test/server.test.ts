@@ -100,6 +100,11 @@ function makeFakeCodex() {
       async runTurn(input: { text: string } | { toolOutput: ToolOutput }): Promise<TurnResult> {
         const turnId = `${threadId}-${++turn}`;
         if ('toolOutput' in input) return { threadId, turnId, status: 'completed', finalText: `final:${input.toolOutput.output}` };
+        const totalTokens = input.text.endsWith(' A') ? 11 : 22;
+        options.onProgress?.({
+          method: 'thread/tokenUsage/updated',
+          params: { tokenUsage: { total: { totalTokens } } },
+        });
         if (options.onToolCall) {
           const listed = await options.onToolCall({ tool: 'list_workers', callId: 'c1', arguments: {} });
           const workers = JSON.parse(listed.contentItems[0]!.text) as Array<{ workerId: string }>;
@@ -112,10 +117,11 @@ function makeFakeCodex() {
   };
 }
 
-async function readSseUntil(url: string, headers: Record<string, string>, predicate: (events: Array<{ id: number; event: string; data: Record<string, unknown> }>) => boolean): Promise<Array<{ id: number; event: string; data: Record<string, unknown> }>> {
+async function readSseUntil(url: string, headers: Record<string, string>, predicate: (events: Array<{ id: number; event: string; data: Record<string, unknown> }>) => boolean, onOpen?: () => void): Promise<Array<{ id: number; event: string; data: Record<string, unknown> }>> {
   const controller = new AbortController();
   const res = await fetch(url, { headers, signal: controller.signal });
   assert.equal(res.status, 200);
+  onOpen?.();
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -196,8 +202,14 @@ test('Express API와 SSE는 토큰 인증·Origin 검증·프로젝트별 격리
       fetch(`${srv.baseUrl}/api/projects/${idB}/start`, { method: 'POST', headers: authHeaders }),
     ]);
 
-    const sseAPromise = readSseUntil(`${srv.baseUrl}/api/projects/${idA}/events?afterSeq=0`, authHeaders, evs => evs.some(e => e.event === 'request.finished'));
-    const sseBPromise = readSseUntil(`${srv.baseUrl}/api/projects/${idB}/events?afterSeq=0`, authHeaders, evs => evs.some(e => e.event === 'request.finished'));
+    let openStreams = 0;
+    let onBothOpen!: () => void;
+    const connected = new Promise<void>(resolve => { onBothOpen = resolve; });
+    const onOpen = () => { if (++openStreams === 2) onBothOpen(); };
+    const finished = (events: Array<{ event: string }>) => events.some(e => e.event === 'request.finished');
+    const sseAPromise = readSseUntil(`${srv.baseUrl}/api/projects/${idA}/events?afterSeq=0`, authHeaders, finished, onOpen);
+    const sseBPromise = readSseUntil(`${srv.baseUrl}/api/projects/${idB}/events?afterSeq=0`, authHeaders, finished, onOpen);
+    await Promise.race([connected, sseAPromise, sseBPromise]);
 
     const [postA, postB] = await Promise.all([
       fetch(`${srv.baseUrl}/api/projects/${idA}/requests`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ requestId: 'r-a-1', prompt: 'hello A' }) }),
@@ -211,6 +223,9 @@ test('Express API와 SSE는 토큰 인증·Origin 검증·프로젝트별 격리
     assert.ok(evsB.length > 0 && evsB.every(e => e.data.projectId === idB));
     assert.ok(evsA.some(e => e.event === 'hcom.message'));
     assert.ok(evsB.some(e => e.event === 'hcom.message'));
+    const liveTokens = (events: typeof evsA) => events.find(e => e.event === 'usage.updated' && e.data.tokenUsage)?.data.tokenUsage as { totalTokens: number } | undefined;
+    assert.equal(liveTokens(evsA)?.totalTokens, 11);
+    assert.equal(liveTokens(evsB)?.totalTokens, 22);
 
     // 4. 동일 requestId 재전송 시 200 deduplicated 반환 & 단건 재조회 확인
     const dupReq = await fetch(`${srv.baseUrl}/api/projects/${idA}/requests`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ requestId: 'r-a-1', prompt: 'hello A' }) });
@@ -233,9 +248,12 @@ test('Express API와 SSE는 토큰 인증·Origin 검증·프로젝트별 격리
       { ...authHeaders, 'last-event-id': String(lastA) },
       evs => evs.some(e => e.event === 'handoff.updated'),
     );
-    assert.equal(replayed.length, 1);
-    assert.equal(replayed[0]!.event, 'handoff.updated');
-    assert.ok(replayed[0]!.id > lastA);
+    const tokenSnapshot = replayed.find(e => e.event === 'usage.updated')?.data.sessionTokens as { codex?: { totalTokens: number } } | undefined;
+    assert.equal(tokenSnapshot?.codex?.totalTokens, 11);
+    const durableEvents = replayed.filter(event => event.id > 0);
+    assert.equal(durableEvents.length, 1);
+    assert.equal(durableEvents[0]!.event, 'handoff.updated');
+    assert.ok(durableEvents[0]!.id > lastA);
 
     // 6. 워커 직접 메시지 전송 엔드포인트 및 취소 엔드포인트 확인
     const detailA = await (await fetch(`${srv.baseUrl}/api/projects/${idA}`, { headers: authHeaders })).json() as {
@@ -243,7 +261,7 @@ test('Express API와 SSE는 토큰 인증·Origin 검증·프로젝트별 격리
     };
     const workerAId = detailA.snapshot.workers[0]!.workerId;
     const directSse = readSseUntil(
-      `${srv.baseUrl}/api/projects/${idA}/events?afterSeq=${replayed[0]!.id}`,
+      `${srv.baseUrl}/api/projects/${idA}/events?afterSeq=${durableEvents[0]!.id}`,
       authHeaders,
       evs => evs.some(e => e.event === 'request.finished' && (e.data.payload as { requestId?: string }).requestId === 'direct-srv-1'),
     );
