@@ -1183,6 +1183,9 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         res.write(`event: ${liveEvent.kind}\ndata: ${JSON.stringify(liveEvent)}\n\n`);
       });
 
+      const sessionTokens = manager.getProjectTokenUsage(projectId);
+      res.write(`event: usage.updated\ndata: ${JSON.stringify({ projectId, sessionTokens })}\n\n`);
+
       for (const past of manager.listProjectEvents(projectId, afterSeq)) {
         writeEvent(past);
       }

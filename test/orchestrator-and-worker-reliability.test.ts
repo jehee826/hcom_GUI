@@ -606,7 +606,9 @@ test('프로젝트 삭제 시 런타임 미활성 상태에서도 워커·오케
   }
 });
 
-test('유휴 백그라운드 5분 /api/usage 폴링이 제거되어 불필요한 CMD 깜박임을 유발하지 않는다', () => {
+test('계정 한도 조회는 시작·60초 간격·수동 새로고침에서만 호출된다', () => {
   const appSrc = readFileSync(join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8');
-  assert.equal(/setInterval\(\s*\(\)\s*=>\s*\{[\s\S]*?loadUsage\([\s\S]*?300_000/.test(appSrc), false);
+  assert.match(appSrc, /void loadUsage\(\);\s*window\.setInterval\(\(\) => \{ void loadUsage\(\); \}, 60_000\);/);
+  assert.match(appSrc, /'refreshUsageBtn'\)\.addEventListener\('click', \(\) => \{ void loadUsage\(true\); \}\)/);
+  assert.equal((appSrc.match(/\bloadUsage\(/g) ?? []).length, 4);
 });

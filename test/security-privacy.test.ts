@@ -45,6 +45,31 @@ test('SEC04 사용량 조회 OFF는 공급자 접근 경로에 진입하지 않�
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('계정 한도 수동 갱신은 캐시를 건너뛰고 진행 중 조회를 공유한다', async () => {
+  const previous = { available: false, planType: null } as CodexRateLimitsSnapshot;
+  const current = { ...previous, planType: 'plus' };
+  let resolveRefresh!: (value: CodexRateLimitsSnapshot) => void;
+  const refresh = new Promise<CodexRateLimitsSnapshot>(resolve => { resolveRefresh = resolve; });
+  let reads = 0;
+  const load = createUsageLoader(undefined, 120_000, undefined, {
+    codex: () => ++reads === 1 ? Promise.resolve(previous) : refresh,
+    agy: async () => null,
+  });
+
+  assert.equal((await load()).codex, previous);
+  assert.equal((await load()).codex, previous);
+  const manual = load(true);
+  const repeatedManual = load(true);
+  const scheduled = load();
+  assert.equal(reads, 2);
+  resolveRefresh(current);
+  for (const result of await Promise.all([manual, repeatedManual, scheduled])) {
+    assert.equal(result.codex, current);
+  }
+  assert.equal((await load()).codex, current);
+  assert.equal(reads, 2);
+});
+
 test('SEC04 hcom 메타데이터 조회에는 키를 주지 않고 실행 공급자의 가짜 키만 전달한다', () => {
   const source = sessionEnvironment(process.env);
   const script = `

@@ -485,32 +485,34 @@ export function createUsageLoader(
   return async function load(refresh = false): Promise<LoadedUsageData> {
     const enabled = access();
     const accessKey = JSON.stringify(enabled);
-    if (inflight && inflightAccess !== accessKey) { await inflight; return load(refresh); }
-    if (!refresh && cache && cache.accessKey === accessKey && Date.now() < cache.expiresAt) return cache.data;
-    if (!inflight) {
-      inflightAccess = accessKey;
-      inflight = (async () => {
-        const [codex, agy, claude, gemini] = await Promise.all([
-          probes.codex ? probes.codex() : fetchCodexRateLimitsLive(codexCommand),
-          probes.agy ? probes.agy() : probeAgyProvider(),
-          enabled.claude ? (probes.claude ?? probeClaudeProvider)() : Promise.resolve(null),
-          enabled.gemini ? (probes.gemini ?? probeGeminiCliProvider)() : Promise.resolve(null),
-        ]);
-        const providers: ProviderUsageSnapshot[] = [];
-        if (codex.available) {
-          providers.push(...buildProvidersFromCodexSnapshot(codex));
-        }
-        if (agy) providers.push(agy);
-        if (claude) providers.push(claude);
-        if (gemini) providers.push(gemini);
-        return { codex, providers };
-      })()
-        .then(data => {
-          cache = { data, expiresAt: Date.now() + ttlMs, accessKey };
-          return data;
-        })
-        .finally(() => { inflight = undefined; inflightAccess = undefined; });
+    if (inflight) {
+      if (inflightAccess === accessKey) return inflight;
+      await inflight.catch(() => {});
+      return load(refresh);
     }
+    if (!refresh && cache && cache.accessKey === accessKey && Date.now() < cache.expiresAt) return cache.data;
+    inflightAccess = accessKey;
+    inflight = (async () => {
+      const [codex, agy, claude, gemini] = await Promise.all([
+        probes.codex ? probes.codex() : fetchCodexRateLimitsLive(codexCommand),
+        probes.agy ? probes.agy() : probeAgyProvider(),
+        enabled.claude ? (probes.claude ?? probeClaudeProvider)() : Promise.resolve(null),
+        enabled.gemini ? (probes.gemini ?? probeGeminiCliProvider)() : Promise.resolve(null),
+      ]);
+      const providers: ProviderUsageSnapshot[] = [];
+      if (codex.available) {
+        providers.push(...buildProvidersFromCodexSnapshot(codex));
+      }
+      if (agy) providers.push(agy);
+      if (claude) providers.push(claude);
+      if (gemini) providers.push(gemini);
+      return { codex, providers };
+    })()
+      .then(data => {
+        cache = { data, expiresAt: Date.now() + ttlMs, accessKey };
+        return data;
+      })
+      .finally(() => { inflight = undefined; inflightAccess = undefined; });
     return inflight;
   };
 }
