@@ -967,14 +967,26 @@ test('v1.2.0: 프로젝트·워커 이름 변경, 우클릭 작업 폴더 재할
   mkdirSync(dirA, { recursive: true });
   mkdirSync(dirB, { recursive: true });
 
+  const startedIn: string[] = [];
+  const resumedIn: Array<{ cwd: string; id: string }> = [];
+  const ranIn: string[] = [];
+  let rejectResume = false;
   const manager = new ProjectManager({
     dataDir,
     codexCommand: 'mock-codex',
     createHcom: scope => makeMultiEngineHcom(scope).client,
-    createCodex: async () => ({
-      async startThread() { return 'th-old-reset-test'; }, async resumeThread(id) { return id; },
+    createCodex: async ({ cwd }) => ({
+      async startThread() { startedIn.push(cwd); return 'th-old-reset-test'; },
+      async resumeThread(id) {
+        resumedIn.push({ cwd, id });
+        if (rejectResume) throw new Error('no such thread');
+        return id;
+      },
       async compactThread() {}, async deleteThread() {}, async close() {},
-      async runTurn() { return { threadId: 'th-old-reset-test', turnId: 'test', status: 'completed', finalText: 'ok' }; },
+      async runTurn() {
+        ranIn.push(cwd);
+        return { threadId: 'th-old-reset-test', turnId: 'test', status: 'completed', finalText: 'ok' };
+      },
     }),
   });
 
@@ -1010,18 +1022,40 @@ test('v1.2.0: 프로젝트·워커 이름 변경, 우클릭 작업 폴더 재할
     const renameWorkerJson = await renameWorkerRes.json() as { worker: { name: string } };
     assert.equal(renameWorkerJson.worker.name, '리뷰 워커');
 
-    // 3. Assign project working folder via PATCH /api/projects/:projectId { folderPath }
+    const first = await manager.submitRequest(pid, 'req-before-folder', '기존 대화');
+    assert.equal(first.status, 'completed');
+    manager.store.updateWorker(pid, wid, { conversationId: 'worker-folder-history', status: 'ready' });
+
+    // 작업 폴더를 재할당해도 기존 대화와 워커의 세션 ID를 보존한다.
     const assignRes = await fetch(`${handle.baseUrl}/api/projects/${pid}`, {
       method: 'PATCH',
       headers,
       body: JSON.stringify({ folderPath: dirB }),
     });
     assert.equal(assignRes.status, 200);
-    const assignJson = await assignRes.json() as { snapshot: { project: { rootPath: string }; codex: { cwd: string }; workers: Array<{ cwd: string; status: string }> } };
+    const assignJson = await assignRes.json() as { snapshot: {
+      project: { rootPath: string };
+      codex: { cwd: string; threadId: string };
+      workers: Array<{ cwd: string; conversationId: string }>;
+    } };
     const expectedDirB = realpathSync.native(dirB);
     assert.equal(assignJson.snapshot.project.rootPath, expectedDirB);
     assert.equal(assignJson.snapshot.codex.cwd, expectedDirB);
     assert.equal(assignJson.snapshot.workers[0]?.cwd, expectedDirB);
+    assert.equal(assignJson.snapshot.codex.threadId, 'th-old-reset-test');
+    assert.equal(assignJson.snapshot.workers[0]?.conversationId, 'worker-folder-history');
+    assert.equal(manager.store.getRequest(pid, first.requestId)?.status, 'completed');
+
+    rejectResume = true;
+    await assert.rejects(manager.submitRequest(pid, 'req-resume-failure', '재개 실패'), /기존 세션/);
+    assert.equal(manager.getProjectSnapshot(pid).codex.threadId, 'th-old-reset-test');
+    rejectResume = false;
+    const resumed = await manager.submitRequest(pid, 'req-after-folder', '기존 대화 이어가기');
+    assert.equal(resumed.status, 'completed');
+    const expectedDirA = realpathSync.native(dirA);
+    assert.deepEqual(startedIn, [expectedDirA]);
+    assert.deepEqual(resumedIn, Array.from({ length: 2 }, () => ({ cwd: expectedDirB, id: 'th-old-reset-test' })));
+    assert.deepEqual(ranIn, [expectedDirA, expectedDirB]);
 
     // 4. Assigning folder while worker is working must reject with 409
     manager.store.updateWorker(pid, wid, { status: 'working' });
