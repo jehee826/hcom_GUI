@@ -706,6 +706,7 @@ test('종료된 요청에 남은 잔류 위임과 워커 정지 이후에도 AI 
       providers: Array<{ id: string; connected: boolean; primary?: { remainingPercent: number } | null }>;
     };
     assert.equal(usageJson.codex.available, true);
+    assert.equal('email' in usageJson.codex, false);
     assert.equal(usageJson.codex.planType, 'plus');
     assert.equal(usageJson.codex.primary.usedPercent, 18);
     assert.equal(usageJson.codex.primary.remainingPercent, 82);

@@ -265,7 +265,6 @@ interface UsageWindowSnapshot {
 interface CodexRateLimitsSnapshot {
   available: boolean;
   planType: string | null;
-  email: string | null;
   primary: UsageWindowSnapshot | null;
   secondary: UsageWindowSnapshot | null;
   creditsBalance: string | null;

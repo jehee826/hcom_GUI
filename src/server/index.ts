@@ -169,7 +169,6 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   const sseClients = new Set<Response>();
 
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
 
   app.use((req, res, next) => {
     res.setHeader(
@@ -205,6 +204,20 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       return;
     }
     next();
+  });
+
+  app.use('/api', express.json({ limit: '1mb' }), (
+    error: { status?: number; statusCode?: number } | undefined, _req: Request, res: Response, next: NextFunction,
+  ) => {
+    if (res.headersSent) {
+      next(error);
+      return;
+    }
+    const suppliedStatus = error?.status ?? error?.statusCode;
+    const status = typeof suppliedStatus === 'number' && Number.isInteger(suppliedStatus)
+      && suppliedStatus >= 400 && suppliedStatus < 500 ? suppliedStatus : 500;
+    const message = status >= 500 ? '요청 본문을 처리하지 못했습니다.' : '요청 본문 형식이 올바르지 않습니다.';
+    res.status(status).json({ error: status === 413 ? '요청 본문이 최대 크기를 초과했습니다.' : message });
   });
 
   app.get('/api/usage/access', (_req, res) => { res.json(usageAccess.get()); });
