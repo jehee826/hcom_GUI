@@ -5,7 +5,7 @@ import { lstat, mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { AgyOrchestratorSession, isPendingAgyThreadId, type AgyOrchestratorOptions } from '../agy/index.ts';
 import { AttachmentStore, type AttachmentRecord } from '../attachments/index.ts';
-import { CodexSession, type CodexStoredThread, type CodexSandboxMode, type DynamicTool, type Progress, type SessionOptions, type ToolOutput, type ToolResult, type TurnInput, type TurnResult } from '../codex/index.ts';
+import { CodexSession, type CodexApproval, type CodexStoredThread, type CodexSandboxMode, type DynamicTool, type Progress, type SessionOptions, type ToolOutput, type ToolResult, type TurnInput, type TurnResult } from '../codex/index.ts';
 import { codexErrorMessage, isConnectionError } from '../codex/errors.ts';
 import { defaultAgyCandidates, resolveExecutable } from '../server/diagnostics.ts';
 import type { SessionTokenUsage } from '../server/usage.ts';
@@ -236,6 +236,7 @@ interface ActiveRequestState {
   readonly delegatingWorkerIds: Set<string>;
   delegations: PendingDelegation[];
   pendingQuestion?: PendingUserQuestion;
+  codexApproval?: { id: string; finish: (decision: 'approve' | 'deny') => void };
 }
 
 class RequestCancelledError extends Error {
@@ -1187,7 +1188,42 @@ export class ProjectManager {
     return updated;
   }
 
-  async resolveWorkerApproval(projectId: string, requestId: string, decision: 'approve' | 'deny'): Promise<RequestRecord> {
+  private async requestCodexApproval(runtime: ProjectRuntime, approval: CodexApproval, signal: AbortSignal): Promise<boolean> {
+    const active = runtime.activeRequest;
+    if (!active || !runtime.codexTurnRunning || active.codexApproval || signal.aborted) return false;
+    const { projectId } = runtime;
+    const { requestId } = active;
+    const request = this.store.getRequest(projectId, requestId);
+    if (!request || (request.status !== 'codex_running' && request.status !== 'codex_reviewing')) return false;
+    const previousStatus = request.status;
+    const id = randomUUID();
+    const pendingApproval: PendingApprovalRecord = {
+      approvalId: id, workerId: '', workerName: 'Codex', hcomName: '', detail: approval.detail,
+      context: approval.kind === 'network' ? '네트워크 접근'
+        : approval.kind === 'file' ? '보호된 파일 변경' : '샌드박스 밖 명령 실행',
+      detectedAt: new Date().toISOString(),
+    };
+    return new Promise(resolve => {
+      const onAbort = () => finish();
+      const finish = (decision?: 'approve' | 'deny') => {
+        if (active.codexApproval?.id !== id) return;
+        active.codexApproval = undefined;
+        signal.removeEventListener('abort', onAbort);
+        if (!this.storeClosed && !active.abortController.signal.aborted
+          && this.store.getRequest(projectId, requestId)?.pendingApproval?.approvalId === id) {
+          this.store.updateRequest(projectId, requestId, { status: previousStatus, pendingApproval: null });
+          this.emitEvent(projectId, 'request.approval_resolved', { requestId, approvalId: id, decision: decision ?? 'cancel' });
+        }
+        resolve(decision === 'approve' && !signal.aborted && !active.abortController.signal.aborted);
+      };
+      active.codexApproval = { id, finish };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.store.updateRequest(projectId, requestId, { status: 'waiting_approval', pendingApproval });
+      this.emitEvent(projectId, 'request.waiting_approval', { requestId, ...pendingApproval });
+    });
+  }
+
+  async resolveWorkerApproval(projectId: string, requestId: string, decision: 'approve' | 'deny', approvalId?: string): Promise<RequestRecord> {
     this.requireProject(projectId);
     const req = this.store.getRequest(projectId, requestId);
     if (!req) throw new Error(`요청을 찾을 수 없습니다: ${projectId}/${requestId}`);
@@ -1195,6 +1231,15 @@ export class ProjectManager {
       throw new Error(`승인 대기 상태가 아닌 요청입니다 (${req.status}).`);
     }
     const approval = req.pendingApproval;
+    if (approval.approvalId || approvalId) {
+      const active = this.runtimes.get(projectId)?.activeRequest;
+      if (!approvalId || approvalId !== approval.approvalId || active?.requestId !== requestId
+        || active.codexApproval?.id !== approvalId || active.abortController.signal.aborted) {
+        throw new Error('유효하지 않은 승인입니다. 현재 실행 중인 승인 요청을 확인해 주세요.');
+      }
+      active.codexApproval.finish(decision);
+      return this.store.getRequest(projectId, requestId)!;
+    }
     const runtime = this.runtimes.get(projectId) ?? await this.ensureRuntime(projectId, false);
     if (runtime.hcom.injectInput) {
       await runtime.hcom.injectInput(approval.hcomName, decision === 'approve' ? '\r' : '\x1b');
@@ -2202,6 +2247,7 @@ export class ProjectManager {
       status: 'cancelled',
       pendingQuestion: null,
       pendingQuestionOptions: [],
+      pendingApproval: null,
       error: '사용자 요청에 의해 취소되었습니다.',
     });
     if ((!runtime?.activeRequest || runtime.activeRequest.requestId === requestId)
@@ -2392,6 +2438,14 @@ export class ProjectManager {
       if (!req) throw new Error(`요청을 찾을 수 없습니다: ${projectId}/${requestId}`);
       if (['completed', 'failed', 'timed_out', 'cancelled', 'waiting_user'].includes(req.status)) {
         return req;
+      }
+      if (req.pendingApproval?.approvalId && !this.runtimes.get(projectId)?.activeRequest?.codexApproval) {
+        const updated = this.store.updateRequest(projectId, requestId, {
+          status: 'needs_verification', pendingApproval: null,
+          error: '이전 Codex 승인 연결이 종료됐습니다. 명령의 실행 여부를 확인한 뒤 새 요청으로 진행해 주세요.',
+        });
+        this.emitEvent(projectId, 'request.failed', { requestId, status: updated.status, error: updated.error });
+        return updated;
       }
       const delegations = this.store.listDelegations(projectId, requestId);
       if (delegations.length === 0) return req;
@@ -3822,6 +3876,7 @@ export class ProjectManager {
       developerInstructions,
       dynamicTools: tools,
       onToolCall: params => this.handleCodexToolCall(project.projectId, runtime, params),
+      onApproval: (approval, signal) => this.requestCodexApproval(runtime, approval, signal),
       onProgress: event => this.handleCodexProgress(project.projectId, runtime, event),
     });
   }

@@ -1090,7 +1090,11 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         res.status(400).json({ error: 'decision은 approve 또는 deny여야 합니다.' });
         return;
       }
-      const request = await manager.resolveWorkerApproval(projectId, requestId, decision);
+      if (body.approvalId !== undefined && typeof body.approvalId !== 'string') {
+        res.status(400).json({ error: 'approvalId는 문자열이어야 합니다.' });
+        return;
+      }
+      const request = await manager.resolveWorkerApproval(projectId, requestId, decision, body.approvalId);
       res.json({ request });
     } catch (error) {
       sendError(res, error);

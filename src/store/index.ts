@@ -63,6 +63,7 @@ export interface UserReplyEntry {
 }
 
 export interface PendingApprovalRecord {
+  readonly approvalId?: string;
   readonly workerId: string;
   readonly workerName: string;
   readonly hcomName: string;
@@ -415,6 +416,7 @@ function parsePendingApproval(raw: unknown): PendingApprovalRecord | null {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const obj = parsed as Record<string, unknown>;
     return {
+      ...(typeof obj.approvalId === 'string' ? { approvalId: obj.approvalId } : {}),
       workerId: asString(obj.workerId),
       workerName: asString(obj.workerName),
       hcomName: asString(obj.hcomName),
@@ -753,6 +755,14 @@ export class ProjectStore {
     this.ensureColumn('requests', 'progress_summary_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('requests', 'file_changes_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('requests', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
+
+    this.db.prepare(`
+      UPDATE requests
+      SET status = 'needs_verification', pending_approval_json = NULL, error = ?, updated_at = ?
+      WHERE status = 'waiting_approval'
+        AND CASE WHEN json_valid(pending_approval_json)
+          THEN json_type(pending_approval_json, '$.approvalId') = 'text' ELSE 0 END
+    `).run('이전 Codex 승인 연결이 종료됐습니다. 명령의 실행 여부를 먼저 확인해 주세요.', new Date().toISOString());
 
     this.ensureColumn('delegations', 'round', 'INTEGER NOT NULL DEFAULT 1');
     this.ensureColumn('delegations', 'summary_text', 'TEXT');

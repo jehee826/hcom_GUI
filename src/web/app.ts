@@ -136,6 +136,7 @@ interface UserReplyEntry {
 }
 
 interface PendingApprovalRecord {
+  approvalId?: string;
   workerId: string;
   workerName: string;
   hcomName: string;
@@ -353,7 +354,7 @@ const EFFORT_LABELS: Record<string, string> = {
 };
 
 const CODEX_PERMISSION_OPTIONS: OptionChoice[] = [
-  { value: 'workspace-write', title: '작업폴더 쓰기', subtitle: '프로젝트 폴더 내부 수정·실행 허용' },
+  { value: 'workspace-write', title: '작업폴더 쓰기', subtitle: '프로젝트 폴더 내부 수정·실행 허용. 보호된 작업은 승인 요청' },
   { value: 'read-only', title: '읽기 전용', subtitle: '분석·조회만 허용, 파일 쓰기 차단' },
   { value: 'danger-full-access', title: '전체 허용', subtitle: '샌드박스 제한 없이 모든 명령 허용' },
 ];
@@ -3374,9 +3375,9 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     appBox.className = 'approval-box';
     const appTitle = document.createElement('div');
     appTitle.className = 'approval-title';
-    appTitle.textContent = t('워커({name}) 승인 대기 · {context}', {
+    appTitle.textContent = t(approval.approvalId ? 'Codex 승인 대기 · {context}' : '워커({name}) 승인 대기 · {context}', {
       name: approval.workerName,
-      context: approval.context || t('명령/도구 실행 확인'),
+      context: t(approval.context || '명령/도구 실행 확인'),
     });
     appBox.appendChild(appTitle);
 
@@ -3393,12 +3394,12 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     approveBtn.type = 'button';
     approveBtn.className = 'btn btn-primary btn-xs';
     approveBtn.textContent = t('승인하고 계속');
-    approveBtn.addEventListener('click', () => { void handleResolveApproval(projectId, req.requestId, 'approve'); });
+    approveBtn.addEventListener('click', () => { void handleResolveApproval(projectId, req.requestId, 'approve', approval.approvalId); });
     const denyBtn = document.createElement('button');
     denyBtn.type = 'button';
     denyBtn.className = 'btn btn-outline btn-xs';
     denyBtn.textContent = t('거절');
-    denyBtn.addEventListener('click', () => { void handleResolveApproval(projectId, req.requestId, 'deny'); });
+    denyBtn.addEventListener('click', () => { void handleResolveApproval(projectId, req.requestId, 'deny', approval.approvalId); });
     appActions.append(approveBtn, denyBtn);
     appBox.appendChild(appActions);
     turn.appendChild(appBox);
@@ -8133,12 +8134,13 @@ async function handleReplyToRequest(projectId: string, requestId: string, answer
   }
 }
 
-async function handleResolveApproval(projectId: string, requestId: string, decision: 'approve' | 'deny'): Promise<void> {
+async function handleResolveApproval(projectId: string, requestId: string, decision: 'approve' | 'deny', approvalId?: string): Promise<void> {
   try {
-    showNotice(decision === 'approve' ? t('워커에게 승인을 전달하는 중입니다...') : t('워커 작업을 거절하는 중입니다...'));
+    showNotice(approvalId ? t('Codex에 승인 결정을 전달하는 중입니다…')
+      : decision === 'approve' ? t('워커에게 승인을 전달하는 중입니다...') : t('워커 작업을 거절하는 중입니다...'));
     const res = await api<{ request: RequestRecord }>(`/api/projects/${encodeURIComponent(projectId)}/requests/${encodeURIComponent(requestId)}/approval`, {
       method: 'POST',
-      body: JSON.stringify({ decision }),
+      body: JSON.stringify({ decision, approvalId }),
     });
     showNotice(null);
     applyEventDelta(projectId, { request: res.request });

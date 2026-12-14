@@ -151,6 +151,10 @@ test('권한 설정·모델 설정·승인 대기 복구(waiting_approval)·실�
         progressCb?.({ method: 'item/reasoning/summaryTextDelta', params: { delta: '작업 계획을 세우는 중...' } });
         progressCb?.({ method: 'item/started', params: { item: { type: 'commandExecution', command: 'git status' } } });
         progressCb?.({ method: 'item/completed', params: { item: { type: 'agentMessage', phase: 'commentary', text: '워커에게 작업을 전달합니다.' } } });
+        if ('text' in input && input.text === 'Codex 승인 확인') {
+          const accepted = await opts.onApproval!({ kind: 'command', detail: 'git add fixture.txt' }, AbortSignal.timeout(5000));
+          return { threadId: 'thread-perm-1', turnId: 'turn-codex', status: 'completed', finalText: accepted ? '명령 승인됨' : '명령 거절됨' };
+        }
         if ('text' in input) {
           const listRes = await opts.onToolCall!({ tool: 'list_workers', callId: 'c-list', arguments: {} });
           listWorkersJson = listRes.contentItems[0]?.text ?? '';
@@ -313,6 +317,28 @@ test('권한 설정·모델 설정·승인 대기 복구(waiting_approval)·실�
     const workerLogs = await workerLogsRes.json() as { progress: unknown[]; transcript: unknown[] };
     assert.ok(workerLogs.progress.length > 0);
     assert.equal(workerLogs.transcript.length, 1);
+
+    const approvalUrl = `${srv.baseUrl}/api/projects/${pid}/requests/req-codex-approval/approval`;
+    const waitingEvent = new Promise<void>(resolve => {
+      const stop = manager.subscribeEvents(event => {
+        if (event.kind === 'request.waiting_approval' && event.payload.requestId === 'req-codex-approval') {
+          stop();
+          resolve();
+        }
+      });
+    });
+    const codexRequest = manager.submitRequest(pid, 'req-codex-approval', 'Codex 승인 확인');
+    await Promise.race([waitingEvent, codexRequest]);
+    const pending = manager.getRequest(pid, 'req-codex-approval')?.pendingApproval;
+    assert.ok(pending?.approvalId);
+    const decide = (approvalId: string) => fetch(approvalUrl, {
+      method: 'POST', headers, body: JSON.stringify({ approvalId, decision: 'approve' }),
+    });
+    assert.equal((await decide('이전 승인 ID')).status, 400);
+    assert.equal((await decide(pending.approvalId)).status, 200);
+    assert.equal((await codexRequest).finalText, '명령 승인됨');
+    assert.equal(manager.getRequest(pid, 'req-codex-approval')?.pendingApproval, null);
+    assert.equal(manager.getProjectSnapshot(pid).codex.threadId, 'thread-perm-1');
   } finally {
     await srv.close();
     await manager.shutdownAll().catch(() => {});
