@@ -563,6 +563,31 @@ const state = {
   refreshInFlight: false,
   refreshQueuedProjectId: null as string | null,
   activeRefreshSeq: 0,
+  activeSseMeta: null as {
+    projectId: string;
+    streamId: string;
+    source: HeaderSseClient;
+    visibilityRevision: number;
+    hiddenWhileConnected: boolean;
+  } | null,
+  visibilitySyncSeq: 0,
+  pendingRestoreWorkerSyncProjectId: null as string | null,
+  activeRefreshCapture: null as {
+    projectId: string;
+    reqSeq: number;
+    structuralEvents: Array<{
+      seq?: number;
+      kind: string;
+      delta?: EventDelta;
+      needsFullRefresh: boolean;
+    }>;
+    requestProgress: Map<string, ProgressLogEntry[]>;
+  } | null,
+  workerLogSeq: new Map<string, number>(),
+  workerLogCaptures: new Map<string, {
+    reqSeq: number;
+    progress: ProgressLogEntry[];
+  }>(),
   fileDiffReqSeq: 0,
   slashCommandsCache: new Map<string, ReturnType<typeof fetchProjectSlashCommands>>(),
   acOpen: false,
@@ -4328,33 +4353,53 @@ function populateWorkerReportAndLogs(
   }
 }
 
-async function fetchWorkerLogs(projectId: string, workerId: string): Promise<void> {
+async function fetchWorkerLogs(projectId: string, workerId: string, silent = false): Promise<void> {
   const key = `${projectId}:${workerId}`;
+  const reqSeq = (state.workerLogSeq.get(key) ?? 0) + 1;
+  state.workerLogSeq.set(key, reqSeq);
+  const capture = { reqSeq, progress: [] as ProgressLogEntry[] };
+  state.workerLogCaptures.set(key, capture);
   const existing = state.workerLogs.get(key);
-  state.workerLogs.set(key, {
-    progress: existing?.progress ?? [],
-    transcript: existing?.transcript ?? [],
-    terminal: existing?.terminal ?? null,
-    loading: true,
-    error: null,
-    loadedAt: existing?.loadedAt ?? null,
-  });
-  patchWorkerLogSlot(projectId, workerId);
+  if (!silent || !existing?.loadedAt) {
+    state.workerLogs.set(key, {
+      progress: existing?.progress ?? [],
+      transcript: existing?.transcript ?? [],
+      terminal: existing?.terminal ?? null,
+      loading: true,
+      error: null,
+      loadedAt: existing?.loadedAt ?? null,
+    });
+    patchWorkerLogSlot(projectId, workerId);
+  }
   try {
     const data = await api<{
       progress: ProgressLogEntry[];
       transcript: unknown;
       terminal: WorkerTerminalSnapshot | null;
     }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/logs?last=8`);
+    if (state.workerLogCaptures.get(key)?.reqSeq === reqSeq) {
+      state.workerLogCaptures.delete(key);
+    }
+    if (state.workerLogSeq.get(key) !== reqSeq) return;
+    const mergedProgress = mergeSnapshotAndLiveProgress(data.progress ?? [], capture.progress, 120, 'worker');
     state.workerLogs.set(key, {
-      progress: data.progress ?? [],
+      progress: mergedProgress,
       transcript: data.transcript ?? [],
       terminal: data.terminal ?? null,
       loading: false,
       error: null,
       loadedAt: Date.now(),
     });
+    const latestEntry = mergedProgress.at(-1);
+    if (latestEntry) {
+      state.workerLatestProgress.set(key, latestEntry);
+    }
   } catch (error) {
+    if (state.workerLogCaptures.get(key)?.reqSeq === reqSeq) {
+      state.workerLogCaptures.delete(key);
+    }
+    if (state.workerLogSeq.get(key) !== reqSeq) return;
+    if (silent && existing?.loadedAt) return;
     state.workerLogs.set(key, {
       progress: existing?.progress ?? [],
       transcript: existing?.transcript ?? [],
@@ -4364,7 +4409,15 @@ async function fetchWorkerLogs(projectId: string, workerId: string): Promise<voi
       loadedAt: Date.now(),
     });
   }
+  patchWorkerLiveSlot(projectId, workerId);
   patchWorkerLogSlot(projectId, workerId);
+  if (state.selectedProjectId === projectId && state.activeDetail) {
+    for (const del of state.activeDetail.delegations) {
+      if (del.workerId === workerId) {
+        patchRequestGroup(del.requestId);
+      }
+    }
+  }
 }
 
 function patchWorkerLiveSlot(projectId: string, workerId: string): void {
@@ -5293,10 +5346,91 @@ function applyEventDelta(projectId: string, delta: EventDelta): boolean {
 
 function closeSse(): void {
   projectSseDisconnected = false;
+  state.activeSseMeta = null;
   if (state.eventSource) {
     state.eventSource.close();
     state.eventSource = null;
   }
+}
+
+function isStreamProgressKind(kind: string): boolean {
+  return kind === 'reasoning'
+    || kind === 'answer_streaming'
+    || kind === 'command_output'
+    || kind === 'terminal_activity'
+    || kind === 'liveness';
+}
+
+function appendRequestProgressEntry(list: ProgressLogEntry[], entry: ProgressLogEntry): void {
+  const prev = list.at(-1);
+  if (isStreamProgressKind(entry.kind) && prev && prev.source === entry.source && prev.kind === entry.kind && prev.workerId === entry.workerId) {
+    list[list.length - 1] = entry;
+  } else {
+    list.push(entry);
+    if (list.length > 200) list.splice(0, list.length - 200);
+  }
+}
+
+function appendWorkerProgressEntry(list: ProgressLogEntry[], entry: ProgressLogEntry): void {
+  const lastLog = list.at(-1);
+  if (
+    lastLog
+    && (entry.kind === 'terminal_activity' || entry.kind === 'liveness')
+    && lastLog.kind === entry.kind
+  ) {
+    list[list.length - 1] = entry;
+  } else {
+    list.push(entry);
+    if (list.length > 120) list.splice(0, list.length - 120);
+  }
+}
+
+function isSameProgressEntry(a: ProgressLogEntry, b: ProgressLogEntry): boolean {
+  if (a.eventId !== undefined && b.eventId !== undefined && a.eventId === b.eventId) {
+    return a.source === b.source && a.kind === b.kind && a.workerId === b.workerId;
+  }
+  return a.ts === b.ts
+    && a.source === b.source
+    && a.kind === b.kind
+    && a.workerId === b.workerId
+    && a.summary === b.summary
+    && (a.detail ?? '') === (b.detail ?? '');
+}
+
+function mergeSnapshotAndLiveProgress(
+  snapshot: readonly ProgressLogEntry[],
+  captured: readonly ProgressLogEntry[] | undefined,
+  maxEntries: number,
+  mode: 'request' | 'worker',
+): ProgressLogEntry[] {
+  const merged = [...snapshot];
+  if (!captured || captured.length === 0) return merged;
+  for (const entry of captured) {
+    if (merged.some(existing => isSameProgressEntry(existing, entry))) continue;
+    const last = merged.at(-1);
+    const shouldMergeInPlace = mode === 'request'
+      ? isStreamProgressKind(entry.kind)
+      : (entry.kind === 'terminal_activity' || entry.kind === 'liveness');
+    if (
+      shouldMergeInPlace
+      && last
+      && last.source === entry.source
+      && last.kind === entry.kind
+      && (mode === 'worker' || last.workerId === entry.workerId)
+    ) {
+      const lastLen = (last.detail ?? last.summary).length;
+      const entryLen = (entry.detail ?? entry.summary).length;
+      if (entry.ts > last.ts || (entry.ts === last.ts && entryLen > lastLen)) {
+        merged[merged.length - 1] = entry;
+      }
+      continue;
+    }
+    // 이미 더 최신 스냅샷 항목이 뒤에 있으면 이전 진행 조각을 되살리지 않는다.
+    if (last && entry.ts < last.ts) continue;
+    merged.push(entry);
+    if (merged.length > maxEntries) merged.splice(0, merged.length - maxEntries);
+  }
+  return merged;
 }
 
 let projectsListRefreshTimer: number | null = null;
@@ -5319,7 +5453,7 @@ interface HeaderSseClient {
 }
 
 // 포트 간 공유되는 인증 쿠키를 쓰지 않고 x-hcom-token 헤더로만 SSE를 연결한다.
-function createHeaderEventSource(url: string, getToken: () => string): HeaderSseClient {
+function createHeaderEventSource(url: string | (() => string), getToken: () => string): HeaderSseClient {
   const listeners = new Map<string, Array<(event: MessageEvent<string>) => void>>();
   let closed = false;
   let controller: AbortController | null = null;
@@ -5372,7 +5506,8 @@ function createHeaderEventSource(url: string, getToken: () => string): HeaderSse
         accept: 'text/event-stream',
       };
       if (lastEventId) headers['last-event-id'] = lastEventId;
-      const res = await fetch(url, {
+      const targetUrl = typeof url === 'function' ? url() : url;
+      const res = await fetch(targetUrl, {
         method: 'GET',
         headers,
         cache: 'no-store',
@@ -5482,19 +5617,123 @@ function connectGlobalSse(): void {
   });
 }
 
+async function syncSseVisibility(projectId: string, hidden: boolean): Promise<void> {
+  const meta = state.activeSseMeta;
+  if (!meta || meta.projectId !== projectId) return;
+  const revision = ++meta.visibilityRevision;
+  try {
+    await api(`/api/projects/${encodeURIComponent(projectId)}/events/visibility`, {
+      method: 'POST',
+      body: JSON.stringify({ streamId: meta.streamId, hidden, revision }),
+    });
+  } catch {}
+}
+
+async function syncRelevantWorkerLogs(projectId: string): Promise<void> {
+  const detail = state.activeDetail;
+  if (!detail || detail.snapshot.project.projectId !== projectId || document.hidden) return;
+  const workerIds = new Set<string>();
+  for (const w of detail.snapshot.workers) {
+    const key = `${projectId}:${w.workerId}`;
+    if (
+      state.expandedWorkers.has(key)
+      || state.workerLogs.has(key)
+      || w.status === 'working'
+      || w.status === 'needs_attention'
+    ) {
+      workerIds.add(w.workerId);
+    }
+  }
+  for (const del of detail.delegations) {
+    if (del.status === 'sent' || state.expandedInlineWorkerLogs.has(`del:${del.delegationId}`)) {
+      workerIds.add(del.workerId);
+    }
+  }
+  if (workerIds.size === 0) return;
+  await Promise.allSettled([...workerIds].map(workerId => fetchWorkerLogs(projectId, workerId, true)));
+}
+
+async function handleWindowRestored(): Promise<void> {
+  const syncSeq = ++state.visibilitySyncSeq;
+  const projectId = state.selectedProjectId;
+  const hadHidden = state.dirtyWhileHidden
+    || Boolean(projectId && state.activeSseMeta?.projectId === projectId && state.activeSseMeta.hiddenWhileConnected);
+  if (!projectId) {
+    state.dirtyWhileHidden = false;
+    renderAll();
+    return;
+  }
+  if (state.activeSseMeta?.projectId === projectId) {
+    await syncSseVisibility(projectId, false);
+  }
+  if (document.hidden || state.selectedProjectId !== projectId || state.visibilitySyncSeq !== syncSeq) {
+    return;
+  }
+  state.dirtyWhileHidden = false;
+  if (state.activeSseMeta?.projectId === projectId) {
+    state.activeSseMeta.hiddenWhileConnected = false;
+  }
+  if (hadHidden) {
+    if (state.refreshInFlight) {
+      state.pendingRestoreWorkerSyncProjectId = projectId;
+      await refreshActiveProject(projectId, false);
+      return;
+    }
+    await refreshActiveProject(projectId, false);
+    if (document.hidden || state.selectedProjectId !== projectId || state.visibilitySyncSeq !== syncSeq) {
+      return;
+    }
+    await syncRelevantWorkerLogs(projectId);
+  } else {
+    renderAll();
+  }
+}
+
 function connectSse(projectId: string, afterSeq: number): void {
   closeSse();
-  const url = `${state.config.baseUrl}/api/projects/${encodeURIComponent(projectId)}/events?afterSeq=${afterSeq}`;
-  const source = createHeaderEventSource(url, () => state.config.token);
+  const streamId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `sse-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  let connectHidden = document.hidden;
+  const buildUrl = () => {
+    connectHidden = document.hidden;
+    const current = state.activeSseMeta;
+    const revision = current?.streamId === streamId ? current.visibilityRevision : 0;
+    return `${state.config.baseUrl}/api/projects/${encodeURIComponent(projectId)}/events?afterSeq=${afterSeq}&streamId=${encodeURIComponent(streamId)}&minimized=${connectHidden ? '1' : '0'}&visibilityRevision=${revision}`;
+  };
+  const source = createHeaderEventSource(buildUrl, () => state.config.token);
+  const meta = {
+    projectId,
+    streamId,
+    source,
+    visibilityRevision: 0,
+    hiddenWhileConnected: connectHidden,
+  };
   state.eventSource = source;
+  state.activeSseMeta = meta;
   let sseDisconnected = false;
   source.onerror = () => { sseDisconnected = true; projectSseDisconnected = true; renderSessionActivity(); };
   source.onopen = () => {
     projectSseDisconnected = false;
     renderSessionActivity();
+    if (state.activeSseMeta === meta) {
+      if (connectHidden) meta.hiddenWhileConnected = true;
+      if (document.hidden !== connectHidden) {
+        void syncSseVisibility(projectId, document.hidden);
+      }
+    }
     if (sseDisconnected && state.selectedProjectId === projectId) {
       sseDisconnected = false;
-      scheduleProjectRefresh(projectId);
+      if (!document.hidden) {
+        if (meta.hiddenWhileConnected) {
+          meta.hiddenWhileConnected = false;
+          state.pendingRestoreWorkerSyncProjectId = projectId;
+        }
+        scheduleProjectRefresh(projectId);
+      } else {
+        state.dirtyWhileHidden = true;
+        meta.hiddenWhileConnected = true;
+      }
     }
   };
 
@@ -5539,10 +5778,23 @@ function connectSse(projectId: string, afterSeq: number): void {
           delta?: EventDelta;
         };
         if (parsed.projectId !== projectId) return;
+        const needsFullRefresh = !parsed.delta
+          || kind === 'project.stopped'
+          || kind === 'project.folder_assigned'
+          || kind === 'hcom.db_reset'
+          || kind === 'codex.session_imported';
+        if (state.activeRefreshCapture?.projectId === projectId) {
+          state.activeRefreshCapture.structuralEvents.push({
+            seq: typeof parsed.seq === 'number' ? parsed.seq : undefined,
+            kind,
+            delta: parsed.delta,
+            needsFullRefresh,
+          });
+        }
         if (state.activeDetail && typeof parsed.seq === 'number' && parsed.seq > state.activeDetail.latestSeq) {
           state.activeDetail.latestSeq = parsed.seq;
         }
-        if (parsed.delta && kind !== 'project.stopped' && kind !== 'project.folder_assigned' && kind !== 'hcom.db_reset' && kind !== 'codex.session_imported') {
+        if (!needsFullRefresh && parsed.delta) {
           if (applyEventDelta(projectId, parsed.delta)) return;
         }
       } catch {}
@@ -5560,19 +5812,13 @@ function connectSse(projectId: string, afterSeq: number): void {
       };
       if (parsed.projectId !== projectId || !parsed.requestId || !parsed.entry) return;
       const list = state.activeDetail.progressByRequest[parsed.requestId] ?? [];
-      const prev = list.at(-1);
-      const isStreamKind = parsed.entry.kind === 'reasoning'
-        || parsed.entry.kind === 'answer_streaming'
-        || parsed.entry.kind === 'command_output'
-        || parsed.entry.kind === 'terminal_activity'
-        || parsed.entry.kind === 'liveness';
-      if (isStreamKind && prev && prev.source === parsed.entry.source && prev.kind === parsed.entry.kind && prev.workerId === parsed.entry.workerId) {
-        list[list.length - 1] = parsed.entry;
-      } else {
-        list.push(parsed.entry);
-        if (list.length > 200) list.splice(0, list.length - 200);
-      }
+      appendRequestProgressEntry(list, parsed.entry);
       state.activeDetail.progressByRequest[parsed.requestId] = list;
+      if (state.activeRefreshCapture?.projectId === projectId) {
+        const capturedList = state.activeRefreshCapture.requestProgress.get(parsed.requestId) ?? [];
+        appendRequestProgressEntry(capturedList, parsed.entry);
+        state.activeRefreshCapture.requestProgress.set(parsed.requestId, capturedList);
+      }
       if (parsed.entry.kind === 'commentary' || parsed.entry.source === 'worker') {
         state.dirtyRequestGroups.add(parsed.requestId);
       } else {
@@ -5595,17 +5841,11 @@ function connectSse(projectId: string, afterSeq: number): void {
       state.workerLatestProgress.set(key, parsed.entry);
       const logs = state.workerLogs.get(key);
       if (logs) {
-        const lastLog = logs.progress.at(-1);
-        if (
-          lastLog
-          && (parsed.entry.kind === 'terminal_activity' || parsed.entry.kind === 'liveness')
-          && lastLog.kind === parsed.entry.kind
-        ) {
-          logs.progress[logs.progress.length - 1] = parsed.entry;
-        } else {
-          logs.progress.push(parsed.entry);
-          if (logs.progress.length > 120) logs.progress.splice(0, logs.progress.length - 120);
-        }
+        appendWorkerProgressEntry(logs.progress, parsed.entry);
+      }
+      const capture = state.workerLogCaptures.get(key);
+      if (capture) {
+        appendWorkerProgressEntry(capture.progress, parsed.entry);
       }
       state.dirtyWorkerSlots.add(parsed.workerId);
       if (state.activeDetail) {
@@ -5665,6 +5905,9 @@ async function refreshActiveProject(projectId: string, reconnectSse: boolean): P
   }
   const reqSeq = ++state.activeRefreshSeq;
   state.refreshInFlight = true;
+  state.activeRefreshCapture = !reconnectSse
+    ? { projectId, reqSeq, structuralEvents: [], requestProgress: new Map<string, ProgressLogEntry[]>() }
+    : null;
   try {
     const data = await api<{
       snapshot: ProjectSnapshot;
@@ -5677,38 +5920,90 @@ async function refreshActiveProject(projectId: string, reconnectSse: boolean): P
     }>(`/api/projects/${encodeURIComponent(projectId)}?limit=${PAGE_LIMIT}`);
     if (state.selectedProjectId !== projectId || state.activeRefreshSeq !== reqSeq) return;
 
-    const mergedProgress: Record<string, ProgressLogEntry[]> = {
-      ...(state.activeDetail?.snapshot.project.projectId === projectId ? state.activeDetail.progressByRequest : {}),
-      ...(data.progressByRequest ?? {}),
-    };
-    const sessionTokens = state.activeDetail?.snapshot.project.projectId === projectId
-      ? state.activeDetail.sessionTokens : {};
+    const idx = state.projects.findIndex(p => p.project.projectId === projectId);
+    if (idx >= 0) state.projects[idx] = data.snapshot;
+    else await refreshProjectsList();
+    if (state.selectedProjectId !== projectId || state.activeRefreshSeq !== reqSeq) return;
+
+    const capture = state.activeRefreshCapture?.reqSeq === reqSeq ? state.activeRefreshCapture : null;
+    if (capture) state.activeRefreshCapture = null;
+
+    const prevSameDetail = state.activeDetail?.snapshot.project.projectId === projectId ? state.activeDetail : null;
+    const mergedProgress: Record<string, ProgressLogEntry[]> = {};
+    if (prevSameDetail) {
+      for (const [reqId, prevEntries] of Object.entries(prevSameDetail.progressByRequest)) {
+        mergedProgress[reqId] = [...prevEntries];
+      }
+    }
+    for (const [reqId, snapshotEntries] of Object.entries(data.progressByRequest ?? {})) {
+      mergedProgress[reqId] = mergeSnapshotAndLiveProgress(
+        snapshotEntries,
+        capture?.requestProgress.get(reqId),
+        200,
+        'request',
+      );
+    }
+    if (capture) {
+      for (const [reqId, liveEntries] of capture.requestProgress.entries()) {
+        if (!Object.prototype.hasOwnProperty.call(data.progressByRequest ?? {}, reqId)) {
+          mergedProgress[reqId] = mergeSnapshotAndLiveProgress(
+            mergedProgress[reqId] ?? [],
+            liveEntries,
+            200,
+            'request',
+          );
+        }
+      }
+    }
+
+    const sessionTokens = prevSameDetail ? prevSameDetail.sessionTokens : {};
+    const prevLatestSeq = prevSameDetail ? prevSameDetail.latestSeq : 0;
     state.activeDetail = {
       snapshot: data.snapshot,
       sessionTokens,
       requests: data.requests,
       delegations: data.delegations,
       progressByRequest: mergedProgress,
-      latestSeq: data.latestSeq,
+      latestSeq: Math.max(data.latestSeq, prevLatestSeq),
       hasMoreRequests: Boolean(data.hasMoreRequests),
       totalRequests: data.totalRequests ?? data.requests.length,
     };
-    const idx = state.projects.findIndex(p => p.project.projectId === projectId);
-    if (idx >= 0) state.projects[idx] = data.snapshot;
-    else await refreshProjectsList();
-    if (state.selectedProjectId !== projectId || state.activeRefreshSeq !== reqSeq) return;
+
+    let needsFollowUpRefresh = false;
+    if (capture) {
+      for (const ev of capture.structuralEvents) {
+        if (ev.seq !== undefined && ev.seq <= data.latestSeq) continue;
+        if (ev.seq !== undefined && ev.seq > state.activeDetail.latestSeq) {
+          state.activeDetail.latestSeq = ev.seq;
+        }
+        if (ev.needsFullRefresh || !ev.delta) {
+          needsFollowUpRefresh = true;
+        } else {
+          applyEventDelta(projectId, ev.delta);
+        }
+      }
+    }
 
     if (!document.hidden) renderAll();
     else state.dirtyWhileHidden = true;
 
-    if (reconnectSse) connectSse(projectId, data.latestSeq);
+    if (reconnectSse) connectSse(projectId, state.activeDetail.latestSeq);
+    if (needsFollowUpRefresh && !document.hidden) {
+      scheduleProjectRefresh(projectId);
+    }
   } finally {
+    if (state.activeRefreshCapture?.reqSeq === reqSeq) {
+      state.activeRefreshCapture = null;
+    }
     if (state.activeRefreshSeq === reqSeq) {
       state.refreshInFlight = false;
       const queued = state.refreshQueuedProjectId;
       if (queued && queued === state.selectedProjectId && !document.hidden) {
         state.refreshQueuedProjectId = null;
         void refreshActiveProject(queued, false);
+      } else if (state.pendingRestoreWorkerSyncProjectId === projectId && state.selectedProjectId === projectId && !document.hidden) {
+        state.pendingRestoreWorkerSyncProjectId = null;
+        void syncRelevantWorkerLogs(projectId);
       }
     }
   }
@@ -5777,6 +6072,8 @@ async function selectProject(projectId: string): Promise<void> {
   closeComposerAutocomplete();
   hideLedTooltip();
   showNotice(null);
+  state.visibilitySyncSeq += 1;
+  state.pendingRestoreWorkerSyncProjectId = null;
   state.unreadCompletedProjects.delete(projectId);
   state.selectedProjectId = projectId;
   state.composerTarget = 'codex';
@@ -5786,6 +6083,10 @@ async function selectProject(projectId: string): Promise<void> {
     if (state.selectedProjectId !== projectId) return;
     await refreshActiveProject(projectId, true);
     if (state.selectedProjectId !== projectId) return;
+    if (!document.hidden) {
+      await syncRelevantWorkerLogs(projectId);
+      if (state.selectedProjectId !== projectId) return;
+    }
     scrollConversationToBottom(false);
   } catch (error) {
     showNotice(error instanceof Error ? error.message : String(error), true);
@@ -7879,11 +8180,16 @@ function bindEvents(): void {
   window.addEventListener('resize', closePopover);
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state.dirtyWhileHidden) {
-      state.dirtyWhileHidden = false;
-      if (state.selectedProjectId) void refreshActiveProject(state.selectedProjectId, false);
-      else renderAll();
+    const projectId = state.selectedProjectId;
+    if (document.hidden) {
+      state.visibilitySyncSeq += 1;
+      if (projectId && state.activeSseMeta?.projectId === projectId) {
+        state.activeSseMeta.hiddenWhileConnected = true;
+        void syncSseVisibility(projectId, true);
+      }
+      return;
     }
+    void handleWindowRestored();
   });
 
   const toggleLeft = () => {

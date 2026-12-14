@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { AttachmentError, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES } from '../attachments/index.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { canonicalizePath } from '../projects/git.ts';
-import type { EnrichedProjectEvent, ProjectManager, SideQuestionSettings } from '../runtime/index.ts';
+import type { EnrichedProjectEvent, LiveProgressEvent, ProjectManager, SideQuestionSettings } from '../runtime/index.ts';
 import type { AiEngine, StoredCodexSandboxMode, WorkerPermissionMode } from '../store/index.ts';
 import { createDiagnosticsLoader, deriveRoleCapabilities, type CliDiagnostics } from './diagnostics.ts';
 import { createCliUpdateManager, type CliUpdateKey, type CliUpdateManager } from './cli-updates.ts';
@@ -128,6 +128,17 @@ function parseAfterSeq(req: Request): number {
   const raw = req.header('last-event-id') ?? queryString(req.query.afterSeq) ?? '0';
   const parsed = Number.parseInt(raw, 10);
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+const HIGH_FREQUENCY_WORKER_PROGRESS_KINDS = new Set([
+  'reasoning',
+  'answer_streaming',
+  'command_output',
+]);
+
+function isHighFrequencyWorkerLiveEvent(event: LiveProgressEvent): boolean {
+  if (event.kind !== 'request.progress' && event.kind !== 'worker.progress') return false;
+  return event.entry?.source === 'worker' && HIGH_FREQUENCY_WORKER_PROGRESS_KINDS.has(event.entry.kind);
 }
 
 function attachmentIds(value: unknown): string[] {
@@ -1165,11 +1176,53 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     }
   });
 
+  const projectSseStreams = new Map<string, { readonly projectId: string; setMinimized: (minimized: boolean, revision: number) => void }>();
+
+  app.post('/api/projects/:projectId/events/visibility', (req, res) => {
+    try {
+      const projectId = paramString(req.params.projectId);
+      manager.getProjectSnapshot(projectId);
+      const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+      const streamId = typeof body.streamId === 'string' ? body.streamId.trim() : '';
+      const revision = body.revision;
+      if (!streamId || streamId.length > 128 || typeof body.hidden !== 'boolean'
+        || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) {
+        res.status(400).json({ error: '유효한 streamId와 hidden 여부가 필요합니다.' });
+        return;
+      }
+      const stream = projectSseStreams.get(streamId);
+      if (!stream || stream.projectId !== projectId) {
+        res.json({ ok: true, active: false, hidden: body.hidden });
+        return;
+      }
+      stream.setMinimized(body.hidden, revision);
+      res.json({ ok: true, active: true, hidden: body.hidden });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
   app.get('/api/projects/:projectId/events', (req, res) => {
     try {
       const projectId = paramString(req.params.projectId);
       manager.getProjectSnapshot(projectId);
       const afterSeq = parseAfterSeq(req);
+      const rawStreamId = queryString(req.query.streamId)?.trim();
+      const streamId = rawStreamId && rawStreamId.length <= 128 ? rawStreamId : undefined;
+      let minimized = queryString(req.query.minimized) === '1' || queryString(req.query.minimized) === 'true';
+      let visibilityRevision = Number(queryString(req.query.visibilityRevision) ?? '0');
+      if (!Number.isSafeInteger(visibilityRevision) || visibilityRevision < 0) visibilityRevision = 0;
+      const streamEntry = streamId ? {
+        projectId,
+        setMinimized: (next: boolean, revision: number) => {
+          if (revision <= visibilityRevision) return;
+          visibilityRevision = revision;
+          minimized = next;
+        },
+      } : undefined;
+      if (streamId && streamEntry) {
+        projectSseStreams.set(streamId, streamEntry);
+      }
 
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1193,6 +1246,8 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       });
       const unsubscribeLive = manager.subscribeLive(liveEvent => {
         if (liveEvent.projectId !== projectId || res.writableEnded) return;
+        // 창이 최소화된 구독에는 worker 고빈도 출력 조각만 억제하고 상태·승인·일반 진행·usage는 유지한다.
+        if (minimized && isHighFrequencyWorkerLiveEvent(liveEvent)) return;
         res.write(`event: ${liveEvent.kind}\ndata: ${JSON.stringify(liveEvent)}\n\n`);
       });
 
@@ -1217,6 +1272,9 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
         unsubscribe();
         unsubscribeLive();
         sseClients.delete(res);
+        if (streamId && streamEntry && projectSseStreams.get(streamId) === streamEntry) {
+          projectSseStreams.delete(streamId);
+        }
       });
     } catch (error) {
       sendError(res, error);
