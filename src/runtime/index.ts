@@ -448,19 +448,44 @@ export class ProjectManager {
   }
 
   async assignProjectFolder(projectId: string, folderPath: string): Promise<ProjectSnapshot> {
-    const project = this.requireProject(projectId);
-    if (
-      this.store.hasActiveRequest(projectId)
-      || this.store.hasActiveDelegation(projectId)
-      || this.store.listWorkers(projectId).some(w => w.status === 'working' || w.status === 'starting')
-    ) {
-      throw new Error('진행 중인 작업이 끝난 뒤 작업 폴더를 변경할 수 있습니다.');
-    }
+    const assertIdle = () => {
+      if (
+        this.store.hasActiveRequest(projectId)
+        || this.store.hasActiveDelegation(projectId)
+        || this.compactingProjects.has(projectId)
+        || this.store.listWorkers(projectId).some(w => w.status === 'working' || w.status === 'starting')
+      ) {
+        throw new Error('진행 중인 작업이 끝난 뒤 작업 폴더를 변경할 수 있습니다.');
+      }
+    };
 
-    const info = this.git.resolveProject(folderPath);
-    const gitSnap = this.git.readSnapshot(info.rootPath);
-    const sameFolder = normalizePathKey(project.rootPath) === normalizePathKey(info.rootPath);
-    if (sameFolder) {
+    this.requireProject(projectId);
+    assertIdle();
+    return this.locks.run(`request:${projectId}`, () => this.locks.run(`codex:${projectId}`, async () => {
+      const project = this.requireProject(projectId);
+      assertIdle();
+      const info = this.git.resolveProject(folderPath);
+      const gitSnap = this.git.readSnapshot(info.rootPath);
+      const folderChanged = normalizePathKey(project.rootPath) !== normalizePathKey(info.rootPath);
+
+      if (folderChanged) {
+        const dupByCommon = info.gitCommonDirKey ? this.store.findProjectByCommonDir(info.gitCommonDirKey) : undefined;
+        const dupByRoot = this.store.findProjectByRootPath(info.rootPath);
+        const conflict = dupByCommon && dupByCommon.projectId !== projectId
+          ? dupByCommon
+          : (dupByRoot && dupByRoot.projectId !== projectId ? dupByRoot : undefined);
+        if (conflict) {
+          throw new Error(`이미 같은 프로젝트 폴더가 등록되어 있습니다 (${conflict.name}, projectId=${conflict.projectId}).`);
+        }
+
+        for (const worker of this.store.listWorkers(projectId)) {
+          if (worker.status === 'ready' || worker.status === 'needs_attention' || worker.hcomName) {
+            await this.stopWorker(projectId, worker.workerId);
+          }
+        }
+        await this.detachProject(projectId);
+      }
+
       this.store.updateProject(projectId, {
         rootPath: info.rootPath,
         gitCommonDir: info.gitCommonDirKey,
@@ -470,42 +495,12 @@ export class ProjectManager {
         branchStatus: gitSnap.branchStatus,
         commitStatus: gitSnap.commitStatus,
       });
+      if (folderChanged) {
+        this.emitEvent(projectId, 'project.folder_assigned', { rootPath: info.rootPath });
+      }
       this.emitEvent(projectId, 'handoff.updated', { rootPath: info.rootPath });
       return this.getProjectSnapshot(projectId);
-    }
-
-    const dupByCommon = info.gitCommonDirKey ? this.store.findProjectByCommonDir(info.gitCommonDirKey) : undefined;
-    const dupByRoot = this.store.findProjectByRootPath(info.rootPath);
-    const conflict = dupByCommon && dupByCommon.projectId !== projectId
-      ? dupByCommon
-      : (dupByRoot && dupByRoot.projectId !== projectId ? dupByRoot : undefined);
-    if (conflict) {
-      throw new Error(`이미 같은 프로젝트 폴더가 등록되어 있습니다 (${conflict.name}, projectId=${conflict.projectId}).`);
-    }
-
-    const runtime = this.runtimes.get(projectId);
-    if (runtime) {
-      for (const worker of this.store.listWorkers(projectId)) {
-        if (worker.status === 'ready' || worker.status === 'needs_attention' || worker.hcomName) {
-          await this.stopWorker(projectId, worker.workerId).catch(() => {});
-        }
-      }
-      await this.detachProject(projectId);
-    }
-
-    this.store.updateProject(projectId, {
-      rootPath: info.rootPath,
-      gitCommonDir: info.gitCommonDirKey,
-      gitCommonDirRaw: info.gitCommonDir,
-      resetSessionsForFolder: true,
-    });
-    this.store.updateHandoff(projectId, {
-      branchStatus: gitSnap.branchStatus,
-      commitStatus: gitSnap.commitStatus,
-    });
-    this.emitEvent(projectId, 'project.folder_assigned', { rootPath: info.rootPath });
-    this.emitEvent(projectId, 'handoff.updated', { rootPath: info.rootPath });
-    return this.getProjectSnapshot(projectId);
+    }));
   }
 
   /**

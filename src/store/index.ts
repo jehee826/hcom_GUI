@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AttachmentRecord } from '../attachments/index.ts';
+import { normalizePathKey } from '../projects/git.ts';
 
 export type AiEngine = 'codex' | 'agy';
 export type CodexSessionStatus = 'stopped' | 'starting' | 'ready' | 'running' | 'needs_attention' | 'disconnected' | 'error';
@@ -914,7 +915,6 @@ export class ProjectStore {
       rootPath: string;
       gitCommonDir: string;
       gitCommonDirRaw: string;
-      resetSessionsForFolder: boolean;
     }>,
   ): ProjectRecord {
     return this.transaction(() => {
@@ -945,16 +945,16 @@ export class ProjectStore {
         WHERE project_id = ?
       `).run(nextName, nextRootPath, nextGitCommonDir, nextGitCommonDirRaw, now, projectId);
 
-      if (patch.resetSessionsForFolder) {
+      if (nextRootPath !== current.rootPath && normalizePathKey(nextRootPath) !== normalizePathKey(current.rootPath)) {
         this.db.prepare(`
           UPDATE codex_sessions
-          SET cwd = ?, thread_id = NULL, hcom_name = NULL, engine_sessions_json = '{}', status = 'stopped', last_error = NULL, updated_at = ?
+          SET cwd = ?, status = 'stopped', last_error = NULL, updated_at = ?
           WHERE project_id = ?
         `).run(nextRootPath, now, projectId);
 
         this.db.prepare(`
           UPDATE workers
-          SET cwd = ?, hcom_name = NULL, conversation_id = NULL, engine_sessions_json = '{}', status = 'stopped', last_error = NULL, updated_at = ?
+          SET cwd = ?, status = 'stopped', last_error = NULL, updated_at = ?
           WHERE project_id = ?
         `).run(nextRootPath, now, projectId);
       }
