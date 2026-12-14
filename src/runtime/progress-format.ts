@@ -5,6 +5,17 @@ const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\
 const TERMINAL_NOISE_RE = /^(?:[>❯›$%#]\s*|[-─━═│┃┌┐└┘╭╮╰╯├┤┬┴┼=_*·•\s]+|(?:esc|ctrl|shift|alt|tab|\?)\b.*(?:cancel|shortcuts|interrupt|mode|accept|send|menu|help).*|\d+%?\s*context\s*left.*|bypass permissions.*|accept edits.*|.*(?:Gemini|Claude|GPT)\b.*·\s*(?:low|medium|high|default|minimal|xhigh)\b.*|.*\(Google AI Pro\).*|.*[▄▀█░▒▓]{2,}.*|<hcom>\[.*)$/i;
 const TERMINAL_SPINNER_RE = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒●○◉•·*✻✶✳✢✽]\s*/;
 
+function commandFailureReason(output: string): string | null {
+  if (/blocked by policy|CreateProcessAsUserW.*(?:5\b|access is denied)/i.test(output)) return '호스트 실행 정책 또는 권한이 명령 실행을 차단했습니다.';
+  if (/detected dubious ownership/i.test(output)) return 'Git이 현재 계정과 저장소 소유자가 달라 접근을 거절했습니다. 대상 저장소와 실행 계정을 확인해 주세요.';
+  if (/authentication failed|permission denied \(publickey\)|could not read username|returned error: (?:401|403)|repository not found/i.test(output)) return 'Git 원격 주소, 인증 또는 저장소 접근 권한을 확인해 주세요.';
+  if (/could not resolve host|failed to connect|network is unreachable|connection timed out/i.test(output)) return '원격 서버에 연결하지 못했습니다. 네트워크와 원격 주소를 확인해 주세요.';
+  if (/(?:permission denied|access is denied|operation not permitted|read-only file system|액세스가 거부)/i.test(output)
+    && /(?:^|[\/\\'"])\.git(?:[\/\\'"]|\b)/im.test(output)) return '현재 실행 권한으로 .git에 쓸 수 없습니다. Codex가 승인을 요청하면 명령과 작업 경로를 확인해 주세요.';
+  if (/sandbox.*(?:denied|blocked)|denied by sandbox/i.test(output)) return '현재 샌드박스에서 명령 실행 또는 경로 접근이 제한되어 있습니다.';
+  return null;
+}
+
 /** 워커 터미널 출력 줄 목록에서 프롬프트·테두리·단축키 안내를 제외하고 가장 최근 유의미한 활동 한 줄을 추출한다. */
 export function extractTerminalActivityLine(lines: readonly string[]): string | null {
   let fallback: string | null = null;
@@ -167,14 +178,17 @@ export function formatCodexItemProgress(
 
   if (itemType === 'commandExecution') {
     const cmd = typeof item.command === 'string' ? item.command.trim() : '';
-    const out = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput.slice(0, 1500) : '';
+    const output = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : '';
+    const out = output.slice(0, 1500);
     if (!cmd && !out) return null;
+    const failure = method === 'item/completed' && (item.status === 'failed' || (typeof item.exitCode === 'number' && item.exitCode !== 0))
+      ? commandFailureReason(output) : null;
     return {
       ts,
       source: 'codex',
       kind: method === 'item/started' ? 'command_start' : 'command_done',
       summary: cmd ? `$ ${cmd.slice(0, 118)}` : '(shell)',
-      detail: out ? `$ ${cmd}\n${out}` : `$ ${cmd}`,
+      detail: [`$ ${cmd}`, failure, out].filter(Boolean).join('\n'),
     };
   }
 

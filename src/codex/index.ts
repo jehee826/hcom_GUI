@@ -22,12 +22,14 @@ export type TurnResult = {
   finalText?: string; reason?: string;
 };
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+export type CodexApproval = { kind: 'command' | 'file' | 'network'; detail: string };
 export type SessionOptions = {
   command: string; args?: string[]; cwd: string; env: NodeJS.ProcessEnv; hcomDir?: string;
   model?: string; effort?: string; serviceTier?: string | null; sandbox?: CodexSandboxMode; timeoutMs?: number;
   developerInstructions?: string; dynamicTools?: DynamicTool[];
   ephemeral?: boolean;
   onToolCall?: (params: JsonObject) => Promise<ToolResult>;
+  onApproval?: (approval: CodexApproval, signal: AbortSignal) => Promise<boolean>;
   onProgress?: (event: Progress) => void;
 };
 
@@ -38,7 +40,7 @@ function sandboxPolicyFor(mode: CodexSandboxMode): JsonObject {
 }
 
 type Pending = { timer: NodeJS.Timeout; resolve: (value: unknown) => void; reject: (error: Error) => void };
-type ActiveTurn = { threadId: string; turnId?: string; compacting?: boolean; buffered: Progress[]; toolRequests: Array<{ id: RpcId; params: JsonObject }>; finalText?: string; missingPhase: boolean; finished: boolean; touch?: () => void; resolve: (value: TurnResult) => void; reject: (error: Error) => void };
+type ActiveTurn = { threadId: string; turnId?: string; compacting?: boolean; buffered: Progress[]; toolRequests: Array<{ id: RpcId; method: string; params: JsonObject }>; approvals: Map<RpcId, AbortController>; items: Map<string, JsonObject>; finalText?: string; missingPhase: boolean; finished: boolean; touch?: () => void; resolve: (value: TurnResult) => void; reject: (error: Error) => void };
 const obj = (value: unknown): JsonObject => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {};
 const nonempty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 
@@ -123,13 +125,16 @@ export class CodexSession {
   private sandboxMode(): CodexSandboxMode {
     return this.currentSandbox ?? 'read-only';
   }
+  private approvalPolicy(): 'on-request' | 'never' {
+    return this.sandboxMode() === 'workspace-write' && this.options.onApproval ? 'on-request' : 'never';
+  }
   private serviceTierParam(): JsonObject {
     if (this.currentServiceTier === undefined) return {};
     return { serviceTier: this.currentServiceTier ?? 'default' };
   }
   async startThread(): Promise<string> {
     return this.bindThread('thread/start', {
-      cwd: this.options.cwd, approvalPolicy: 'never', sandbox: this.sandboxMode(),
+      cwd: this.options.cwd, approvalPolicy: this.approvalPolicy(), sandbox: this.sandboxMode(),
       ...(this.options.ephemeral ? { ephemeral: true } : {}),
       ...(this.currentModel ? { model: this.currentModel } : {}),
       ...this.serviceTierParam(),
@@ -140,7 +145,7 @@ export class CodexSession {
   async resumeThread(threadId: string): Promise<string> {
     if (!nonempty(threadId)) throw new Error('스레드 ID가 잘못되었습니다.');
     return this.bindThread('thread/resume', {
-      threadId, cwd: this.options.cwd, approvalPolicy: 'never', sandbox: this.sandboxMode(), excludeTurns: true,
+      threadId, cwd: this.options.cwd, approvalPolicy: this.approvalPolicy(), sandbox: this.sandboxMode(), excludeTurns: true,
       ...(this.currentModel ? { model: this.currentModel } : {}),
       ...this.serviceTierParam(),
       ...(this.options.developerInstructions ? { developerInstructions: this.options.developerInstructions } : {}),
@@ -188,11 +193,12 @@ export class CodexSession {
     let reject!: (error: Error) => void;
     const completed = new Promise<TurnResult>((yes, no) => { resolve = yes; reject = no; });
     completed.catch(() => {});
-    const active: ActiveTurn = { threadId, compacting: !input, buffered: [], toolRequests: [], missingPhase: false, finished: false, resolve, reject };
+    const active: ActiveTurn = { threadId, compacting: !input, buffered: [], toolRequests: [], approvals: new Map(), items: new Map(), missingPhase: false, finished: false, resolve, reject };
     this.active = active;
     let timer: NodeJS.Timeout | undefined;
     const resetTimer = () => {
       if (timer) clearTimeout(timer);
+      if (active.approvals.size) return;
       if (active.finished || this.ended) return;
       timer = setTimeout(() => {
         this.fail(new Error('턴 응답 시간이 초과됐습니다. 접수 여부 확인이 필요합니다.'));
@@ -221,7 +227,7 @@ export class CodexSession {
         await this.request('thread/compact/start', { threadId });
       } else {
       const result = obj(await this.request('turn/start', {
-        threadId, cwd: this.options.cwd, approvalPolicy: 'never', sandboxPolicy: sandboxPolicyFor(this.sandboxMode()),
+        threadId, cwd: this.options.cwd, approvalPolicy: this.approvalPolicy(), sandboxPolicy: sandboxPolicyFor(this.sandboxMode()),
         ...(this.currentModel ? { model: this.currentModel } : {}),
         ...(this.currentEffort ? { effort: this.currentEffort } : {}),
         ...this.serviceTierParam(),
@@ -232,10 +238,10 @@ export class CodexSession {
       active.turnId = turnId;
       }
       resetTimer();
-      for (const request of active.toolRequests) void this.serverRequest(request.id, 'item/tool/call', request.params);
-      active.toolRequests = [];
       for (const event of active.buffered) this.turnEvent(active, event);
       active.buffered = [];
+      for (const request of active.toolRequests) void this.serverRequest(request.id, request.method, request.params);
+      active.toolRequests = [];
     } catch (error) {
       if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -312,7 +318,11 @@ export class CodexSession {
     this.ended = true;
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear();
-    if (this.active) { this.active.reject(error); this.active = undefined; }
+    if (this.active) {
+      for (const approval of this.active.approvals.values()) approval.abort();
+      this.active.reject(error);
+      this.active = undefined;
+    }
   }
   private receive(line: string): void {
     let message: JsonObject;
@@ -331,6 +341,11 @@ export class CodexSession {
       const event = { method: message.method, params: obj(message.params) };
       const active = this.active;
       if (active) {
+        if (message.method === 'serverRequest/resolved' && event.params.threadId === active.threadId) {
+          const requestId = event.params.requestId;
+          if (typeof requestId === 'number' || typeof requestId === 'string') active.approvals.get(requestId)?.abort();
+          return;
+        }
         if (active.compacting && event.method === 'turn/started' && event.params.threadId === active.threadId) {
           const id = obj(event.params.turn).id;
           if (nonempty(id)) active.turnId = id;
@@ -343,17 +358,19 @@ export class CodexSession {
   private async serverRequest(id: RpcId, method: string, params: JsonObject): Promise<void> {
     this.active?.touch?.();
     try {
-      if (method === 'item/tool/call' && this.active && !this.active.turnId) {
-        this.active.toolRequests.push({ id, params });
+      const isApproval = method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval';
+      if ((method === 'item/tool/call' || isApproval) && this.active && !this.active.turnId) {
+        this.active.toolRequests.push({ id, method, params });
         return;
       }
       let result: unknown;
       if (method === 'item/tool/call' && this.options.onToolCall && this.active && !this.active.finished && params.threadId === this.threadId && params.turnId === this.active.turnId) {
         result = await this.options.onToolCall(params);
         this.active?.touch?.();
-      } else if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-        this.options.onProgress?.({ method, params });
-        result = { decision: 'decline' };
+      } else if (isApproval) {
+        const decision = await this.requestApproval(id, method, params);
+        if (decision === null) return;
+        result = { decision };
       } else if (method === 'item/permissions/requestApproval') {
         this.options.onProgress?.({ method, params });
         result = { permissions: {} };
@@ -366,6 +383,47 @@ export class CodexSession {
       if (!this.ended) this.send({ id, error: { code: -32603, message: error instanceof Error ? error.message : 'Request failed' } });
     }
   }
+  private async requestApproval(id: RpcId, method: string, params: JsonObject): Promise<'accept' | 'decline' | null> {
+    const active = this.active;
+    const onApproval = this.options.onApproval;
+    if (!active || active.finished || !active.turnId || active.compacting || !onApproval || this.approvalPolicy() === 'never'
+      || params.threadId !== active.threadId || params.turnId !== active.turnId || !nonempty(params.itemId)
+      || (Array.isArray(params.availableDecisions) && !params.availableDecisions.includes('accept'))) return 'decline';
+    // 추가 권한 프로필과 세션 단위 권한은 이 일회성 승인으로 처리하지 않는다.
+    if (params.additionalPermissions != null || params.grantRoot != null) return 'decline';
+    if (active.approvals.has(id)) return null;
+    const item = active.items.get(params.itemId);
+    const network = obj(params.networkApprovalContext);
+    const command = params.command ?? item?.command;
+    const cwd = params.cwd ?? item?.cwd;
+    const changes = Array.isArray(item?.changes) ? item.changes : [];
+    const paths = changes.map(change => obj(change).path).filter(nonempty);
+    let approval: CodexApproval;
+    if (params.networkApprovalContext != null) {
+      if (!nonempty(network.host) || !nonempty(network.protocol)) return 'decline';
+      approval = { kind: 'network', detail: `${network.protocol} → ${network.host}` };
+    } else if (method === 'item/commandExecution/requestApproval') {
+      if (!nonempty(command) || !nonempty(cwd)) return 'decline';
+      approval = { kind: 'command', detail: `${cwd}\n${command}` };
+    } else {
+      if (paths.length === 0 || paths.length !== changes.length) return 'decline';
+      approval = { kind: 'file', detail: paths.join('\n') };
+    }
+    if (nonempty(params.reason)) approval.detail += `\n${params.reason}`;
+    const controller = new AbortController();
+    active.approvals.set(id, controller);
+    active.touch?.();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(300_000)]);
+    try {
+      const accepted = await onApproval(approval, signal);
+      if (controller.signal.aborted || active.finished || this.active !== active) return null;
+      return accepted && !signal.aborted ? 'accept' : 'decline';
+    } finally {
+      active.approvals.delete(id);
+      if (this.active === active && !active.finished) active.touch?.();
+    }
+  }
+
   private turnEvent(active: ActiveTurn, event: Progress): void {
     const params = event.params;
     const turn = obj(params.turn);
@@ -376,8 +434,13 @@ export class CodexSession {
     if (event.method === 'error' && params.willRetry === true && isConnectionError(params.error)) {
       this.options.onProgress?.({ method: 'connection/retrying', params: { threadId: active.threadId, turnId: active.turnId } });
     }
+    if (event.method === 'item/started') {
+      const item = obj(params.item);
+      if (nonempty(item.id) && (item.type === 'commandExecution' || item.type === 'fileChange')) active.items.set(item.id, item);
+    }
     if (event.method === 'item/completed') {
       const item = obj(params.item);
+      if (nonempty(item.id)) active.items.delete(item.id);
       if (item.type === 'agentMessage') {
         if (item.phase === 'final_answer' && nonempty(item.text)) active.finalText = item.text;
         if (item.phase == null) active.missingPhase = true;
@@ -385,6 +448,7 @@ export class CodexSession {
     }
     if (event.method === 'turn/completed') {
       active.finished = true;
+      for (const approval of active.approvals.values()) approval.abort();
       const status = turn.status;
       if (status === 'failed' || status === 'interrupted') {
         active.resolve({ threadId: active.threadId, turnId: active.turnId!, status, reason: codexErrorMessage(turn.error) });

@@ -127,6 +127,10 @@ export const EN_DICTIONARY: Readonly<Record<string, string>> = {
   '{round}차': 'Round {round}',
   '지시 · {text}': 'Instruction · {text}',
   '워커({name}) 승인 대기 · {context}': 'Worker ({name}) awaiting approval · {context}',
+  'Codex 승인 대기 · {context}': 'Codex awaiting approval · {context}',
+  '네트워크 접근': 'Network access',
+  '보호된 파일 변경': 'Protected file change',
+  '샌드박스 밖 명령 실행': 'Run a command outside the sandbox',
   '변경된 파일 {count}개': '{count} changed files',
   '직접': 'Direct',
   '이전 대화 더 불러오기 ({loaded}/{total})': 'Load earlier messages ({loaded}/{total})',
@@ -266,7 +270,7 @@ export const EN_DICTIONARY: Readonly<Record<string, string>> = {
   '변경 사항 보기': 'View changes',
 
   // app.ts - 권한 / 샌드박스 / 모드 설명
-  '프로젝트 폴더 내부 수정·실행 허용': 'Allow edits and execution inside the project folder',
+  '프로젝트 폴더 내부 수정·실행 허용. 보호된 작업은 승인 요청': 'Allow edits and execution inside the project folder. Ask for approval for protected actions.',
   '읽기 전용': 'Read-only',
   '분석·조회만 허용, 파일 쓰기 차단': 'Analysis and inspection only; file writes blocked',
   '전체 허용': 'Full access',
@@ -510,6 +514,7 @@ export const EN_DICTIONARY: Readonly<Record<string, string>> = {
   '프로젝트 스킬': 'Project skill',
   '스킬': 'Skill',
   '워커에게 승인을 전달하는 중입니다...': 'Sending approval to worker...',
+  'Codex에 승인 결정을 전달하는 중입니다…': 'Sending the approval decision to Codex…',
   '워커 작업을 거절하는 중입니다...': 'Rejecting worker action...',
   '요청을 취소하는 중입니다...': 'Cancelling request...',
   '위임·검수·직접 답변': 'Delegate, review & answer directly',

@@ -61,6 +61,59 @@ test('App Server마다 명시한 HCOM_DIR만 전달한다', async () => {
   }
 });
 
+test('작업 폴더 쓰기의 Codex 명령을 활성 턴에서만 일회성 승인한다', async () => {
+  const approvalServer = String.raw`
+const readline = require('node:readline');
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\n');
+let turn = 0;
+readline.createInterface({input:process.stdin}).on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') return send({id:msg.id,result:{}});
+  if (msg.method === 'thread/resume') {
+    if (msg.params.approvalPolicy !== 'on-request') throw Error('missing approval policy');
+    return send({id:msg.id,result:{thread:{id:msg.params.threadId}}});
+  }
+  if (msg.method === 'turn/start') {
+    if (msg.params.approvalPolicy !== 'on-request' || msg.params.sandboxPolicy.type !== 'workspaceWrite') throw Error('unexpected sandbox');
+    turn++;
+    const item = { itemId:'git', threadId:'saved', command:'git add fixture.txt', cwd:process.cwd() };
+    send({id:'stale',method:'item/commandExecution/requestApproval',params:{...item,turnId:'stale-turn'}});
+    send({id:'git',method:'item/commandExecution/requestApproval',params:{...item,turnId:'turn-'+turn}});
+    return send({id:msg.id,result:{turn:{id:'turn-'+turn}}});
+  }
+  if (msg.id === 'stale' && msg.result.decision !== 'decline') throw Error('approved unrelated turn');
+  if (msg.id === 'git') {
+    const turnId = 'turn-'+turn;
+    const params = {threadId:'saved',turnId};
+    send({method:'item/completed',params:{...params,item:{type:'agentMessage',phase:'final_answer',text:msg.result.decision}}});
+    send({method:'turn/completed',params:{...params,turn:{id:turnId,status:'completed'}}});
+  }
+});`;
+  let approvals = 0;
+  const controller = new AbortController();
+  const session = await CodexSession.connect({
+    command: process.execPath, args: ['-e', approvalServer], cwd: process.cwd(), env: process.env,
+    sandbox: 'workspace-write', timeoutMs: 10_000,
+    onApproval: async (approval, signal) => {
+      assert.equal(approval.kind, 'command');
+      assert.match(approval.detail, /git add fixture\.txt/);
+      approvals++;
+      if (approvals < 3) return approvals === 1;
+      return new Promise(resolve => {
+        signal.addEventListener('abort', () => resolve(false), { once: true });
+        controller.abort();
+      });
+    },
+  });
+  try {
+    assert.equal(await session.resumeThread('saved'), 'saved');
+    assert.equal((await session.runTurn({ text: 'approve' })).finalText, 'accept');
+    assert.equal((await session.runTurn({ text: 'deny' })).finalText, 'decline');
+    await assert.rejects(session.runTurn({ text: 'cancel' }, controller.signal), /취소/);
+    assert.equal(approvals, 3);
+  } finally { await session.close(); }
+});
+
 test('턴 ID와 최종 phase를 대조하고 응답 전 알림을 보존한다', async () => {
   const session = await connect();
   try {
