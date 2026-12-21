@@ -76,6 +76,7 @@ export interface CodexClient {
   deleteThread?(threadId: string): Promise<void>;
   listThreads?(options: { cwd: string; cursor?: string }): Promise<{ threads: CodexStoredThread[]; nextCursor: string | null }>;
   readThread?(threadId: string): Promise<CodexStoredThread>;
+  setThreadName?(threadId: string, name: string): Promise<void>;
   setRuntimeConfig?(patch: { model?: string | null; effort?: string | null; serviceTier?: string | null; sandbox?: CodexSandboxMode }): void;
   close(): Promise<void>;
 }
@@ -443,10 +444,42 @@ export class ProjectManager {
     return this.getProjectSnapshot(projectId);
   }
 
-  renameProject(projectId: string, name: string): ProjectSnapshot {
+  async renameProject(projectId: string, name: string): Promise<ProjectSnapshot> {
     const updated = this.store.updateProject(projectId, { name });
     this.emitEvent(projectId, 'project.renamed', { name: updated.name });
+    const session = this.store.getCodexSession(projectId);
+    const threadId = session?.engineSessions.codex?.sessionId;
+    if (threadId) {
+      this.store.queueCodexTitle(projectId, threadId);
+      await this.syncCodexTitle(projectId, threadId);
+    }
     return this.getProjectSnapshot(projectId);
+  }
+
+  private async syncCodexTitle(projectId: string, threadId: string, connected?: CodexClient): Promise<void> {
+    await this.locks.run(`codex-title:${projectId}`, async () => {
+      if (this.store.pendingCodexTitle(projectId) !== threadId) return;
+      const session = this.store.getCodexSession(projectId);
+      const project = this.store.getProject(projectId);
+      if (!project || !session || session.engineSessions.codex?.sessionId !== threadId) {
+        this.store.clearCodexTitle(projectId, threadId);
+        return;
+      }
+      const runtime = this.runtimes.get(projectId);
+      let temporary: CodexClient | undefined;
+      try {
+        const client = connected ?? (runtime?.codexEngine === 'codex' ? runtime.codex : undefined)
+          ?? (temporary = await this.createCodex({ command: this.options.codexCommand, cwd: session.cwd, env: this.options.env ?? process.env }));
+        if (!client.setThreadName) return;
+        if (this.store.getCodexSession(projectId)?.engineSessions.codex?.sessionId !== threadId) return;
+        await client.setThreadName(threadId, project.name);
+        if (this.store.getProject(projectId)?.name === project.name) this.store.clearCodexTitle(projectId, threadId);
+      } catch {
+        // 프로젝트명은 이미 저장됐으므로 같은 세션에 재연결할 때 다시 반영한다.
+      } finally {
+        await temporary?.close().catch(() => {});
+      }
+    });
   }
 
   async assignProjectFolder(projectId: string, folderPath: string): Promise<ProjectSnapshot> {
@@ -1015,6 +1048,9 @@ export class ProjectManager {
       throw new Error('실행 중인 hcom 워커가 아닙니다.');
     }
     const runtime = this.runtimes.get(projectId) ?? await this.ensureRuntime(projectId, false);
+    if (this.store.hasActiveDelegation(projectId, workerId)) {
+      throw new Error('진행 중인 위임은 요청 카드의 승인 버튼을 사용해 주세요.');
+    }
     if (!runtime.hcom.injectInput) {
       throw new Error('터미널 입력 주입을 지원하지 않는 어댑터입니다.');
     }
@@ -1025,11 +1061,6 @@ export class ProjectManager {
       kind: 'approval',
       summary: decision === 'approve' ? '워커 터미널에 승인(Enter) 전달됨' : '워커 터미널에 거절(Esc) 전달됨',
     });
-    const activeReq = this.store.listRequests(projectId).find(r => r.status === 'waiting_approval' && r.pendingApproval?.workerId === workerId);
-    if (activeReq) {
-      this.store.updateRequest(projectId, activeReq.requestId, { status: 'worker_working', pendingApproval: null, error: null });
-      this.emitEvent(projectId, 'request.approval_resolved', { requestId: activeReq.requestId, workerId, decision });
-    }
     const updated = this.store.updateWorker(projectId, workerId, { status: 'working', lastError: null });
     this.emitEvent(projectId, 'worker.status', { workerId, status: updated.status });
     this.notifyEventWaiters(runtime);
@@ -1231,7 +1262,7 @@ export class ProjectManager {
       throw new Error(`승인 대기 상태가 아닌 요청입니다 (${req.status}).`);
     }
     const approval = req.pendingApproval;
-    if (approval.approvalId || approvalId) {
+    if (!approval.workerId) {
       const active = this.runtimes.get(projectId)?.activeRequest;
       if (!approvalId || approvalId !== approval.approvalId || active?.requestId !== requestId
         || active.codexApproval?.id !== approvalId || active.abortController.signal.aborted) {
@@ -1241,15 +1272,27 @@ export class ProjectManager {
       return this.store.getRequest(projectId, requestId)!;
     }
     const runtime = this.runtimes.get(projectId) ?? await this.ensureRuntime(projectId, false);
-    if (runtime.hcom.injectInput) {
-      await runtime.hcom.injectInput(approval.hcomName, decision === 'approve' ? '\r' : '\x1b');
+    if (!approvalId || approvalId !== approval.approvalId
+      || this.store.getRequest(projectId, requestId)?.pendingApproval?.approvalId !== approvalId
+      || this.store.getWorker(projectId, approval.workerId)?.hcomName !== approval.hcomName) {
+      throw new Error('유효하지 않은 승인입니다. 현재 실행 중인 승인 요청을 확인해 주세요.');
     }
-    const updated = this.store.updateRequest(projectId, requestId, {
-      status: 'worker_working',
-      pendingApproval: null,
-      error: null,
-    });
-    this.store.updateWorker(projectId, approval.workerId, { status: 'working', lastError: null });
+    if (!runtime.hcom.injectInput) throw new Error('터미널 입력 주입을 지원하지 않는 어댑터입니다.');
+    this.store.updateRequest(projectId, requestId, { status: 'worker_working', pendingApproval: null, error: null });
+    try {
+      await runtime.hcom.injectInput(approval.hcomName, decision === 'approve' ? '\r' : '\x1b');
+    } catch (error) {
+      const message = '승인 입력 전달 여부를 확인할 수 없습니다. 워커에서 명령 실행 여부를 확인해 주세요.';
+      if (this.store.getRequest(projectId, requestId)?.status === 'worker_working') {
+        this.store.updateRequest(projectId, requestId, { status: 'needs_verification', error: message });
+      }
+      this.emitEvent(projectId, 'request.approval_resolved', { requestId, approvalId, decision: 'unknown' });
+      this.notifyEventWaiters(runtime);
+      throw new Error(message, { cause: error });
+    }
+    if (this.store.getRequest(projectId, requestId)?.status === 'worker_working') {
+      this.store.updateWorker(projectId, approval.workerId, { status: 'working', lastError: null });
+    }
     this.pushRequestProgress(projectId, requestId, {
       ts: new Date().toISOString(),
       source: 'worker',
@@ -1263,7 +1306,7 @@ export class ProjectManager {
       decision,
     });
     this.notifyEventWaiters(runtime);
-    return updated;
+    return this.store.getRequest(projectId, requestId)!;
   }
 
   listRequests(projectId: string): RequestRecord[] {
@@ -2390,7 +2433,7 @@ export class ProjectManager {
           receipt.eventId,
           abortController.signal,
           { requestId, workerId, workerName: readyWorker.name },
-          () => this.recoverStalledWorkerAndResend(projectId, runtime!, workerId, taskInput.text, requestId),
+          () => this.recoverStalledWorkerAndResend(projectId, runtime!, workerId, taskInput.text, requestId, delegation.delegationId),
         );
         const replyText = String(reply.data.text).trim();
         const summaryText = summarizeWorkerReplyForCodex(replyText);
@@ -2436,10 +2479,10 @@ export class ProjectManager {
     return this.locks.run(`request:${projectId}`, async () => {
       const req = this.store.getRequest(projectId, requestId);
       if (!req) throw new Error(`요청을 찾을 수 없습니다: ${projectId}/${requestId}`);
-      if (['completed', 'failed', 'timed_out', 'cancelled', 'waiting_user'].includes(req.status)) {
+      if (['completed', 'failed', 'timed_out', 'cancelled', 'waiting_user', 'needs_verification'].includes(req.status)) {
         return req;
       }
-      if (req.pendingApproval?.approvalId && !this.runtimes.get(projectId)?.activeRequest?.codexApproval) {
+      if (req.pendingApproval?.approvalId && !req.pendingApproval.workerId && !this.runtimes.get(projectId)?.activeRequest?.codexApproval) {
         const updated = this.store.updateRequest(projectId, requestId, {
           status: 'needs_verification', pendingApproval: null,
           error: '이전 Codex 승인 연결이 종료됐습니다. 명령의 실행 여부를 확인한 뒤 새 요청으로 진행해 주세요.',
@@ -2454,9 +2497,9 @@ export class ProjectManager {
       // 이미 검수 완료된 회신이면 중복 실행하지 않는다.
       if (roundDels.length === 0) return this.store.getRequest(projectId, requestId)!;
 
-      const runtime = await this.ensureRuntime(projectId, true);
       const sentDels = roundDels.filter(d => d.status === 'sent' && d.requestEventId !== null);
       const repliedDels = roundDels.filter(d => d.status === 'replied' && d.replyEventId !== null);
+      const interruptedDels = roundDels.filter(d => d.status === 'failed' && d.summaryText);
 
       // 이미 같은 라운드의 모든 회신이 저장되었으나 검수 턴이 끝나지 않은 경우 바로 검수 턴으로 이어간다.
       if (sentDels.length === 0 && repliedDels.length > 0) {
@@ -2472,13 +2515,12 @@ export class ProjectManager {
           const summary = del.summaryText ?? summarizeWorkerReplyForCodex(del.replyText ?? '');
           replyItems.push({ workerName: worker.name, round: del.round, summaryText: summary });
         }
-        const reviewInput = this.buildBatchReviewTurnInput(replyItems);
+        const reviewInput = this.buildBatchReviewTurnInput([...replyItems, ...interruptedDels.map(del => this.interruptedWorkerReviewItem(projectId, del))]);
         return this.runCodexRequestLoop(projectId, requestId, reviewInput, repliedDels);
       }
 
       // 워커 회신 대기 중(sent)에 백엔드가 재시작된 경우 같은 라운드의 모든 미완료 위임을 병렬로 이어서 대기한다.
       if (sentDels.length > 0) {
-        await this.ensureCodexParticipant(projectId, runtime);
         const pendings: PendingDelegation[] = [];
         for (const del of sentDels) {
           const worker = this.store.getWorker(projectId, del.workerId);
@@ -2487,6 +2529,14 @@ export class ProjectManager {
               status: 'needs_verification',
               error: '재접속 복구 중 대상 워커의 hcom 참가자 정보를 찾지 못했습니다.',
             });
+          }
+          const nativeAgy = this.usesNativeAgyWorker(worker);
+          if (nativeAgy) {
+            const summaryText = '앱 재시작으로 네이티브 워커 연결이 종료됐습니다. 이 워커의 작업 결과를 확인해 주세요.';
+            interruptedDels.push(this.store.updateDelegation(projectId, del.delegationId, { status: 'failed', summaryText }));
+            this.store.updateWorker(projectId, worker.workerId, { status: 'stopped', lastError: summaryText });
+            this.emitEvent(projectId, 'worker.status', { workerId: worker.workerId, status: 'stopped', lastError: summaryText });
+            continue;
           }
           const target: Participant = {
             projectId,
@@ -2503,22 +2553,59 @@ export class ProjectManager {
             toolName: 'delegate_work',
           });
         }
-        return this.runCodexRequestLoop(projectId, requestId, undefined, repliedDels, pendings);
+        if (pendings.length === 0 && repliedDels.length > 0) {
+          const replies = repliedDels.map(del => ({
+            workerName: this.store.getWorker(projectId, del.workerId)?.name ?? '워커',
+            round: del.round,
+            summaryText: del.summaryText ?? summarizeWorkerReplyForCodex(del.replyText ?? ''),
+          }));
+          const reviewInput = this.buildBatchReviewTurnInput([...replies, ...interruptedDels.map(del => this.interruptedWorkerReviewItem(projectId, del))]);
+          return this.runCodexRequestLoop(projectId, requestId, reviewInput, repliedDels);
+        }
+        if (pendings.length > 0) {
+          return this.runCodexRequestLoop(projectId, requestId, undefined, repliedDels, pendings, interruptedDels);
+        }
+      }
+      if (interruptedDels.length > 0) {
+        const updated = this.store.updateRequest(projectId, requestId, {
+          status: 'needs_verification',
+          error: '재시작으로 네이티브 워커 실행 연결이 종료됐습니다. 작업 결과를 확인해 주세요.',
+        });
+        this.emitEvent(projectId, 'request.failed', { requestId, status: updated.status, error: updated.error });
+        return updated;
       }
       return req;
     });
   }
 
+  private interruptedWorkerReviewItem(projectId: string, delegation: DelegationRecord) {
+    const summaryText = delegation.summaryText ?? '워커 실행이 중단됐습니다.';
+    return {
+      workerName: this.store.getWorker(projectId, delegation.workerId)?.name ?? '워커',
+      round: delegation.round,
+      summaryText,
+      replyText: summaryText,
+      delegation,
+      markReviewed: false,
+    };
+  }
+
   async resumePendingRequests(projectId: string): Promise<RequestRecord[]> {
     this.requireProject(projectId);
     const pending = this.store.listRequests(projectId).filter(req =>
-      req.mode === 'codex' && (req.status === 'worker_working' || req.status === 'codex_reviewing'),
+      req.mode === 'codex' && ['worker_working', 'codex_reviewing', 'codex_running'].includes(req.status),
     );
     const results: RequestRecord[] = [];
     for (const req of pending) {
       results.push(await this.resumePendingRequest(projectId, req.requestId));
     }
     return results;
+  }
+
+  recoverInterruptedRequests(): void {
+    for (const project of this.store.listProjects()) {
+      void this.resumePendingRequests(project.projectId).catch(() => {});
+    }
   }
 
   private formatDelegationWireTask(task: string, senderName: string): string {
@@ -2657,6 +2744,7 @@ export class ProjectManager {
     initialInput?: TurnInput,
     reviewingDelegations?: DelegationRecord | DelegationRecord[],
     resumedPendings?: PendingDelegation | PendingDelegation[],
+    interruptedDelegations: DelegationRecord[] = [],
   ): Promise<RequestRecord> {
     let runtime: ProjectRuntime | undefined;
     let active: ActiveRequestState | undefined;
@@ -2943,7 +3031,7 @@ export class ProjectManager {
               pending.receipt.eventId,
               abortController.signal,
               { requestId, workerId: pending.worker.workerId, workerName: pending.worker.name },
-              () => this.recoverStalledWorkerAndResend(projectId, runtime!, pending.worker.workerId, pending.delegation.prompt, requestId),
+              () => this.recoverStalledWorkerAndResend(projectId, runtime!, pending.worker.workerId, pending.delegation.prompt, requestId, pending.delegation.delegationId),
             );
             const replyText = String(reply.data.text).trim();
             const summaryText = summarizeWorkerReplyForCodex(replyText);
@@ -3013,12 +3101,13 @@ export class ProjectManager {
         );
         const preReplied = preRepliedForResumedRound;
         preRepliedForResumedRound = [];
-        if (claimedReplies.length === 0 && failedDelegations.length === 0 && preReplied.length === 0) {
+        if (claimedReplies.length === 0 && failedDelegations.length === 0 && preReplied.length === 0 && interruptedDelegations.length === 0) {
           active.delegations = [];
           return this.store.getRequest(projectId, requestId)!;
         }
 
         const reviewReplyItems = [
+          ...interruptedDelegations.splice(0).map(del => this.interruptedWorkerReviewItem(projectId, del)),
           ...preReplied.map(del => ({
             workerName: this.store.getWorker(projectId, del.workerId)?.name ?? '워커',
             round: del.round,
@@ -3537,6 +3626,7 @@ export class ProjectManager {
         if (codexRec.threadId && !isPendingAgyThreadId(codexRec.threadId)) {
           await this.ensureCodexParticipant(projectId, runtime, { allowStartSession: false }).catch(() => undefined);
         }
+        if (codexRec.aiEngine === 'codex' && codexRec.threadId) await this.syncCodexTitle(projectId, codexRec.threadId, runtime.codex);
         return runtime.codex;
       }
       if (runtime.codex && runtime.codexEngine !== codexRec.aiEngine) {
@@ -3584,6 +3674,10 @@ export class ProjectManager {
           status: 'ready',
           lastError: null,
         });
+        if (codexRec.aiEngine === 'codex') {
+          if (!codexRec.threadId) this.store.queueCodexTitle(projectId, threadId);
+          await this.syncCodexTitle(projectId, threadId, client);
+        }
         this.emitEvent(projectId, 'codex.started', { aiEngine: codexRec.aiEngine, threadId, hcomName: participant?.name ?? null, cwd: codexRec.cwd });
         return client;
       } catch (error) {
@@ -3989,7 +4083,8 @@ export class ProjectManager {
     runtime: ProjectRuntime,
     workerId: string,
     task: string,
-    requestId?: string,
+    requestId: string,
+    delegationId: string,
   ): Promise<{ sender: Participant; target: Participant; requestEventId: number } | null> {
     const latest = this.store.getWorker(projectId, workerId);
     if (!latest) return null;
@@ -4010,6 +4105,7 @@ export class ProjectManager {
     };
     this.store.updateWorker(projectId, workerId, { status: 'working', lastError: null });
     const { sender, receipt } = await this.sendTaskWithRetry(projectId, runtime, nextTarget, task);
+    this.store.updateDelegation(projectId, delegationId, { requestEventId: receipt.eventId });
     const resendEntry: ProgressLogEntry = {
       ts: new Date().toISOString(),
       source: 'worker',
@@ -4018,9 +4114,7 @@ export class ProjectManager {
       summary: `워커(${restarted.name}) 자동 재시작 완료 · 작업 재전송 (#${receipt.eventId})`,
     };
     this.pushWorkerProgress(projectId, workerId, resendEntry);
-    if (requestId) {
-      this.pushRequestProgress(projectId, requestId, resendEntry, true);
-    }
+    this.pushRequestProgress(projectId, requestId, resendEntry, true);
     return { sender, target: nextTarget, requestEventId: receipt.eventId };
   }
 
@@ -4377,6 +4471,7 @@ export class ProjectManager {
     let recoveryAttempted = false;
     let lastTerminalLine: string | null = null;
     let terminalBaseline: string | null | undefined;
+    const presentedApprovalKeys = new Set<string>();
     let lastLivenessNotice = '';
     let blockedSince: number | undefined;
     let nextLivenessCheckAt = startedAt + livenessIntervalMs;
@@ -4395,6 +4490,8 @@ export class ProjectManager {
 
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new RequestCancelledError();
+      const request = requestContext && this.store.getRequest(projectId, requestContext.requestId);
+      if (request?.status === 'needs_verification') throw new Error(request.error ?? '실행 결과를 확인해 주세요.');
       if (runtime.eventError) throw runtime.eventError;
       const found = runtime.events.find(event => isWorkerReply(event, projectId, curSender, curTarget, curRequestEventId));
       if (found) {
@@ -4483,8 +4580,10 @@ export class ProjectManager {
           blockedSince ??= Date.now();
           if (Date.now() - blockedSince >= approvalDebounceMs) {
             const req = this.store.getRequest(projectId, requestContext.requestId);
-            if (req && req.status !== 'waiting_approval') {
+            if (req && ['worker_working', 'codex_running'].includes(req.status) && !presentedApprovalKeys.has(blockKey)) {
+              presentedApprovalKeys.add(blockKey);
               const pendingApproval: PendingApprovalRecord = {
+                approvalId: randomUUID(),
                 workerId: requestContext.workerId,
                 workerName: requestContext.workerName,
                 hcomName: curTarget.name,

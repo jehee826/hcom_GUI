@@ -760,13 +760,40 @@ export class ProjectStore {
       UPDATE requests
       SET status = 'needs_verification', pending_approval_json = NULL, error = ?, updated_at = ?
       WHERE status = 'waiting_approval'
-        AND CASE WHEN json_valid(pending_approval_json)
-          THEN json_type(pending_approval_json, '$.approvalId') = 'text' ELSE 0 END
-    `).run('이전 Codex 승인 연결이 종료됐습니다. 명령의 실행 여부를 먼저 확인해 주세요.', new Date().toISOString());
+    `).run('이전 승인 연결이 종료됐습니다. 명령의 실행 여부를 먼저 확인해 주세요.', nowIso());
 
     this.ensureColumn('delegations', 'round', 'INTEGER NOT NULL DEFAULT 1');
     this.ensureColumn('delegations', 'summary_text', 'TEXT');
     this.ensureColumn('delegations', 'reviewed_at', 'TEXT');
+
+    this.db.prepare(`
+      UPDATE requests AS r SET status = 'needs_verification', pending_approval_json = NULL, error = ?, updated_at = ?
+      WHERE r.status = 'accepted' OR (r.mode = 'direct_worker' AND r.status = 'worker_working')
+        OR (r.status IN ('codex_running', 'codex_reviewing')
+        AND NOT EXISTS (
+          SELECT 1 FROM delegations d
+          WHERE d.project_id = r.project_id AND d.request_id = r.request_id
+            AND d.round = (
+              SELECT MAX(latest.round) FROM delegations latest
+              WHERE latest.project_id = r.project_id AND latest.request_id = r.request_id
+            )
+            AND d.reviewed_at IS NULL
+            AND ((d.status = 'sent' AND d.request_event_id IS NOT NULL)
+              OR (d.status = 'replied' AND d.reply_event_id IS NOT NULL))
+        ))
+    `).run('이전 실행이 종료됐습니다. 작업 결과를 확인한 뒤 계속해 주세요.', nowIso());
+
+    this.db.exec(`
+      UPDATE codex_sessions SET status = 'stopped' WHERE status IN ('running', 'starting');
+      UPDATE workers AS w SET status = 'stopped'
+      WHERE w.status IN ('working', 'starting')
+        AND NOT EXISTS (
+          SELECT 1 FROM delegations d
+          JOIN requests r ON r.project_id = d.project_id AND r.request_id = d.request_id
+          WHERE d.project_id = w.project_id AND d.worker_id = w.worker_id
+            AND d.status = 'sent' AND r.status IN ('codex_running', 'codex_reviewing', 'worker_working')
+        );
+    `);
 
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_delegations_project_reply_event
@@ -984,6 +1011,7 @@ export class ProjectStore {
       this.db.prepare('DELETE FROM hcom_cursors WHERE project_id = ?').run(projectId);
       this.db.prepare('DELETE FROM handoffs WHERE project_id = ?').run(projectId);
       this.db.prepare('DELETE FROM project_events WHERE project_id = ?').run(projectId);
+      this.db.prepare('DELETE FROM app_state WHERE key = ?').run(`codex_title:${projectId}`);
       this.db.prepare('DELETE FROM projects WHERE project_id = ?').run(projectId);
 
       const selected = this.getSelectedProjectId();
@@ -1255,7 +1283,14 @@ export class ProjectStore {
   }
 
   findWorkerByConversationId(conversationId: string): WorkerRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM workers WHERE conversation_id = ?').get(conversationId) as Row | undefined;
+    const row = this.db.prepare(`
+      SELECT * FROM workers w WHERE w.conversation_id = ?
+      OR EXISTS (
+        SELECT 1 FROM json_each(w.engine_sessions_json) e
+        WHERE json_extract(e.value, '$.conversationId') = ?
+      )
+      ORDER BY (w.conversation_id IS ?) DESC LIMIT 1
+    `).get(conversationId, conversationId, conversationId) as Row | undefined;
     return row ? mapWorker(row) : undefined;
   }
 
@@ -1662,7 +1697,7 @@ export class ProjectStore {
   updateDelegation(
     projectId: string,
     delegationId: string,
-    patch: Partial<{ replyEventId: number | null; replyText: string | null; summaryText: string | null; reviewedAt: string | null; status: DelegationStatus }>,
+    patch: Partial<{ requestEventId: number; replyEventId: number | null; replyText: string | null; summaryText: string | null; reviewedAt: string | null; status: DelegationStatus }>,
   ): DelegationRecord {
     return this.transaction(() => {
       const row = this.db.prepare('SELECT * FROM delegations WHERE project_id = ? AND delegation_id = ?').get(projectId, delegationId) as Row | undefined;
@@ -1670,6 +1705,7 @@ export class ProjectStore {
       const current = mapDelegation(row);
       const next: DelegationRecord = {
         ...current,
+        requestEventId: patch.requestEventId ?? current.requestEventId,
         replyEventId: patch.replyEventId !== undefined ? patch.replyEventId : current.replyEventId,
         replyText: patch.replyText !== undefined ? patch.replyText : current.replyText,
         summaryText: patch.summaryText !== undefined ? patch.summaryText : current.summaryText,
@@ -1679,9 +1715,9 @@ export class ProjectStore {
       };
       this.db.prepare(`
         UPDATE delegations
-        SET reply_event_id = ?, reply_text = ?, summary_text = ?, reviewed_at = ?, status = ?, updated_at = ?
+        SET request_event_id = ?, reply_event_id = ?, reply_text = ?, summary_text = ?, reviewed_at = ?, status = ?, updated_at = ?
         WHERE project_id = ? AND delegation_id = ?
-      `).run(next.replyEventId, next.replyText, next.summaryText, next.reviewedAt, next.status, next.updatedAt, projectId, delegationId);
+      `).run(next.requestEventId, next.replyEventId, next.replyText, next.summaryText, next.reviewedAt, next.status, next.updatedAt, projectId, delegationId);
       return next;
     });
   }
@@ -1867,6 +1903,20 @@ export class ProjectStore {
 
   linkCodexThread(projectId: string, threadId: string, owned: boolean): void {
     this.db.prepare('INSERT INTO codex_thread_links(project_id, thread_id, owned, ownership_version) VALUES (?, ?, ?, 1) ON CONFLICT(project_id, thread_id) DO UPDATE SET owned = MIN(codex_thread_links.owned, excluded.owned), ownership_version = 1').run(projectId, threadId, owned ? 1 : 0);
+  }
+
+  queueCodexTitle(projectId: string, threadId: string): void {
+    this.db.prepare("INSERT INTO app_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(`codex_title:${projectId}`, threadId);
+  }
+
+  pendingCodexTitle(projectId: string): string | undefined {
+    const row = this.db.prepare("SELECT value FROM app_state WHERE key = ?").get(`codex_title:${projectId}`) as Row | undefined;
+    return row ? String(row.value) : undefined;
+  }
+
+  clearCodexTitle(projectId: string, threadId: string): void {
+    this.db.prepare("DELETE FROM app_state WHERE key = ? AND value = ?").run(`codex_title:${projectId}`, threadId);
   }
 
   importCodexMessages(projectId: string, threadId: string, messages: readonly { turnId: string; prompt: string; answer: string; status: RequestStatus; createdAt: string; updatedAt: string }[]): number {

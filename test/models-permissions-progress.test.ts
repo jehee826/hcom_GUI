@@ -22,6 +22,28 @@ import type { GitInspector } from '../src/projects/git.ts';
 import { ProjectManager, type CodexClient, type HcomClient } from '../src/runtime/index.ts';
 import { startGuiServer } from '../src/server/index.ts';
 import { parseAgyModelsOutput, parseCodexModelList } from '../src/server/models.ts';
+import { ProjectStore } from '../src/store/index.ts';
+
+test('재시작 후 실행 결과를 확인할 수 없는 Codex 요청은 작업 폴더 변경을 막지 않는다', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hcom-codex-restart-'));
+  const db = join(root, 'state.sqlite');
+  let store = new ProjectStore(db);
+  try {
+    const { project } = store.registerProject({
+      name: '검증', rootPath: root, gitCommonDir: root, gitCommonDirKey: `dir:${root}`,
+      hcomDir: join(root, 'hcom'), branchStatus: 'Git 없음', commitStatus: '커밋 없음',
+    });
+    store.acceptRequest({ projectId: project.projectId, requestId: 'interrupted', prompt: '작업' });
+    store.updateRequest(project.projectId, 'interrupted', { status: 'codex_running' });
+    store.close();
+    store = new ProjectStore(db);
+    assert.equal(store.getRequest(project.projectId, 'interrupted')?.status, 'needs_verification');
+    assert.equal(store.hasActiveRequest(project.projectId), false);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('parseAgyModelsOutput와 parseCodexModelList는 실제 CLI 출력을 정확히 파싱한다', () => {
   const agyOut = [
@@ -292,16 +314,25 @@ test('권한 설정·모델 설정·승인 대기 복구(waiting_approval)·실�
     assert.equal(waiting.status, 'waiting_approval');
     assert.equal(waiting.pendingApproval?.context, 'pty:approval');
 
-    const approveRes = await fetch(`${srv.baseUrl}/api/projects/${pid}/requests/req-approval-1/approval`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ decision: 'approve' }),
-    });
-    assert.equal(approveRes.status, 200);
+    assert.ok(waiting.pendingApproval?.approvalId);
+    const approveWorker = (approvalId: string, decision: 'approve' | 'deny') =>
+      fetch(`${srv.baseUrl}/api/projects/${pid}/requests/req-approval-1/approval`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ decision, approvalId }),
+      });
+    assert.notEqual((await approveWorker('stale-approval', 'approve')).status, 200);
+    assert.equal(injected.length, 0);
+    const approvalId = waiting.pendingApproval.approvalId;
+    const approvalResponses = await Promise.all([
+      approveWorker(approvalId, 'approve'),
+      approveWorker(approvalId, 'approve'),
+    ]);
+    assert.equal(approvalResponses.filter(response => response.status === 200).length, 1);
     const done = await reqPromise;
     assert.equal(done.status, 'completed');
     assert.match(done.finalText ?? '', /gpt-6\.1-terra\/high/);
-    assert.ok(injected.some(i => i.name === 'varo' && i.text === '\r'));
+    assert.equal(injected.filter(i => i.name === 'varo' && i.text === '\r').length, 1);
 
     // 4. list_workers에 tool: 'agy' 포함(경량 JSON) & 추론/워커 로그 수집 확인
     const parsedWorkers = JSON.parse(listWorkersJson) as Array<{ tool: string; permissionMode?: string }>;

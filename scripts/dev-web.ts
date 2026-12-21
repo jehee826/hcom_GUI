@@ -83,6 +83,7 @@ async function main(): Promise<void> {
     });
   }
 
+  manager.recoverInterruptedRequests();
   const url = handle.baseUrl;
   const srcWebDir = join(root, 'src', 'web');
   const syncStatic = (filename: string) => {
