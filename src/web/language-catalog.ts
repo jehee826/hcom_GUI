@@ -103,6 +103,7 @@ export const EN_DICTIONARY: Readonly<Record<string, string>> = {
   '{engine} CLI가 설치되어 있지 않습니다.': '{engine} CLI is not installed.',
   '{engine} 로그인이 필요합니다.': 'Sign in to {engine} to continue.',
   "프로젝트 이름을 '{name}'(으)로 변경했습니다.": "Project renamed to '{name}'.",
+  "Codex 제목은 세션 재연결 시 다시 반영합니다.": "The Codex title will sync again when the session reconnects.",
   "워커 이름을 '{name}'(으)로 변경했습니다.": "Worker renamed to '{name}'.",
   '작업 폴더를 할당했습니다: {path}': 'Working folder assigned: {path}',
   "'{name}' 프로젝트를 목록에서 삭제할까요?\n(실제 로컬 폴더와 파일은 삭제되지 않습니다.)": "Remove '{name}' from the project list?\n(Local folders and files will be kept.)",

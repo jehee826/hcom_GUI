@@ -29,8 +29,8 @@ function contains(parent, target) {
 async function regValue(key, name) {
   // reg.exe의 콘솔 코드 페이지로 한국어 설치 경로가 손상되지 않도록 UTF-8로 읽는다.
   const { stdout } = await powershell(
-    "$ErrorActionPreference='Stop'; $hive=if($env:HCOM_SETUP_KEY.StartsWith('HKCU\\')){[Microsoft.Win32.RegistryHive]::CurrentUser}else{[Microsoft.Win32.RegistryHive]::LocalMachine}; $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,[Microsoft.Win32.RegistryView]::Registry64); try { $key=$base.OpenSubKey($env:HCOM_SETUP_KEY.Substring(5)); if($key){try{[Console]::Write([string]$key.GetValue($env:HCOM_SETUP_VALUE))}finally{$key.Dispose()}} } finally{$base.Dispose()}",
-    { HCOM_SETUP_KEY: key, HCOM_SETUP_VALUE: name },
+    "$ErrorActionPreference='Stop'; $hive=if($env:HCOM_SETUP_KEY.StartsWith('HKCU\\')){[Microsoft.Win32.RegistryHive]::CurrentUser}else{[Microsoft.Win32.RegistryHive]::LocalMachine}; $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,[Microsoft.Win32.RegistryView]::Registry64); try { $key=$base.OpenSubKey($env:HCOM_SETUP_KEY.Substring(5)); if($key){try{if($env:HCOM_SETUP_VALUE){[Console]::Write([string]$key.GetValue($env:HCOM_SETUP_VALUE))}else{[Console]::Write('exists')}}finally{$key.Dispose()}} } finally{$base.Dispose()}",
+    { HCOM_SETUP_KEY: key, HCOM_SETUP_VALUE: name ?? '' },
   );
   return stdout.trim() || null;
 }
@@ -97,9 +97,9 @@ class Installer {
       // 파일을 바꾸기 전에 쓰기 권한을 확인하고 기존 앱과 등록 정보를 보관한다.
       await fs.mkdir(path.dirname(target), { recursive: true });
       backup = await fs.mkdtemp(path.join(path.dirname(target), '.hcom-setup-'));
-      if (hadInstallation) await fs.cp(target, path.join(backup, 'app'), { recursive: true });
+      if (hadInstallation && await exists(target)) await fs.cp(target, path.join(backup, 'app'), { recursive: true });
       for (const [index, key] of [this.installKey, this.uninstallKey].entries()) {
-        if (hadInstallation) await command('reg.exe', ['export', key, path.join(backup, 'registry-' + index + '.reg'), '/y', '/reg:64']);
+        if (hadInstallation && await regValue(key)) await command('reg.exe', ['export', key, path.join(backup, 'registry-' + index + '.reg'), '/y', '/reg:64']);
       }
       for (const [index, file] of shortcuts.entries()) if (await exists(file)) await fs.copyFile(file, path.join(backup, 'shortcut-' + index));
       if (this.config.installerCachePath && await exists(this.config.installerCachePath)) await fs.copyFile(this.config.installerCachePath, path.join(backup, 'installer-cache'));
@@ -117,10 +117,10 @@ class Installer {
     } catch (error) {
       if (mutationStarted && backup) {
         try {
-          if (hadInstallation) {
-            await fs.rm(target, { recursive: true, force: true });
+          await fs.rm(target, { recursive: true, force: true });
+          if (await exists(path.join(backup, 'app'))) {
             await fs.cp(path.join(backup, 'app'), target, { recursive: true });
-          } else await fs.rm(target, { recursive: true, force: true });
+          }
           for (const [index, key] of [this.installKey, this.uninstallKey].entries()) {
             await command('reg.exe', ['delete', key, '/f', '/reg:64']).catch(() => {});
             const file = path.join(backup, 'registry-' + index + '.reg');

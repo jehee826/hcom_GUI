@@ -493,6 +493,8 @@ test('전송 후 listening에 고착된 워커는 3분 대기 대신 자동 재�
 
     assert.equal(request.status, 'completed');
     assert.equal(request.finalText, '재전송 후 정상 완료');
+    const delegation = manager.store.listDelegations(pid, 'req-stall-1')[0]!;
+    assert.equal(delegation.requestEventId, delegation.replyEventId! - 1);
     assert.equal(sendCount, 2);
     assert.equal(resumeCalls, 1);
     assert.ok(elapsedMs < 3000, `빠르게 자동 복구되어야 합니다 (실제: ${elapsedMs}ms)`);

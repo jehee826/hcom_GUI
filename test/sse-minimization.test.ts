@@ -471,6 +471,7 @@ function loadAppVisibilityModule() {
     refreshInFlight: false,
     refreshQueuedProjectId: null,
     activeRefreshSeq: 0,
+    projectSelectionSeq: 0,
     activeSseMeta: null,
     visibilitySyncSeq: 0,
     pendingRestoreWorkerSyncProjectId: null,

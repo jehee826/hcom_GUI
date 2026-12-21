@@ -542,12 +542,12 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
       }
       let snapshot = manager.getProjectSnapshot(projectId);
       if (name !== undefined) {
-        snapshot = manager.renameProject(projectId, name);
+        snapshot = await manager.renameProject(projectId, name);
       }
       if (folderPath !== undefined) {
         snapshot = await manager.assignProjectFolder(projectId, folderPath);
       }
-      res.json({ snapshot });
+      res.json({ snapshot, codexTitlePending: Boolean(manager.store.pendingCodexTitle(projectId)) });
     } catch (error) {
       sendError(res, error);
     }

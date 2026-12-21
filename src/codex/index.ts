@@ -107,6 +107,9 @@ export class CodexSession {
     if (thread.id !== threadId || typeof thread.cwd !== 'string') throw new Error('Codex 세션 정보를 확인할 수 없습니다.');
     return thread as unknown as CodexStoredThread;
   }
+  async setThreadName(threadId: string, name: string): Promise<void> {
+    await this.request('thread/name/set', { threadId, name });
+  }
   async deleteThread(threadId: string): Promise<void> {
     if (!nonempty(threadId) || this.threadId === threadId) throw new Error('정리할 세션을 먼저 닫아 주세요.');
     try { await this.request('thread/delete', { threadId }); }

@@ -9,6 +9,11 @@ import { startGuiServer, type GuiServerHandle } from '../src/server/index.ts';
 import { defaultCodexCandidates, resolveExecutable } from '../src/server/diagnostics.ts';
 import { assertAuthorizedIpcEvent, isPathWithinAllowedRoots, resolveLocalFileTarget } from './local-file.ts';
 
+// Windows에서 네이티브 창을 최대화할 때 발생하는 화면 깜빡임을 방지한다.
+if (process.platform === 'win32') {
+  app.commandLine.appendSwitch('disable-direct-composition');
+}
+
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = resolve(CURRENT_DIR, '..');
 const WEB_DIR = resolve(DIST_DIR, 'web');
@@ -180,6 +185,7 @@ async function startApp(): Promise<void> {
     staticDir: WEB_DIR,
     codexCommand,
   });
+  manager.recoverInterruptedRequests();
 
   const authorizeIpc = (event: IpcMainInvokeEvent): void => {
     const activeWindow = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
@@ -194,6 +200,13 @@ async function startApp(): Promise<void> {
       version: displayVersion,
       dataDir,
     };
+  });
+
+  ipcMain.handle('hcomGui:setWindowTheme', (event, theme: unknown) => {
+    authorizeIpc(event);
+    if (theme === 'light' || theme === 'dark') {
+      mainWindow?.setBackgroundColor(theme === 'dark' ? '#141518' : '#ffffff');
+    }
   });
 
   ipcMain.handle('hcomGui:revealLocalFile', async (event, reference: unknown) => {

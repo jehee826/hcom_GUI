@@ -14,6 +14,7 @@ interface BridgeConfig {
 
 interface HcomGuiBridge {
   getConfig(): Promise<BridgeConfig>;
+  setWindowTheme?(theme: 'light' | 'dark'): Promise<void>;
   pickFolder(): Promise<string | null>;
   revealLocalFile(path: string): Promise<{ error?: string }>;
 }
@@ -418,6 +419,7 @@ function applyThemeMode(mode: ThemeMode): void {
   root.dataset.theme = resolved;
   void root.offsetHeight;
   root.classList.remove('theme-switching');
+  void window.hcomGui?.setWindowTheme?.(resolved).catch(() => {});
 }
 
 async function applyLanguageChange(lang: 'ko' | 'en'): Promise<void> {
@@ -551,7 +553,8 @@ const state = {
   workerLatestProgress: new Map<string, ProgressLogEntry>(),
   workerLogTabs: new Map<string, 'terminal' | 'events'>(),
   questionDrafts: new Map<string, string>(),
-  loadingOlder: false,
+  loadingOlder: new Set<string>(),
+  projectSelectionSeq: 0,
   dirtyWhileHidden: false,
   dirtyRequestThinking: new Set<string>(),
   dirtyRequestGroups: new Set<string>(),
@@ -589,6 +592,8 @@ const state = {
     reqSeq: number;
     progress: ProgressLogEntry[];
   }>(),
+  submittingApprovals: new Set<string>(),
+  submittingWorkerInputs: new Set<string>(),
   fileDiffReqSeq: 0,
   slashCommandsCache: new Map<string, ReturnType<typeof fetchProjectSlashCommands>>(),
   acOpen: false,
@@ -1907,7 +1912,8 @@ async function handleSaveRename(): Promise<void> {
         if (idx >= 0) state.projects[idx] = res.snapshot;
         renderProjectList();
       }
-      showNotice(t("프로젝트 이름을 '{name}'(으)로 변경했습니다.", { name: res.snapshot.project.name }), false, 2000);
+      if ('codexTitlePending' in res && res.codexTitlePending) showNotice(t('Codex 제목은 세션 재연결 시 다시 반영합니다.'), true);
+      else showNotice(t("프로젝트 이름을 '{name}'(으)로 변경했습니다.", { name: res.snapshot.project.name }), false, 2000);
     } else if (workerId) {
       const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/settings`, {
         method: 'PATCH',
@@ -2006,6 +2012,7 @@ async function handleDeleteProject(projectId: string, projectName: string): Prom
     for (const k of [...state.expandedWorkerPrompts]) { if (k.startsWith(keyPrefix)) state.expandedWorkerPrompts.delete(k); }
     for (const k of [...state.workerLogTabs.keys()]) { if (k.startsWith(keyPrefix)) state.workerLogTabs.delete(k); }
     if (state.selectedProjectId === projectId) {
+      state.projectSelectionSeq += 1;
       closeSse();
       state.selectedProjectId = res.selectedProjectId;
       state.composerTarget = 'codex';
@@ -3371,11 +3378,14 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
 
   if (req.status === 'waiting_approval' && req.pendingApproval) {
     const approval = req.pendingApproval;
+    const isWorkerApproval = Boolean(approval.workerId?.trim());
+    const approvalKey = `${projectId}:${req.requestId}:${approval.approvalId ?? ''}`;
+    const isSubmitting = state.submittingApprovals.has(approvalKey);
     const appBox = document.createElement('div');
     appBox.className = 'approval-box';
     const appTitle = document.createElement('div');
     appTitle.className = 'approval-title';
-    appTitle.textContent = t(approval.approvalId ? 'Codex 승인 대기 · {context}' : '워커({name}) 승인 대기 · {context}', {
+    appTitle.textContent = t(isWorkerApproval ? '워커({name}) 승인 대기 · {context}' : 'Codex 승인 대기 · {context}', {
       name: approval.workerName,
       context: t(approval.context || '명령/도구 실행 확인'),
     });
@@ -3394,12 +3404,17 @@ function buildRequestGroupElement(req: RequestRecord, projectId: string, workerB
     approveBtn.type = 'button';
     approveBtn.className = 'btn btn-primary btn-xs';
     approveBtn.textContent = t('승인하고 계속');
-    approveBtn.addEventListener('click', () => { void handleResolveApproval(projectId, req.requestId, 'approve', approval.approvalId); });
+    approveBtn.disabled = isSubmitting;
     const denyBtn = document.createElement('button');
     denyBtn.type = 'button';
     denyBtn.className = 'btn btn-outline btn-xs';
     denyBtn.textContent = t('거절');
-    denyBtn.addEventListener('click', () => { void handleResolveApproval(projectId, req.requestId, 'deny', approval.approvalId); });
+    denyBtn.disabled = isSubmitting;
+    const submitDecision = (decision: 'approve' | 'deny') => {
+      void handleResolveApproval(projectId, req.requestId, decision, approval, [approveBtn, denyBtn]);
+    };
+    approveBtn.addEventListener('click', () => { submitDecision('approve'); });
+    denyBtn.addEventListener('click', () => { submitDecision('deny'); });
     appActions.append(approveBtn, denyBtn);
     appBox.appendChild(appActions);
     turn.appendChild(appBox);
@@ -3794,8 +3809,9 @@ function renderMessages(): void {
 
   if (detail.hasMoreRequests) {
     loadOlderWrap.classList.remove('hidden');
-    loadOlderBtn.disabled = state.loadingOlder;
-    loadOlderBtn.textContent = state.loadingOlder
+    const loadingOlder = state.loadingOlder.has(state.activeDetail!.snapshot.project.projectId);
+    loadOlderBtn.disabled = loadingOlder;
+    loadOlderBtn.textContent = loadingOlder
       ? t('불러오는 중...')
       : t('이전 대화 더 불러오기 ({loaded}/{total})', { loaded: detail.requests.length, total: detail.totalRequests });
   } else {
@@ -4137,6 +4153,13 @@ function populateWorkerReportAndLogs(
 
   // 1. 승인 대기 상태이면 최상단에 즉시 승인/거절 배너 노출
   if (logs?.terminal?.blocked) {
+    const approvalRequest = state.activeDetail?.snapshot.project.projectId === projectId
+      ? state.activeDetail.requests.findLast(req => req.status === 'waiting_approval' && req.pendingApproval?.workerId === workerId)
+      : undefined;
+    const approval = approvalRequest?.pendingApproval;
+    const isSubmittingInput = approvalRequest && approval
+      ? state.submittingApprovals.has(`${projectId}:${approvalRequest.requestId}:${approval.approvalId ?? ''}`)
+      : state.submittingWorkerInputs.has(key);
     const blockedBar = document.createElement('div');
     blockedBar.className = 'worker-blocked-bar';
     const bTxt = document.createElement('div');
@@ -4148,12 +4171,21 @@ function populateWorkerReportAndLogs(
     appBtn.type = 'button';
     appBtn.className = 'btn btn-primary btn-xs';
     appBtn.textContent = t('승인 (Enter)');
-    appBtn.addEventListener('click', () => { void handleWorkerTerminalInput(projectId, workerId, 'approve'); });
+    appBtn.disabled = isSubmittingInput;
     const denyBtn = document.createElement('button');
     denyBtn.type = 'button';
     denyBtn.className = 'btn btn-outline btn-xs';
     denyBtn.textContent = t('거절 (Esc)');
-    denyBtn.addEventListener('click', () => { void handleWorkerTerminalInput(projectId, workerId, 'deny'); });
+    denyBtn.disabled = isSubmittingInput;
+    const submitInput = (decision: 'approve' | 'deny') => {
+      if (approvalRequest && approval) {
+        void handleResolveApproval(projectId, approvalRequest.requestId, decision, approval, [appBtn, denyBtn]);
+      } else {
+        void handleWorkerTerminalInput(projectId, workerId, decision, [appBtn, denyBtn]);
+      }
+    };
+    appBtn.addEventListener('click', () => { submitInput('approve'); });
+    denyBtn.addEventListener('click', () => { submitInput('deny'); });
     bActs.append(appBtn, denyBtn);
     blockedBar.append(bTxt, bActs);
     slot.appendChild(blockedBar);
@@ -6012,11 +6044,13 @@ async function refreshActiveProject(projectId: string, reconnectSse: boolean): P
 
 async function handleLoadOlderRequests(): Promise<void> {
   const detail = state.activeDetail;
-  if (!detail || !detail.hasMoreRequests || state.loadingOlder) return;
+  if (!detail || !detail.hasMoreRequests) return;
   const oldest = detail.requests[0];
   if (!oldest) return;
   const projectId = detail.snapshot.project.projectId;
-  state.loadingOlder = true;
+  if (state.loadingOlder.has(projectId)) return;
+  const selectionSeq = state.projectSelectionSeq;
+  state.loadingOlder.add(projectId);
   const loadBtn = el<HTMLButtonElement>('loadOlderBtn');
   loadBtn.disabled = true;
   loadBtn.textContent = t('불러오는 중...');
@@ -6037,7 +6071,7 @@ async function handleLoadOlderRequests(): Promise<void> {
       totalRequests: number;
     }>(`/api/projects/${encodeURIComponent(projectId)}/requests?${query.toString()}`);
 
-    if (state.selectedProjectId !== projectId || !state.activeDetail) return;
+    if (state.selectedProjectId !== projectId || state.activeDetail !== detail || selectionSeq !== state.projectSelectionSeq) return;
     const existingIds = new Set(state.activeDetail.requests.map(r => r.requestId));
     const olderUnique = data.requests.filter(r => !existingIds.has(r.requestId));
     state.activeDetail.requests = [...olderUnique, ...state.activeDetail.requests];
@@ -6056,9 +6090,12 @@ async function handleLoadOlderRequests(): Promise<void> {
     renderWorkersPanel();
     scroller.scrollTop += scroller.scrollHeight - prevHeight;
   } catch (error) {
-    showNotice(error instanceof Error ? error.message : String(error), true);
+    if (state.selectedProjectId === projectId && state.projectSelectionSeq === selectionSeq && state.activeDetail === detail) {
+      showNotice(error instanceof Error ? error.message : String(error), true);
+    }
   } finally {
-    state.loadingOlder = false;
+    state.loadingOlder.delete(projectId);
+    if (state.activeDetail?.snapshot.project.projectId !== projectId) return;
     loadBtn.disabled = false;
     if (state.activeDetail) {
       loadBtn.textContent = t('이전 대화 더 불러오기 ({loaded}/{total})', { loaded: state.activeDetail.requests.length, total: state.activeDetail.totalRequests });
@@ -6069,6 +6106,9 @@ async function handleLoadOlderRequests(): Promise<void> {
 }
 
 async function selectProject(projectId: string): Promise<void> {
+  const selectionSeq = ++state.projectSelectionSeq;
+  const previousProjectId = state.activeDetail?.snapshot.project.projectId ?? null;
+  const previousTarget = state.composerTarget;
   closePopover();
   closeComposerAutocomplete();
   hideLedTooltip();
@@ -6079,17 +6119,28 @@ async function selectProject(projectId: string): Promise<void> {
   state.selectedProjectId = projectId;
   state.composerTarget = 'codex';
   attachmentComposer.render();
+  const isCurrentSelection = () => state.projectSelectionSeq === selectionSeq && state.selectedProjectId === projectId;
   try {
     await api(`/api/projects/${encodeURIComponent(projectId)}/select`, { method: 'POST' });
-    if (state.selectedProjectId !== projectId) return;
+    if (!isCurrentSelection()) return;
     await refreshActiveProject(projectId, true);
-    if (state.selectedProjectId !== projectId) return;
+    if (!isCurrentSelection()) return;
     if (!document.hidden) {
       await syncRelevantWorkerLogs(projectId);
-      if (state.selectedProjectId !== projectId) return;
+      if (!isCurrentSelection()) return;
     }
     scrollConversationToBottom(false);
   } catch (error) {
+    if (!isCurrentSelection()) return;
+    if (state.activeDetail?.snapshot.project.projectId !== projectId) {
+      state.selectedProjectId = previousProjectId;
+      state.composerTarget = previousTarget;
+      attachmentComposer.render();
+      if (previousProjectId && previousProjectId !== projectId) {
+        await api(`/api/projects/${encodeURIComponent(previousProjectId)}/select`, { method: 'POST' }).catch(() => {});
+      }
+    }
+    if (state.projectSelectionSeq !== selectionSeq) return;
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
 }
@@ -7509,19 +7560,32 @@ async function handleUpdateWorkerSettings(
   }
 }
 
-async function handleWorkerTerminalInput(projectId: string, workerId: string, decision: 'approve' | 'deny'): Promise<void> {
+async function handleWorkerTerminalInput(
+  projectId: string,
+  workerId: string,
+  decision: 'approve' | 'deny',
+  buttons: HTMLButtonElement[] = [],
+): Promise<void> {
+  const inputKey = `${projectId}:${workerId}`;
+  if (state.submittingWorkerInputs.has(inputKey)) return;
+  state.submittingWorkerInputs.add(inputKey);
+  for (const btn of buttons) btn.disabled = true;
   try {
     showNotice(decision === 'approve' ? t('워커에게 승인(Enter)을 전달했습니다...') : t('워커에게 거절(Esc)을 전달했습니다...'));
     const res = await api<{ worker: WorkerRecord }>(`/api/projects/${encodeURIComponent(projectId)}/workers/${encodeURIComponent(workerId)}/input`, {
       method: 'POST',
       body: JSON.stringify({ decision }),
     });
+    state.submittingWorkerInputs.delete(inputKey);
     applyEventDelta(projectId, { worker: res.worker });
     window.setTimeout(() => {
       showNotice(null);
       void fetchWorkerLogs(projectId, workerId);
     }, 900);
   } catch (error) {
+    state.submittingWorkerInputs.delete(inputKey);
+    for (const btn of buttons) btn.disabled = false;
+    if (state.selectedProjectId === projectId) patchWorkerLogSlot(projectId, workerId, false);
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
 }
@@ -7994,7 +8058,7 @@ function updateComposerAutocomplete(): void {
 
 async function handleSendPrompt(deliveryOverride?: 'queue' | 'steer'): Promise<void> {
   const projectId = state.selectedProjectId;
-  if (!projectId) return;
+  if (!projectId || state.activeDetail?.snapshot.project.projectId !== projectId) return;
   closeComposerAutocomplete();
   const input = el<ComposerInput>('promptInput');
   let prompt = input.value.trim();
@@ -8134,17 +8198,33 @@ async function handleReplyToRequest(projectId: string, requestId: string, answer
   }
 }
 
-async function handleResolveApproval(projectId: string, requestId: string, decision: 'approve' | 'deny', approvalId?: string): Promise<void> {
+async function handleResolveApproval(
+  projectId: string,
+  requestId: string,
+  decision: 'approve' | 'deny',
+  approval: PendingApprovalRecord,
+  buttons: HTMLButtonElement[] = [],
+): Promise<void> {
+  const approvalKey = `${projectId}:${requestId}:${approval.approvalId ?? ''}`;
+  if (state.submittingApprovals.has(approvalKey)) return;
+  state.submittingApprovals.add(approvalKey);
+  for (const btn of buttons) btn.disabled = true;
+  const isWorkerApproval = Boolean(approval.workerId?.trim());
   try {
-    showNotice(approvalId ? t('Codex에 승인 결정을 전달하는 중입니다…')
-      : decision === 'approve' ? t('워커에게 승인을 전달하는 중입니다...') : t('워커 작업을 거절하는 중입니다...'));
+    showNotice(isWorkerApproval
+      ? (decision === 'approve' ? t('워커에게 승인을 전달하는 중입니다...') : t('워커 작업을 거절하는 중입니다...'))
+      : t('Codex에 승인 결정을 전달하는 중입니다…'));
     const res = await api<{ request: RequestRecord }>(`/api/projects/${encodeURIComponent(projectId)}/requests/${encodeURIComponent(requestId)}/approval`, {
       method: 'POST',
-      body: JSON.stringify({ decision, approvalId }),
+      body: JSON.stringify({ decision, approvalId: approval.approvalId }),
     });
+    state.submittingApprovals.delete(approvalKey);
     showNotice(null);
     applyEventDelta(projectId, { request: res.request });
   } catch (error) {
+    state.submittingApprovals.delete(approvalKey);
+    for (const btn of buttons) btn.disabled = false;
+    if (state.selectedProjectId === projectId) patchRequestGroup(requestId);
     showNotice(error instanceof Error ? error.message : String(error), true);
   }
 }
@@ -8305,14 +8385,18 @@ function bindEvents(): void {
 
   const conversationScroll = el<HTMLElement>('conversationScroll');
   let previousConversationHeight = conversationScroll.clientHeight;
+  let conversationResizeFrame = 0;
   const conversationResizeObserver = new ResizeObserver(() => {
-    const height = conversationScroll.clientHeight;
-    if (height === previousConversationHeight) return;
-    // 첨부·입력창 확장 전의 높이로 맨 아래를 보고 있었는지 판단한다.
-    const followBottom = isConversationNearBottom(conversationScroll, previousConversationHeight);
-    previousConversationHeight = height;
-    if (followBottom) scrollConversationToBottom(false);
-    else updateScrollBottomBtn();
+    if (conversationResizeFrame) return;
+    conversationResizeFrame = requestAnimationFrame(() => {
+      conversationResizeFrame = 0;
+      const height = conversationScroll.clientHeight;
+      if (height === previousConversationHeight) return;
+      const followBottom = isConversationNearBottom(conversationScroll, previousConversationHeight);
+      previousConversationHeight = height;
+      if (followBottom) scrollConversationToBottom(false);
+      else updateScrollBottomBtn();
+    });
   });
   conversationResizeObserver.observe(conversationScroll);
   conversationScroll.addEventListener('scroll', () => {
